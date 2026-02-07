@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chat Overlay</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: transparent;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            -webkit-user-select: none;
+            user-select: none;
+            overflow: hidden;
+        }
+
+        #chat-container {
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            height: 100vh;
+            padding: 1rem;
+        }
+
+        .chat-message {
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 8px;
+            padding: 0.5rem 0.75rem;
+            margin-bottom: 0.5rem;
+            animation: fadeIn 0.3s ease-out;
+            max-width: 100%;
+        }
+
+        .chat-message .username {
+            font-weight: 600;
+            color: var(--username-color, #ff7b7b);
+            margin-right: 0.5rem;
+        }
+
+        .chat-message .text {
+            color: #ffffff;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        /* Drag handle */
+        #drag-handle {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 32px;
+            background: rgba(30, 30, 30, 0.4);
+            cursor: move;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 8px 8px 0 0;
+            transition: background 0.2s;
+            z-index: 9999;
+        }
+
+        #drag-handle:hover {
+            background: rgba(80, 80, 80, 0.8);
+        }
+
+        #drag-handle span {
+            color: #ccc;
+            font-size: 11px;
+            letter-spacing: 2px;
+            pointer-events: none;
+            /* Let clicks pass to drag-region */
+        }
+    </style>
+</head>
+
+<body>
+    <div id="drag-handle" data-tauri-drag-region>
+        <span>⋮⋮ Chat Overlay ⋮⋮</span>
+    </div>
+    <div id="chat-container">
+        <!-- Messages will be injected here -->
+    </div>
+    <script type="module" src="/src/overlay.ts"></script>
+</body>
+
+</html>

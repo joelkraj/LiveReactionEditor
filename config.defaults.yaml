@@ -1,0 +1,66 @@
+# LiveReactionEditor Default Configuration
+# Copy to config.yaml and modify as needed
+
+whisper:
+  model_size: base       # tiny, base, small, medium, large-v3
+  device: auto           # auto, cuda, cpu
+  language: en
+  chunk_duration: 3.0    # seconds per transcription chunk
+  
+  # Mic VAD settings
+  vad_filter: true
+  vad_min_silence: 500   # ms - pause detection for mic audio
+  
+  # Desktop VAD settings (more lenient - desktop audio has different characteristics)
+  desktop_vad_filter: true
+  desktop_vad_min_silence: 300    # ms - lower = more sensitive to speech gaps
+  desktop_vad_threshold: 0.3      # 0.0-1.0, lower = catches more speech (default 0.5)
+
+audio:
+  mic_device: null       # null = auto-detect, or specify device name
+  desktop_device: null   # null = auto-detect
+  sample_rate: 16000
+  chunk_duration: 0.1    # seconds per audio chunk
+
+chat:
+  base_interval: 4.0     # base seconds between messages
+  min_interval: 1.5      # minimum interval (high activity)
+  max_interval: 15.0     # maximum interval (low/no activity)
+  max_messages_per_generation: 3
+
+context:
+  transcript_window_seconds: 180.0  # 3 minutes rolling window
+  checkpoint_interval_minutes: 5
+  max_checkpoints: 6               # ~30 minutes of history
+
+zoom:
+  max_zoom: 2.0          # maximum zoom level
+  min_zoom_duration: 0.5 # minimum zoom duration (seconds)
+  max_zoom_duration: 5.0 # maximum zoom duration (seconds)
+  rms_threshold: 0.15    # RMS threshold for zoom trigger
+
+server:
+  host: localhost
+  websocket_port: 8765
+  http_port: 8080
+
+api:
+  # OpenRouter configuration per full_plan.md Section 4.4
+  base_url: https://openrouter.ai/api/v1
+  timeout: 30.0
+  
+  # Model configuration (Gemini primary - xAI blocks chat simulation prompts)
+  model: google/gemini-2.5-flash-lite  # Primary model
+  fallback_models:                     # OpenRouter fallback chain
+    - google/gemini-2.5-flash-lite
+    - google/gemini-2.0-flash-001
+    - openai/gpt-4o-mini
+    - deepseek/deepseek-chat
+  use_fallback_routing: true           # Enable OpenRouter's built-in fallback
+
+# Logging
+log_level: INFO          # DEBUG, INFO, WARNING, ERROR
+log_file: null           # null = console only, or path to log file
+
+# Paths
+prompts_dir: prompts/v1

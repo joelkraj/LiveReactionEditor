@@ -1,0 +1,81 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Node modules
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.egg-info/
+target/
+
+# Tauri
+tauri-app/src-tauri/target/
+
+# Next.js
+web-app/.next/
+web-app/out/
+
+# Test recordings (large files)
+tests/recordings/*.mp4
+tests/recordings/*.mkv
+tests/recordings/*.wav
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Whisper models (downloaded on first run)
+models/
+
+# Local config overrides
+config.yaml
+
+# Temp files
+temp/
+
+# Session logs
+session_log.txt
+
+# Test outputs
+test_output.txt
+test_segments.json
+test_zoom_export.mp4
+*.mp4
+
+# Analysis output
+lre-app/analysis.json
+
+# Rust target (Tauri)
+lre-app/src-tauri/target/
+
+# Root package-lock (not the app's)
+/package-lock.json
+
+# Windsurf
+.windsurf/

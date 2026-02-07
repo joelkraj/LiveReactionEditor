@@ -1,0 +1,15 @@
+Summarize the key events from this transcript segment for session memory.
+
+## Transcript
+{transcript}
+
+## Instructions
+Create a 2-3 sentence summary capturing:
+- Main topics/content discussed
+- Notable reactions from the streamer
+- Any predictions, jokes, or running gags that emerged
+- Character names or important details mentioned
+
+Keep it concise but include enough detail to provide context later.
+
+Summary:
