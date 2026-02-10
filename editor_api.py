@@ -26,6 +26,18 @@ except ImportError as e:
     log.error(f"Failed to import exporter: {e}")
     exporter_export = None
 
+try:
+    from core.video.shorts_engine import analyze_shorts as shorts_analyze
+except ImportError as e:
+    log.error(f"Failed to import shorts_engine: {e}")
+    shorts_analyze = None
+
+try:
+    from core.video.shorts_exporter import export_short as shorts_export_fn
+except ImportError as e:
+    log.error(f"Failed to import shorts_exporter: {e}")
+    shorts_export_fn = None
+
 import cv2
 import base64
 
@@ -73,9 +85,18 @@ def main():
     parser.add_argument("--min-silence-duration", type=float, default=1.5)
     parser.add_argument("--max-zoom", type=float, default=2.5)
     parser.add_argument("--zoom-speed", default="medium")
+    parser.add_argument("--use-whisper", action="store_true", default=False)
+    parser.add_argument("--whisper-model-size", default="base")
 
     # Export args
     parser.add_argument("--data-file", help="JSON file with segments + zoom_windows + params")
+
+    # Shorts args
+    parser.add_argument("--model-size", default="base", help="Whisper model size")
+    parser.add_argument("--max-candidates", type=int, default=5)
+
+    # Shorts export args
+    parser.add_argument("--shorts-data-file", help="JSON file with short export data")
 
     args, unknown = parser.parse_known_args()
 
@@ -131,6 +152,8 @@ def main():
                     min_silence_duration=args.min_silence_duration,
                     max_zoom=args.max_zoom,
                     zoom_speed=args.zoom_speed,
+                    use_whisper=args.use_whisper,
+                    whisper_model_size=args.whisper_model_size,
                 )
                 result = engine_analyze(
                     video_path=args.video,
@@ -196,6 +219,41 @@ def main():
                     log.error(f"Failed to add region: {e}")
 
             result = {"success": True, "regions": regions}
+
+        elif args.command == "shorts_analyze":
+            if not shorts_analyze:
+                result = {"success": False, "error": "shorts_engine import failed"}
+            else:
+                result = shorts_analyze(
+                    video_path=args.video,
+                    mic_track=args.mic_track,
+                    desktop_track=args.desktop_track,
+                    model_size=args.model_size,
+                    max_candidates=args.max_candidates,
+                )
+
+        elif args.command == "shorts_export":
+            if not shorts_export_fn:
+                result = {"success": False, "error": "shorts_exporter import failed"}
+            elif not args.shorts_data_file:
+                result = {"success": False, "error": "No --shorts-data-file provided"}
+            else:
+                with open(args.shorts_data_file, "r") as f:
+                    data = json.load(f)
+                result = shorts_export_fn(
+                    video_path=data["video_path"],
+                    output_path=data["output_path"],
+                    segments=data["segments"],
+                    webcam_region=data.get("webcam_region"),
+                    desktop_crop=data.get("desktop_crop"),
+                    mic_track=data.get("mic_track", 0),
+                    desktop_track=data.get("desktop_track", -1),
+                    mic_volume=data.get("mic_volume", 1.0),
+                    desktop_volume=data.get("desktop_volume", 1.0),
+                    video_width=data.get("video_width", 1920),
+                    video_height=data.get("video_height", 1080),
+                    title=data.get("title", ""),
+                )
 
         elif args.command == "delete_webcam_region":
             regions = []

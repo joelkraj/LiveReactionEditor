@@ -270,23 +270,32 @@ async fn editor_analyze(
     min_silence_duration: f64,
     max_zoom: f64,
     zoom_speed: String,
+    use_whisper: Option<bool>,
+    whisper_model_size: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let regions_json = webcam_regions
         .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "[]".to_string()))
         .unwrap_or_else(|| "[]".to_string());
+    let whisper_model = whisper_model_size.unwrap_or_else(|| "base".to_string());
+
+    let mut args = vec![
+        "editor_api.py".to_string(), "analyze".to_string(),
+        "--video".to_string(), video_path,
+        "--mic-track".to_string(), mic_track.to_string(),
+        "--desktop-track".to_string(), desktop_track.to_string(),
+        "--webcam-regions".to_string(), regions_json,
+        "--silence-threshold-db".to_string(), silence_threshold_db.to_string(),
+        "--min-silence-duration".to_string(), min_silence_duration.to_string(),
+        "--max-zoom".to_string(), max_zoom.to_string(),
+        "--zoom-speed".to_string(), zoom_speed,
+        "--whisper-model-size".to_string(), whisper_model,
+    ];
+    if use_whisper.unwrap_or(false) {
+        args.push("--use-whisper".to_string());
+    }
 
     let output = std::process::Command::new("python")
-        .args([
-            "editor_api.py", "analyze",
-            "--video", &video_path,
-            "--mic-track", &mic_track.to_string(),
-            "--desktop-track", &desktop_track.to_string(),
-            "--webcam-regions", &regions_json,
-            "--silence-threshold-db", &silence_threshold_db.to_string(),
-            "--min-silence-duration", &min_silence_duration.to_string(),
-            "--max-zoom", &max_zoom.to_string(),
-            "--zoom-speed", &zoom_speed,
-        ])
+        .args(&args)
         .current_dir(get_project_root())
         .env("PATH", get_ffmpeg_path_env())
         .output()
@@ -310,6 +319,54 @@ async fn editor_analyze(
     Ok(result)
 }
 
+/// Run shorts analysis (whisper transcription + reaction detection)
+/// Uses spawn + inherited stderr so Python logs stream to terminal in real-time.
+#[tauri::command]
+async fn shorts_analyze(
+    video_path: String,
+    mic_track: i32,
+    desktop_track: i32,
+    model_size: Option<String>,
+    max_candidates: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    let model = model_size.unwrap_or_else(|| "base".to_string());
+    let max_c = max_candidates.unwrap_or(5);
+
+    eprintln!("[shorts_analyze] Starting: video={}, mic={}, desktop={}", video_path, mic_track, desktop_track);
+
+    let child = std::process::Command::new("python")
+        .args([
+            "editor_api.py", "shorts_analyze",
+            "--video", &video_path,
+            "--mic-track", &mic_track.to_string(),
+            "--desktop-track", &desktop_track.to_string(),
+            "--model-size", &model,
+            "--max-candidates", &max_c.to_string(),
+        ])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit()) // Stream logs to terminal in real-time
+        .spawn()
+        .map_err(|e| format!("Failed to spawn shorts analysis: {}", e))?;
+
+    let output = child.wait_with_output()
+        .map_err(|e| format!("Shorts analysis process failed: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    eprintln!("[shorts_analyze] Python exited with code: {:?}", output.status.code());
+
+    let result = parse_python_result(&stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
 /// Get preview frame at timestamp
 #[tauri::command]
 async fn editor_preview_frame(video_path: String, timestamp: f64) -> Result<serde_json::Value, String> {
@@ -326,6 +383,107 @@ async fn editor_preview_frame(video_path: String, timestamp: f64) -> Result<serd
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let result = parse_python_result(&stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
+/// Export a single short as 9:16 video with webcam overlay + smart crop
+#[tauri::command]
+async fn shorts_export(
+    app: tauri::AppHandle,
+    video_path: String,
+    output_path: String,
+    segments: serde_json::Value,
+    webcam_region: Option<serde_json::Value>,
+    desktop_crop: Option<serde_json::Value>,
+    mic_track: Option<i32>,
+    desktop_track: Option<i32>,
+    video_width: Option<i32>,
+    video_height: Option<i32>,
+    title: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let temp_dir = std::env::temp_dir();
+    let data_file = temp_dir.join("lre_shorts_export_data.json");
+
+    let export_data = serde_json::json!({
+        "video_path": video_path,
+        "output_path": output_path,
+        "segments": segments,
+        "webcam_region": webcam_region,
+        "desktop_crop": desktop_crop,
+        "mic_track": mic_track.unwrap_or(0),
+        "desktop_track": desktop_track.unwrap_or(-1),
+        "video_width": video_width.unwrap_or(1920),
+        "video_height": video_height.unwrap_or(1080),
+        "title": title.unwrap_or_default(),
+    });
+
+    let data_json = serde_json::to_string(&export_data)
+        .map_err(|e| format!("Failed to serialize shorts export data: {}", e))?;
+    std::fs::write(&data_file, &data_json)
+        .map_err(|e| format!("Failed to write shorts data file: {}", e))?;
+
+    eprintln!("[shorts_export] Starting: output={}", output_path);
+
+    let mut child = std::process::Command::new("python")
+        .args([
+            "editor_api.py", "shorts_export",
+            "--shorts-data-file", data_file.to_str().unwrap_or(""),
+        ])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("Failed to start shorts export: {}", e))?;
+
+    // Stream stdout for progress updates
+    let stdout_pipe = child.stdout.take();
+    let app_clone = app.clone();
+
+    let stdout_handle = std::thread::spawn(move || -> String {
+        let mut all_output = String::new();
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if line.contains("\"progress\"") {
+                    if let Ok(progress) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let _ = app_clone.emit("shorts_export_progress", &progress);
+                    }
+                }
+                all_output.push_str(&line);
+                all_output.push('\n');
+            }
+        }
+        all_output
+    });
+
+    let status = child.wait()
+        .map_err(|e| format!("Shorts export process failed: {}", e))?;
+
+    let all_stdout = stdout_handle.join()
+        .map_err(|_| "Failed to join stdout reader thread".to_string())?;
+
+    let _ = std::fs::remove_file(&data_file);
+
+    eprintln!("[shorts_export] Python exited with code: {:?}", status.code());
+
+    if all_stdout.trim().is_empty() {
+        return Err(format!(
+            "Shorts export crashed with no output. Exit code: {:?}.",
+            status.code()
+        ));
+    }
+
+    let result = parse_python_result(&all_stdout)?;
 
     if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
         let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
@@ -497,6 +655,8 @@ pub fn run() {
             editor_analyze,
             editor_preview_frame,
             editor_export,
+            shorts_analyze,
+            shorts_export,
             show_in_folder,
         ])
         .run(tauri::generate_context!())

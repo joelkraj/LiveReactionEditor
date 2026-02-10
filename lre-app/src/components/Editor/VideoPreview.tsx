@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { useEditorStore } from '../../stores/editorStore';
+import { useShortsStore } from '../../stores/shortsStore';
 import { Timeline } from './Timeline';
 
 function formatTime(seconds: number): string {
@@ -23,6 +24,15 @@ export function VideoPreview() {
     addRegion,
     setDrawingMode,
   } = useEditorStore();
+
+  const {
+    isDrawingShortsDesktop,
+    shortsDesktopRegion,
+    setShortsDesktopRegion,
+    setDrawingShortsDesktop,
+  } = useShortsStore();
+
+  const isAnyDrawingMode = isDrawingRegion || isDrawingShortsDesktop;
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -106,7 +116,7 @@ export function VideoPreview() {
 
   // Mouse handlers for drawing
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (!isDrawingRegion) return;
+    if (!isAnyDrawingMode) return;
 
     const pos = screenToVideo(e.clientX, e.clientY);
     if (pos) {
@@ -116,7 +126,7 @@ export function VideoPreview() {
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isDrawingRegion || !drawStart) return;
+    if (!isAnyDrawingMode || !drawStart) return;
 
     const pos = screenToVideo(e.clientX, e.clientY);
     if (pos) {
@@ -125,7 +135,7 @@ export function VideoPreview() {
   };
 
   const handleMouseUp = async () => {
-    if (!isDrawingRegion || !drawStart || !drawCurrent || !videoMeta) return;
+    if (!isAnyDrawingMode || !drawStart || !drawCurrent || !videoMeta) return;
 
     // Calculate region from draw points
     const x = Math.min(drawStart.x, drawCurrent.x);
@@ -143,10 +153,18 @@ export function VideoPreview() {
         h: Math.min(h, videoMeta.height - y),
       };
 
-      await addRegion(region);
+      if (isDrawingShortsDesktop) {
+        setShortsDesktopRegion(region);
+      } else {
+        await addRegion(region);
+      }
     } else {
       // Too small, cancel drawing
-      setDrawingMode(false);
+      if (isDrawingShortsDesktop) {
+        setDrawingShortsDesktop(false);
+      } else {
+        setDrawingMode(false);
+      }
     }
 
     setDrawStart(null);
@@ -155,7 +173,7 @@ export function VideoPreview() {
 
   // Calculate drawing rectangle for overlay
   const getDrawingRect = () => {
-    if (!drawStart || !drawCurrent || !videoMeta || !containerRef.current) return null;
+    if (!drawStart || !drawCurrent || !videoMeta || !containerRef.current || !isAnyDrawingMode) return null;
 
     const rect = containerRef.current.getBoundingClientRect();
     const scaleX = rect.width / videoMeta.width;
@@ -191,7 +209,7 @@ export function VideoPreview() {
 
       <div
         ref={containerRef}
-        className={`video-preview-container ${isDrawingRegion ? 'drawing-mode' : ''}`}
+        className={`video-preview-container ${isAnyDrawingMode ? 'drawing-mode' : ''}`}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -244,8 +262,40 @@ export function VideoPreview() {
           </div>
         )}
 
+        {/* Shorts desktop region overlay */}
+        {shortsDesktopRegion && videoMeta && !isDrawingShortsDesktop && (
+          <div
+            style={{
+              position: 'absolute',
+              left: `${(shortsDesktopRegion.x / videoMeta.width) * 100}%`,
+              top: `${(shortsDesktopRegion.y / videoMeta.height) * 100}%`,
+              width: `${(shortsDesktopRegion.w / videoMeta.width) * 100}%`,
+              height: `${(shortsDesktopRegion.h / videoMeta.height) * 100}%`,
+              border: '2px solid #f59e0b',
+              background: 'rgba(245, 158, 11, 0.1)',
+              borderRadius: '4px',
+              pointerEvents: 'none',
+              zIndex: 5,
+            }}
+          >
+            <span style={{
+              position: 'absolute',
+              top: '-18px',
+              left: '4px',
+              background: '#f59e0b',
+              color: '#000',
+              fontSize: '0.6rem',
+              fontWeight: 700,
+              padding: '1px 6px',
+              borderRadius: '3px',
+            }}>
+              Desktop Crop
+            </span>
+          </div>
+        )}
+
         {/* Drawing rectangle (while drawing) */}
-        {isDrawingRegion && drawingRect && (
+        {isAnyDrawingMode && drawingRect && (
           <div
             className="drawing-rect"
             style={{
@@ -253,14 +303,18 @@ export function VideoPreview() {
               top: drawingRect.top,
               width: drawingRect.width,
               height: drawingRect.height,
+              borderColor: isDrawingShortsDesktop ? '#f59e0b' : undefined,
             }}
           />
         )}
 
         {/* Drawing mode indicator */}
-        {isDrawingRegion && (
+        {isAnyDrawingMode && (
           <div className="drawing-mode-indicator">
-            Click and drag to draw region
+            {isDrawingShortsDesktop
+              ? 'Draw desktop content region for shorts'
+              : 'Click and drag to draw region'
+            }
           </div>
         )}
       </div>

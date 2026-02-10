@@ -12,6 +12,7 @@ import {
   ExportStatus,
   EditorError,
   WebcamRegion,
+  WaveformData,
   DEFAULT_EDIT_SETTINGS,
 } from '../types/editor';
 
@@ -41,6 +42,7 @@ interface EditorState {
   zoomWindows: ZoomWindow[];
   silenceCuts: SilenceCut[];
   stats: AnalysisStats | null;
+  waveform: WaveformData | null;
 
   // Export state
   exportStatus: ExportStatus;
@@ -94,6 +96,7 @@ const initialState = {
   zoomWindows: [],
   silenceCuts: [],
   stats: null,
+  waveform: null,
   exportStatus: 'idle' as ExportStatus,
   exportProgress: { percent: 0, stage: '', eta: 0 },
   outputPath: null,
@@ -281,6 +284,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         zoom_windows: Array<{ start: number; end: number; scale: number; center_x: number; center_y: number }>;
         silence_cuts: Array<{ start: number; end: number }>;
         stats: AnalysisStats;
+        waveform?: WaveformData;
       }>('editor_analyze', {
         videoPath,
         micTrack,
@@ -290,6 +294,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         minSilenceDuration: settings.min_silence_duration,
         maxZoom: settings.max_zoom,
         zoomSpeed: settings.zoom_speed,
+        useWhisper: settings.use_whisper,
+        whisperModelSize: settings.whisper_model_size,
       });
 
       const segments: Segment[] = result.segments.map(s => ({
@@ -320,6 +326,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         zoomWindows,
         silenceCuts,
         stats: result.stats,
+        waveform: result.waveform ?? null,
       });
     } catch (e) {
       console.error('Analysis failed:', e);

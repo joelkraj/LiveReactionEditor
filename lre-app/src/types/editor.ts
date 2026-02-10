@@ -56,11 +56,21 @@ export interface AnalysisStats {
   max_zoom_used: number;
 }
 
+export interface WaveformData {
+  mic_rms: number[];
+  desktop_rms: number[];
+  context: ('webcam' | 'desktop')[];
+  sample_count: number;
+  duration: number;
+}
+
 export interface EditSettings {
   silence_threshold_db: number;   // -70 to -20, default -40
   min_silence_duration: number;   // 1 to 10, default 3.0
   max_zoom: number;               // 1.5 to 3.0, default 2.5
   zoom_speed: 'smooth' | 'medium' | 'snappy' | 'instant';
+  use_whisper: boolean;           // use whisper for speech detection
+  whisper_model_size: 'tiny' | 'base' | 'small';
 }
 
 export interface ExportProgress {
@@ -84,5 +94,7 @@ export const DEFAULT_EDIT_SETTINGS: EditSettings = {
   silence_threshold_db: -40,
   min_silence_duration: 1.5,
   max_zoom: 2.5,
-  zoom_speed: 'medium',
+  zoom_speed: 'instant',
+  use_whisper: false,
+  whisper_model_size: 'base',
 };

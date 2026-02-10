@@ -7,6 +7,7 @@ import { EditSettings } from "../components/Editor/EditSettings";
 import { ActionButtons } from "../components/Editor/ActionButtons";
 import { AnalysisStats } from "../components/Editor/AnalysisStats";
 import { ExportProgressModal } from "../components/Editor/ExportProgressModal";
+import { ShortsPanel } from "../components/Editor/ShortsPanel";
 import { ProgressBar } from "../components/shared/ProgressBar";
 
 function formatTime(seconds: number): string {
@@ -186,6 +187,9 @@ export default function EditorView() {
 
             {/* Action Buttons */}
             <ActionButtons />
+
+            {/* Shorts Generator */}
+            <ShortsPanel />
 
             {/* Modals */}
             <ExportProgressModal />

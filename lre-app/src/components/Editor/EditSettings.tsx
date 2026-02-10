@@ -58,6 +58,20 @@ export function EditSettings() {
           onChange={(val) => updateSettings({ zoom_speed: val as 'smooth' | 'medium' | 'snappy' | 'instant' })}
         />
       </div>
+
+      <div className="settings-row" style={{ marginTop: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '13px' }}>
+          <input
+            type="checkbox"
+            checked={settings.use_whisper}
+            onChange={(e) => updateSettings({ use_whisper: e.target.checked })}
+          />
+          Whisper Speech Detection
+        </label>
+        <span style={{ fontSize: '11px', color: '#888' }}>
+          (more accurate, slower)
+        </span>
+      </div>
     </div>
   );
 }
