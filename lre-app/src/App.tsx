@@ -2,10 +2,11 @@ import { useState } from "react";
 import LiveView from "./views/LiveView";
 import EditorView from "./views/EditorView";
 import DashboardView from "./views/DashboardView";
+import ShortsFactoryView from "./views/ShortsFactoryView";
 import SettingsView from "./views/SettingsView";
 import "./App.css";
 
-type TabId = "live" | "editor" | "dashboard" | "settings";
+type TabId = "live" | "editor" | "shorts_factory" | "dashboard" | "settings";
 
 function App() {
   const [activeTab, setActiveTab] = useState<TabId>("live");
@@ -13,6 +14,7 @@ function App() {
   const tabs: { id: TabId; label: string; icon: string }[] = [
     { id: "live", label: "Live Chat", icon: "🎙️" },
     { id: "editor", label: "Video Editor", icon: "🎬" },
+    { id: "shorts_factory", label: "Shorts Factory", icon: "📱" },
     { id: "dashboard", label: "Dashboard", icon: "📊" },
     { id: "settings", label: "Settings", icon: "⚙️" },
   ];
@@ -35,6 +37,7 @@ function App() {
       <main className="main-content">
         {activeTab === "live" && <LiveView />}
         {activeTab === "editor" && <EditorView />}
+        {activeTab === "shorts_factory" && <ShortsFactoryView />}
         {activeTab === "dashboard" && <DashboardView />}
         {activeTab === "settings" && <SettingsView />}
       </main>

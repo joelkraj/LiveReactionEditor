@@ -32,6 +32,11 @@ class WhisperConfig(BaseModel):
         return "float16" if actual_device == "cuda" else "int8"
 
 
+class WorkspaceConfig(BaseModel):
+    """Workspace directory configuration for v3 pipelines."""
+    base_path: str = ""  # User picks via Settings UI; empty = not configured
+
+
 class AudioConfig(BaseModel):
     """Audio capture configuration."""
     mic_device: Optional[str] = None
@@ -88,6 +93,7 @@ class Config(BaseSettings):
     4. Default values
     """
     
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     whisper: WhisperConfig = Field(default_factory=WhisperConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     chat: ChatConfig = Field(default_factory=ChatConfig)

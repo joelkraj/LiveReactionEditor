@@ -102,18 +102,33 @@ def _extract_audio_to_file(
 
 
 # ---------------------------------------------------------------------------
-# Model loading (GPU → CPU fallback)
+# Model loading (GPU → CPU fallback, cached)
 # ---------------------------------------------------------------------------
+
+_cached_model = None
+_cached_model_size = None
+_cuda_failed = False
+
 
 def _load_whisper_model(model_size: str = "base"):
     """
     Load faster-whisper model with automatic GPU/CPU fallback.
-    Verifies inference works to catch missing CUDA libs early.
+    Caches the model globally so subsequent jobs reuse it instantly.
     """
+    global _cached_model, _cached_model_size, _cuda_failed
+
+    if _cached_model is not None and _cached_model_size == model_size:
+        log.info("Reusing cached whisper model (size=%s)", model_size)
+        return _cached_model
+
     from faster_whisper import WhisperModel
     import numpy as np
 
-    for device, compute in [("cuda", "float16"), ("cpu", "int8")]:
+    devices = [("cuda", "float16"), ("cpu", "int8")]
+    if _cuda_failed:
+        devices = [("cpu", "int8")]
+
+    for device, compute in devices:
         try:
             log.info("Loading whisper: model=%s device=%s compute=%s",
                      model_size, device, compute)
@@ -125,11 +140,14 @@ def _load_whisper_model(model_size: str = "base"):
             list(model.transcribe(test_audio)[0])
 
             log.info("Whisper model verified on %s", device)
+            _cached_model = model
+            _cached_model_size = model_size
             return model
         except Exception as e:
             log.warning("Whisper failed on %s: %s", device, e)
             if device == "cuda":
-                log.info("Falling back to CPU...")
+                _cuda_failed = True
+                log.info("Falling back to CPU (CUDA disabled for future jobs)...")
                 continue
             raise
 
@@ -195,9 +213,6 @@ def transcribe_offline(
 
         log.info("Whisper offline: %d words, lang=%s, dur=%.1fs",
                  len(words), info.language, info.duration)
-
-        # Free model memory
-        del model
 
         return transcript
 

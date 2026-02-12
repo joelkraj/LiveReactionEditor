@@ -2,15 +2,15 @@
 Exporter — reliable video export engine.
 
 Strategy:
-  1. Render each kept segment as one file with audio + video:
-     - Single input: the original video file (audio + video share timestamps)
-     - Zoom sub-chunks handled internally via split+trim+crop+concat
-       inside a single filter_complex per segment
-     - Audio mixed/trimmed from the same input with crossfade at cut boundaries
-  2. Concat all segment files (A+V) with concat demuxer
-  3. Output final MP4 with +faststart
+  1. Premix audio (mic + desktop) into a single AAC file
+  2. Render each kept segment as a video chunk:
+     - Desktop segments: encode with no crop filter (just scale to target)
+     - Webcam segments: split by zoom_windows, each sub-chunk gets crop+scale
+  3. Concat all chunks with concat demuxer
+  4. Mux premixed audio onto concatenated video
+  5. Output final MP4 with +faststart
 
-Audio and video stay in sync because they come from the same source file.
+All chunks are encoded with identical settings to avoid concat failures.
 Progress is printed as JSON lines to stdout.
 """
 
@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -164,6 +166,53 @@ def _intersect_zoom_windows(
     return result
 
 
+def _build_render_plan(
+    segments: List[Dict[str, Any]],
+    zoom_windows: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Build a flat list of render chunks from segments + zoom_windows.
+    Each chunk: {start, end, scale, center_x, center_y, context}
+    """
+    chunks: List[Dict[str, Any]] = []
+
+    for seg in segments:
+        ctx = seg.get("context", "desktop")
+        if ctx == "desktop":
+            # No zoom for desktop
+            chunks.append({
+                "start": seg["start"],
+                "end": seg["end"],
+                "scale": 1.0,
+                "center_x": 0.5,
+                "center_y": 0.5,
+                "context": "desktop",
+            })
+        else:
+            # Webcam: intersect with zoom windows
+            sub_chunks = _intersect_zoom_windows(seg["start"], seg["end"], zoom_windows)
+            for sc in sub_chunks:
+                sc["context"] = "webcam"
+                chunks.append(sc)
+
+    # Merge adjacent chunks with same scale/center to avoid excessive FFmpeg calls
+    if len(chunks) <= 1:
+        return chunks
+    merged: List[Dict[str, Any]] = [chunks[0]]
+    for c in chunks[1:]:
+        prev = merged[-1]
+        same_scale = abs(prev.get("scale", 1.0) - c.get("scale", 1.0)) < 0.001
+        same_center = (abs(prev.get("center_x", 0.5) - c.get("center_x", 0.5)) < 0.001 and
+                       abs(prev.get("center_y", 0.5) - c.get("center_y", 0.5)) < 0.001)
+        contiguous = abs(prev["end"] - c["start"]) < 0.05
+        same_ctx = prev.get("context") == c.get("context")
+        if same_scale and same_center and contiguous and same_ctx:
+            prev["end"] = c["end"]
+        else:
+            merged.append(c)
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Main export
 # ---------------------------------------------------------------------------
@@ -218,47 +267,49 @@ def _do_export(
         _emit_progress(0, "Detecting encoder...")
         encoder, encoder_args = _detect_encoder()
 
-        # --- Step 1: Render each segment (video + audio from same source) ---
-        _emit_progress(2, "Preparing...")
-        total_segments = len(segments)
-        if total_segments == 0:
+        # --- Step 1: Premix audio ---
+        _emit_progress(2, "Mixing audio...")
+        audio_path = temp_dir / "audio.aac"
+        _premix_audio(video_path, str(audio_path), mic_track, desktop_track, segments)
+
+        # --- Step 2: Build render plan ---
+        log.info("Export received %d segments, %d zoom_windows", len(segments), len(zoom_windows))
+        for i, seg in enumerate(segments):
+            log.info("  Segment %d: %.3f-%.3f context=%s", i, seg["start"], seg["end"], seg.get("context", "MISSING"))
+        for i, zw in enumerate(zoom_windows[:5]):
+            log.info("  ZoomWindow %d: %.3f-%.3f scale=%.3f", i, zw["start"], zw["end"], zw["scale"])
+        if len(zoom_windows) > 5:
+            log.info("  ... and %d more zoom windows", len(zoom_windows) - 5)
+
+        render_plan = _build_render_plan(segments, zoom_windows)
+        total_chunks = len(render_plan)
+        zoomed_chunks = sum(1 for c in render_plan if c.get("scale", 1.0) > 1.01)
+        log.info("Render plan: %d total chunks, %d with zoom applied", total_chunks, zoomed_chunks)
+        if total_chunks == 0:
             return {"success": False, "error": "No segments to export"}
 
-        segment_paths: List[str] = []
-        for i, seg in enumerate(segments):
-            pct = 5 + int((i / total_segments) * 85)
-            _emit_progress(pct, f"Rendering segment {i + 1}/{total_segments}")
+        # --- Step 3: Render video chunks ---
+        chunk_paths: List[str] = []
+        for i, chunk in enumerate(render_plan):
+            pct = 5 + int((i / total_chunks) * 80)
+            _emit_progress(pct, f"Rendering chunk {i + 1}/{total_chunks}")
 
-            # Get zoom sub-chunks for this segment
-            ctx = seg.get("context", "desktop")
-            if ctx == "desktop":
-                sub_chunks = [{
-                    "start": seg["start"], "end": seg["end"],
-                    "scale": 1.0, "center_x": 0.5, "center_y": 0.5,
-                }]
-            else:
-                sub_chunks = _intersect_zoom_windows(
-                    seg["start"], seg["end"], zoom_windows,
-                )
-
-            seg_path = str(temp_dir / f"seg_{i:05d}.mp4")
-            _render_segment(
-                video_path, seg_path, seg,
-                sub_chunks, video_width, video_height,
-                mic_track, desktop_track,
+            chunk_path = str(temp_dir / f"chunk_{i:05d}.mp4")
+            _render_chunk(
+                video_path, chunk_path, chunk,
+                video_width, video_height,
                 encoder, encoder_args,
-                is_first=(i == 0),
-                is_last=(i == total_segments - 1),
             )
-            segment_paths.append(seg_path)
+            chunk_paths.append(chunk_path)
 
-        # --- Step 2: Concatenate segments ---
-        _emit_progress(92, "Concatenating...")
-        if len(segment_paths) == 1:
-            # Single segment — just copy + faststart
-            _add_faststart(segment_paths[0], output_path)
-        else:
-            _concat_segments(segment_paths, output_path, temp_dir)
+        # --- Step 4: Concatenate ---
+        _emit_progress(88, "Concatenating video...")
+        concat_video_path = str(temp_dir / "concat.mp4")
+        _concat_chunks(chunk_paths, concat_video_path, temp_dir)
+
+        # --- Step 5: Mux audio ---
+        _emit_progress(94, "Muxing audio...")
+        _mux_final(concat_video_path, str(audio_path), output_path)
 
         _emit_progress(100, "Complete")
         return {
@@ -276,144 +327,158 @@ def _do_export(
 
 
 # ---------------------------------------------------------------------------
-# Segment rendering (video + audio from same source)
+# Audio premix
 # ---------------------------------------------------------------------------
 
-_FADE_MS = 0.05  # 50ms crossfade at cut boundaries
-
-
-def _crop_scale_vf(
-    sc: Dict[str, Any],
-    video_width: int,
-    video_height: int,
-) -> str:
-    """Build crop+scale filter string for a zoom sub-chunk."""
-    scale = sc.get("scale", 1.0)
-    if scale > 1.01:
-        crop_w, crop_h, crop_x, crop_y = _compute_crop(
-            scale, sc.get("center_x", 0.5), sc.get("center_y", 0.5),
-            video_width, video_height,
-        )
-        return (
-            f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-            f"scale={video_width}:{video_height}:flags=lanczos,setsar=1"
-        )
-    return f"scale={video_width}:{video_height}:flags=lanczos,setsar=1"
-
-
-def _render_segment(
+def _premix_audio(
     video_path: str,
-    segment_path: str,
-    segment: Dict[str, Any],
-    zoom_sub_chunks: List[Dict[str, Any]],
-    video_width: int,
-    video_height: int,
+    audio_out: str,
     mic_track: int,
     desktop_track: int,
-    encoder: str,
-    encoder_args: List[str],
-    is_first: bool,
-    is_last: bool,
+    segments: List[Dict[str, Any]],
 ) -> None:
     """
-    Render one segment with all zoom transitions + audio in a single ffmpeg call.
-
-    Uses -ss (input seeking) + -t (output duration) so both A/V are seeked
-    together from the same file.  setpts=PTS-STARTPTS normalises any residual
-    timestamp offset to 0.  No trim/atrim needed for single-zoom; multi-zoom
-    uses relative trim after normalisation.
+    Extract and mix audio tracks, trimmed to match kept segments.
+    Produces a single AAC file.
     """
-    seg_start = segment["start"]
-    seg_end = segment["end"]
-    seg_dur = seg_end - seg_start
+    # Build a complex filter to select and concat segment ranges
+    # For simplicity and reliability, we extract full audio then trim+concat
+    # using the segment list.
 
-    if seg_dur <= 0:
+    # Step 1: Extract full mixed audio
+    filter_parts = []
+    inputs = []
+
+    if desktop_track >= 0 and desktop_track != mic_track:
+        # Mix mic + desktop
+        inputs = ["-i", video_path]
+        filter_parts = [
+            f"[0:a:{mic_track}]aformat=sample_rates=48000:channel_layouts=stereo[mic];",
+            f"[0:a:{desktop_track}]aformat=sample_rates=48000:channel_layouts=stereo[desk];",
+            "[mic][desk]amix=inputs=2:duration=longest[mixed]",
+        ]
+        filter_str = "".join(filter_parts)
+        map_arg = "[mixed]"
+    else:
+        # Single track
+        inputs = ["-i", video_path]
+        filter_str = f"[0:a:{mic_track}]aformat=sample_rates=48000:channel_layouts=stereo[mixed]"
+        map_arg = "[mixed]"
+
+    # Extract full mixed audio first
+    full_audio = str(Path(audio_out).parent / "full_audio.aac")
+    cmd = [
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", filter_str,
+        "-map", map_arg,
+        "-c:a", "aac", "-b:a", "192k",
+        full_audio,
+    ]
+    _run_ffmpeg(cmd, "audio premix")
+
+    # Now trim and concat segments from the full audio
+    # Build concat filter for audio segments
+    if len(segments) == 1:
+        # Simple case: single segment
+        seg = segments[0]
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", str(seg["start"]), "-t", str(seg["end"] - seg["start"]),
+            "-i", full_audio,
+            "-c:a", "aac", "-b:a", "192k",
+            audio_out,
+        ]
+        _run_ffmpeg(cmd, "audio trim")
+    else:
+        # Multi-segment: use concat filter
+        filter_parts = []
+        for i, seg in enumerate(segments):
+            filter_parts.append(
+                f"[0]atrim=start={seg['start']}:end={seg['end']},asetpts=PTS-STARTPTS[a{i}];"
+            )
+        concat_inputs = "".join(f"[a{i}]" for i in range(len(segments)))
+        filter_parts.append(f"{concat_inputs}concat=n={len(segments)}:v=0:a=1[outa]")
+        filter_str = "".join(filter_parts)
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", full_audio,
+            "-filter_complex", filter_str,
+            "-map", "[outa]",
+            "-c:a", "aac", "-b:a", "192k",
+            audio_out,
+        ]
+        _run_ffmpeg(cmd, "audio segment concat")
+
+    # Clean up full audio
+    try:
+        os.remove(full_audio)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Chunk rendering
+# ---------------------------------------------------------------------------
+
+def _render_chunk(
+    video_path: str,
+    chunk_path: str,
+    chunk: Dict[str, Any],
+    video_width: int,
+    video_height: int,
+    encoder: str,
+    encoder_args: List[str],
+) -> None:
+    """Render a single video chunk (no audio)."""
+    start = chunk["start"]
+    duration = chunk["end"] - chunk["start"]
+    scale = chunk.get("scale", 1.0)
+    cx = chunk.get("center_x", 0.5)
+    cy = chunk.get("center_y", 0.5)
+
+    if duration <= 0:
         return
 
-    n = len(zoom_sub_chunks)
-
-    # --- Video filter chain ---
-    # After -ss, timestamps may or may not be rebased; setpts normalises to 0.
-    if n <= 1:
-        # Single zoom level — no trim needed (-ss/-t handle timing)
-        sc = zoom_sub_chunks[0] if zoom_sub_chunks else {
-            "scale": 1.0, "center_x": 0.5, "center_y": 0.5,
-        }
-        crop_scale = _crop_scale_vf(sc, video_width, video_height)
-        video_filter = f"[0:v]setpts=PTS-STARTPTS,{crop_scale}[vout]"
-    else:
-        # Multiple zoom sub-chunks: normalise → split → relative-trim → concat
-        parts: List[str] = []
-        split_labels = "".join(f"[v{i}]" for i in range(n))
-        parts.append(
-            f"[0:v]setpts=PTS-STARTPTS,split={n}{split_labels}"
+    # Build video filter
+    if scale > 1.01:
+        crop_w, crop_h, crop_x, crop_y = _compute_crop(
+            scale, cx, cy, video_width, video_height,
         )
-
-        for i, sc in enumerate(zoom_sub_chunks):
-            rel_start = max(0.0, sc["start"] - seg_start)
-            rel_end = min(seg_dur, sc["end"] - seg_start)
-            crop_scale = _crop_scale_vf(sc, video_width, video_height)
-            parts.append(
-                f"[v{i}]trim=start={rel_start:.6f}:end={rel_end:.6f},"
-                f"setpts=PTS-STARTPTS,{crop_scale}[s{i}]"
-            )
-
-        concat_in = "".join(f"[s{i}]" for i in range(n))
-        parts.append(f"{concat_in}concat=n={n}:v=1:a=0[vout]")
-        video_filter = ";".join(parts)
-
-    # --- Audio filter chain ---
-    # -ss seeks both A/V together; -t limits output duration.
-    # No atrim needed — just normalise timestamps and optionally mix+fade.
-    if desktop_track >= 0 and desktop_track != mic_track:
-        audio_filter = (
-            f"[0:a:{mic_track}]aformat=sample_rates=48000:channel_layouts=stereo[mic];"
-            f"[0:a:{desktop_track}]aformat=sample_rates=48000:channel_layouts=stereo[desk];"
-            f"[mic][desk]amix=inputs=2:duration=longest,asetpts=PTS-STARTPTS"
-        )
+        vf = f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={video_width}:{video_height}:flags=lanczos"
     else:
-        audio_filter = f"[0:a:{mic_track}]asetpts=PTS-STARTPTS"
-
-    if not is_first:
-        audio_filter += f",afade=t=in:st=0:d={_FADE_MS}"
-    if not is_last:
-        fade_out_start = max(0, seg_dur - _FADE_MS)
-        audio_filter += f",afade=t=out:st={fade_out_start:.6f}:d={_FADE_MS}"
-    audio_filter += "[aout]"
-
-    filter_complex = video_filter + ";" + audio_filter
+        # No zoom — just ensure consistent output size
+        vf = f"scale={video_width}:{video_height}:flags=lanczos"
 
     cmd = [
         "ffmpeg", "-y",
-        "-ss", f"{seg_start:.6f}",
+        "-ss", str(start),
+        "-t", str(duration),
         "-i", video_path,
-        "-t", f"{seg_dur:.6f}",
-        "-filter_complex", filter_complex,
-        "-map", "[vout]", "-map", "[aout]",
+        "-vf", vf,
         "-c:v", encoder, *encoder_args,
-        "-c:a", "aac", "-b:a", "192k",
+        "-an",  # no audio in chunks
         "-pix_fmt", "yuv420p",
-        segment_path,
+        chunk_path,
     ]
-    log.info("Segment %s: start=%.4f dur=%.4f filter=%s",
-             Path(segment_path).stem, seg_start, seg_dur, filter_complex)
-    _run_ffmpeg(cmd, f"render segment {Path(segment_path).stem}")
+    _run_ffmpeg(cmd, f"render chunk {Path(chunk_path).stem}")
 
 
 # ---------------------------------------------------------------------------
 # Concatenation
 # ---------------------------------------------------------------------------
 
-def _concat_segments(
-    segment_paths: List[str],
+def _concat_chunks(
+    chunk_paths: List[str],
     output_path: str,
     temp_dir: Path,
 ) -> None:
-    """Concatenate segment files (each has A+V) into final output."""
+    """Concatenate video chunks using concat demuxer."""
     list_file = temp_dir / "concat_list.txt"
     with open(list_file, "w") as f:
-        for sp in segment_paths:
-            abs_path = str(Path(sp).resolve()).replace("\\", "/").replace("'", "'\\''")
+        for cp in chunk_paths:
+            # Use absolute paths with proper escaping
+            abs_path = str(Path(cp).resolve()).replace("\\", "/").replace("'", "'\\''")
             f.write(f"file '{abs_path}'\n")
 
     cmd = [
@@ -421,22 +486,32 @@ def _concat_segments(
         "-f", "concat", "-safe", "0",
         "-i", str(list_file),
         "-c", "copy",
-        "-movflags", "+faststart",
         output_path,
     ]
-    _run_ffmpeg(cmd, "concat segments")
+    _run_ffmpeg(cmd, "concat")
 
 
-def _add_faststart(input_path: str, output_path: str) -> None:
-    """Re-mux a single file to add faststart flag."""
+# ---------------------------------------------------------------------------
+# Final mux
+# ---------------------------------------------------------------------------
+
+def _mux_final(
+    video_path: str,
+    audio_path: str,
+    output_path: str,
+) -> None:
+    """Mux video + audio into final MP4 with faststart."""
     cmd = [
         "ffmpeg", "-y",
-        "-i", input_path,
-        "-c", "copy",
+        "-i", video_path,
+        "-i", audio_path,
+        "-c:v", "copy",
+        "-c:a", "copy",
         "-movflags", "+faststart",
+        "-shortest",
         output_path,
     ]
-    _run_ffmpeg(cmd, "faststart")
+    _run_ffmpeg(cmd, "final mux")
 
 
 # ---------------------------------------------------------------------------
@@ -448,8 +523,5 @@ def _run_ffmpeg(cmd: List[str], label: str) -> None:
     log.debug("FFmpeg [%s]: %s", label, " ".join(cmd))
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if result.returncode != 0:
-        stderr_tail = result.stderr[-2000:] if result.stderr else "(no stderr)"
-        cmd_str = " ".join(cmd)
-        raise RuntimeError(
-            f"FFmpeg failed ({label}): {stderr_tail}\n\nCommand: {cmd_str}"
-        )
+        stderr_tail = result.stderr[-500:] if result.stderr else "(no stderr)"
+        raise RuntimeError(f"FFmpeg failed ({label}): {stderr_tail}")

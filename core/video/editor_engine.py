@@ -34,9 +34,9 @@ class AnalysisConfig:
     silence_threshold_db: float = -40.0   # dB, UI range -70..-20
     min_silence_duration: float = 1.5     # seconds, UI range 1..10
     max_zoom: float = 2.5                 # UI range 1.5..3.0
-    zoom_speed: str = "medium"            # "smooth" | "medium" | "snappy"
-    use_whisper: bool = False             # use whisper for speech detection
-    whisper_model_size: str = "base"      # "tiny" | "base" | "small"
+    zoom_speed: str = "medium"            # "smooth" | "medium" | "snappy" | "instant"
+    use_whisper: bool = False             # opt-in: whisper speech detection
+    whisper_model_size: str = "base"      # "tiny" | "base" | "small" | "medium"
 
 # ---------------------------------------------------------------------------
 # Internal constants (not exposed)
@@ -44,71 +44,26 @@ class AnalysisConfig:
 
 _FPS = 30                        # RMS timeline resolution
 _DESKTOP_THRESHOLD_DB = -45.0
-_SPEECH_THRESHOLD_DB_FALLBACK = -40.0  # fallback if calibration fails
-_SPEECH_ABOVE_NOISE_DB = 12.0    # speech threshold = noise_floor + this many dB
-_NOISE_FLOOR_PERCENTILE = 0.10   # use 10th percentile of mic RMS as noise floor
+_SPEECH_THRESHOLD_DB = -40.0
 _CONTEXT_DEBOUNCE_FRAMES = 8     # ~0.27s
 _SPEECH_ATTACK_FRAMES = 5        # ~0.17s
 _SPEECH_RELEASE_FRAMES = 12      # ~0.40s
 _SILENCE_EDGE_HOLD = 0.5         # keep 0.5s at edges of cut
 _ZOOM_STEPS = 8                  # micro-step count for easing
 
-def _calibrate_noise_floor(mic_rms: List[float]) -> float:
-    """
-    Auto-detect mic noise floor from the quietest percentile of frames.
-    Returns the calibrated speech threshold as a linear amplitude.
-
-    Method: sort RMS values, take the 10th percentile as the noise floor,
-    then set speech threshold = noise_floor * 10^(12dB/20) ≈ noise_floor * 4x.
-    This adapts to any mic, room, or gain setting.
-    """
-    if not mic_rms:
-        return _db_to_linear(_SPEECH_THRESHOLD_DB_FALLBACK)
-
-    # Filter out true zeros (digital silence / muted frames)
-    nonzero = [v for v in mic_rms if v > 1e-7]
-    if len(nonzero) < 100:
-        # Not enough data to calibrate — use fallback
-        return _db_to_linear(_SPEECH_THRESHOLD_DB_FALLBACK)
-
-    sorted_rms = sorted(nonzero)
-    idx = int(len(sorted_rms) * _NOISE_FLOOR_PERCENTILE)
-    noise_floor = sorted_rms[idx]
-
-    # Speech threshold = noise_floor + _SPEECH_ABOVE_NOISE_DB
-    multiplier = 10.0 ** (_SPEECH_ABOVE_NOISE_DB / 20.0)  # ~4x for 12dB
-    threshold = noise_floor * multiplier
-
-    # Clamp to sane range: at least -55dB, at most -25dB
-    min_thresh = _db_to_linear(-55.0)
-    max_thresh = _db_to_linear(-25.0)
-    threshold = max(min_thresh, min(threshold, max_thresh))
-
-    # Log the calibration result
-    noise_db = 20.0 * math.log10(noise_floor) if noise_floor > 0 else -100
-    thresh_db = 20.0 * math.log10(threshold) if threshold > 0 else -100
-    log.info("Noise floor calibration: floor=%.6f (%.1f dB), speech_threshold=%.6f (%.1f dB)",
-             noise_floor, noise_db, threshold, thresh_db)
-
-    return threshold
-
-
 _ZOOM_SPEED_DURATION = {
     "smooth": 0.50,
     "medium": 0.35,
     "snappy": 0.25,
-    "instant": 0.03,
+    "instant": 0.001,
 }
 
-# Two-phase zoom: per segment, only 2 zoom levels are ever applied.
-# Phase 1 (engage): after _ZOOM_ENGAGE_S of speech → intermediate scale
-# Phase 2 (peak):   after _ZOOM_PEAK_S of speech → always max_zoom
-# The intermediate scale is chosen from _ZOOM_INTERMEDIATE_OPTIONS based
-# on the average RMS energy at the moment speech starts.
-_ZOOM_ENGAGE_S = 0.5     # seconds of speech to trigger intermediate
-_ZOOM_PEAK_S = 3.0       # seconds of speech to trigger max_zoom
-_ZOOM_INTERMEDIATE_OPTIONS = [1.2, 1.5, 1.8, 2.0]  # picked by RMS quartile
-_JCUT_DELAY_S = 0.2      # audio leads video by 0.2s at context transitions
+# Stepped zoom thresholds (continuous speech duration → target scale)
+_ZOOM_STEP_THRESHOLDS = [
+    (0.5, 1.5),   # after 0.5s of speech
+    (2.0, 2.0),   # after 2s
+    (4.0, None),   # after 4s → max_zoom (filled at runtime)
+]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -289,57 +244,35 @@ def analyze(
              webcam_frames, webcam_frames / n_frames * 100,
              desktop_frames, desktop_frames / n_frames * 100)
 
-    # --- 3. Speech detection ---
-    transcript_data = None
+    # --- 3. Speech detection (whisper or RMS hysteresis) ---
+    transcript = None
+    speech_active: List[bool] = []
 
     if config.use_whisper:
-        # Whisper-based speech detection: ground-truth word timestamps
         try:
             from core.video.whisper_offline import transcribe_offline
-            log.info("Running whisper speech detection (model=%s)...",
-                     config.whisper_model_size)
+            log.info("Running whisper speech detection (model=%s)...", config.whisper_model_size)
             transcript = transcribe_offline(
-                video_path, mic_track, config.whisper_model_size,
+                video_path, mic_track, model_size=config.whisper_model_size,
             )
-            if transcript and transcript.words:
-                speech_active = transcript.speech_timeline(_FPS, n_frames)
-                transcript_data = transcript.to_dict()
-                speech_frames = sum(1 for s in speech_active if s)
-                log.info("Speech (whisper): %d active frames (%.1f%%), %d words",
-                         speech_frames,
-                         speech_frames / n_frames * 100 if n_frames else 0,
-                         len(transcript.words))
-            else:
-                log.warning("Whisper returned no words, falling back to RMS")
-                config = AnalysisConfig(
-                    silence_threshold_db=config.silence_threshold_db,
-                    min_silence_duration=config.min_silence_duration,
-                    max_zoom=config.max_zoom,
-                    zoom_speed=config.zoom_speed,
-                    use_whisper=False,
-                )
+            speech_active = transcript.speech_timeline(_FPS, n_frames)
+            log.info("Whisper: %d words, %.1fs duration",
+                     len(transcript.words), transcript.duration)
         except Exception as e:
-            log.warning("Whisper failed (%s), falling back to RMS", e)
-            config = AnalysisConfig(
-                silence_threshold_db=config.silence_threshold_db,
-                min_silence_duration=config.min_silence_duration,
-                max_zoom=config.max_zoom,
-                zoom_speed=config.zoom_speed,
-                use_whisper=False,
-            )
+            log.warning("Whisper failed, falling back to RMS: %s", e)
+            speech_active = []
 
-    if not config.use_whisper:
-        # RMS-based speech detection (fallback or default)
-        speech_thresh_lin = _calibrate_noise_floor(mic_rms)
+    if not speech_active:
+        speech_thresh_lin = _db_to_linear(_SPEECH_THRESHOLD_DB)
         speech_active = _hysteresis_bool(
             mic_rms, speech_thresh_lin,
             _SPEECH_ATTACK_FRAMES, _SPEECH_RELEASE_FRAMES,
         )
-        speech_thresh_db = 20.0 * math.log10(speech_thresh_lin) if speech_thresh_lin > 0 else -100
-        speech_frames = sum(1 for s in speech_active if s)
-        log.info("Speech (RMS): %d active frames (%.1f%%) out of %d (threshold=%.1f dB)",
-                 speech_frames, speech_frames / n_frames * 100 if n_frames else 0,
-                 n_frames, speech_thresh_db)
+
+    speech_frames = sum(1 for s in speech_active if s)
+    log.info("Speech: %d active frames (%.1f%%) out of %d%s",
+             speech_frames, speech_frames / n_frames * 100 if n_frames else 0,
+             n_frames, " (whisper)" if transcript else " (RMS hysteresis)")
 
     # --- 4. Silence detection ---
     silence_thresh_lin = _db_to_linear(config.silence_threshold_db)
@@ -381,26 +314,16 @@ def analyze(
              webcam_frames, webcam_frames / n_frames * 100,
              cuttable_count, cuttable_count / n_frames * 100)
 
-    # Filter: must meet min duration (edge silences always cut)
+    # Filter: must meet min duration
     silence_cuts: List[Dict[str, float]] = []
     for s_start, s_end in raw_silence_regions:
         dur_frames = s_end - s_start
-
-        # Priority silence cutting: edge silences are ALWAYS cut regardless
-        # of min_silence_duration, so the export starts/ends at exact speech.
-        # Middle silences must meet the min duration threshold.
-        touches_start = s_start <= 1          # within 1 frame of video start
-        touches_end = s_end >= n_frames - 1   # within 1 frame of video end
-        is_edge = touches_start or touches_end
-
-        if not is_edge and dur_frames < min_silence_frames:
+        if dur_frames < min_silence_frames:
             continue
 
-        hold_left = 0 if touches_start else hold_frames
-        hold_right = 0 if touches_end else hold_frames
-
-        cut_start = s_start + hold_left
-        cut_end = s_end - hold_right
+        # Apply edge hold: shrink the cut region to keep natural breaths
+        cut_start = s_start + hold_frames
+        cut_end = s_end - hold_frames
         if cut_start >= cut_end:
             continue
 
@@ -422,29 +345,9 @@ def analyze(
     zoom_windows = _build_zoom_windows(
         speech_active, context_per_frame,
         webcam_regions, config, _FPS, total_duration,
-        mic_rms=mic_rms,
     )
 
-    # --- 7. Downsample RMS + context for frontend waveform ---
-    waveform_points = min(n_frames, 1000)
-    step = max(1, n_frames // waveform_points)
-
-    mic_rms_ds: List[float] = []
-    desktop_rms_ds: List[float] = []
-    context_ds: List[str] = []
-    for i in range(0, n_frames, step):
-        chunk_end = min(i + step, n_frames)
-        # Peak RMS in chunk (better visual than average)
-        mic_rms_ds.append(round(max(mic_rms[i:chunk_end]), 5))
-        if desktop_rms:
-            desktop_rms_ds.append(round(max(desktop_rms[i:chunk_end]) if chunk_end <= len(desktop_rms) else 0, 5))
-        else:
-            desktop_rms_ds.append(0.0)
-        # Majority context in chunk
-        webcam_c = sum(1 for j in range(i, chunk_end) if context_per_frame[j] == "webcam")
-        context_ds.append("webcam" if webcam_c > (chunk_end - i) / 2 else "desktop")
-
-    # --- 8. Stats ---
+    # --- 7. Stats ---
     silence_removed = sum(c["end"] - c["start"] for c in silence_cuts)
     output_duration = sum(s["end"] - s["start"] for s in segments)
     max_zoom_used = max((zw["scale"] for zw in zoom_windows), default=1.0)
@@ -459,23 +362,14 @@ def analyze(
         "max_zoom_used": round(max_zoom_used, 2),
     }
 
-    result = {
+    return {
         "success": True,
         "segments": segments,
         "zoom_windows": zoom_windows,
         "silence_cuts": silence_cuts,
         "stats": stats,
-        "waveform": {
-            "mic_rms": mic_rms_ds,
-            "desktop_rms": desktop_rms_ds,
-            "context": context_ds,
-            "sample_count": len(mic_rms_ds),
-            "duration": round(total_duration, 3),
-        },
+        "transcript": transcript.to_dict() if transcript else None,
     }
-    if transcript_data:
-        result["transcript"] = transcript_data
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -551,37 +445,16 @@ def _get_webcam_center(
     return (0.5, 0.5)
 
 
-def _pick_intermediate_scale(rms_value: float, rms_baseline: float) -> float:
-    """
-    Pick one intermediate zoom scale from 4 options based on RMS energy.
-    Quieter speech → lower option (1.2x), louder → higher (2.0x).
-    """
-    if rms_baseline <= 0 or rms_value <= 0:
-        return _ZOOM_INTERMEDIATE_OPTIONS[1]  # default to 1.5x
-    ratio = rms_value / rms_baseline
-    # Map ratio to quartile index: <0.7 → 0, 0.7-1.0 → 1, 1.0-1.5 → 2, >1.5 → 3
-    if ratio < 0.7:
-        idx = 0
-    elif ratio < 1.0:
-        idx = 1
-    elif ratio < 1.5:
-        idx = 2
-    else:
-        idx = 3
-    return _ZOOM_INTERMEDIATE_OPTIONS[idx]
-
-
-def _target_scale_2phase(
-    speech_dur: float, max_zoom: float, intermediate: float,
-) -> float:
-    """
-    Two-phase zoom: returns 1.0, intermediate, or max_zoom.
-    Only 2 zoom levels are ever applied per speech segment.
-    """
-    if speech_dur >= _ZOOM_PEAK_S:
-        return min(max_zoom, max_zoom)
-    if speech_dur >= _ZOOM_ENGAGE_S:
-        return min(intermediate, max_zoom)
+def _target_scale_for_duration(speech_dur: float, max_zoom: float) -> float:
+    """Determine target stepped scale based on continuous speech duration."""
+    thresholds = [
+        (4.0, max_zoom),
+        (2.0, 2.0),
+        (0.5, 1.5),
+    ]
+    for dur_thresh, scale in thresholds:
+        if speech_dur >= dur_thresh:
+            return min(scale, max_zoom)
     return 1.0
 
 
@@ -592,51 +465,27 @@ def _build_zoom_windows(
     config: AnalysisConfig,
     fps: int,
     total_duration: float,
-    mic_rms: Optional[List[float]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Generate zoom windows driven by speech within webcam-context frames.
 
     Walks every frame. During webcam context, tracks continuous speech duration
-    (weighted by mic energy) and maps it to a progressive zoom scale. During
-    desktop context, zoom is always 1.0 (no edits). Transitions between scales
-    use micro-step easing.
-
-    RMS weighting: louder speech accumulates continuous_speech faster,
-    creating more aggressive zoom for energetic moments and gentler zoom
-    for calm speech. The weight range is 0.5x–2.0x of base rate.
+    and maps it to a progressive zoom scale. During desktop context, zoom is
+    always 1.0 (no edits). Transitions between scales use micro-step easing.
     """
     n_frames = len(speech_active)
     transition_dur = _ZOOM_SPEED_DURATION.get(config.zoom_speed, 0.35)
     zoom_windows: List[Dict[str, Any]] = []
 
-    # Compute RMS baseline for weighting (average of speaking frames only)
-    rms_baseline = 0.0
-    if mic_rms:
-        speaking_rms = [mic_rms[i] for i in range(min(n_frames, len(mic_rms))) if speech_active[i]]
-        rms_baseline = sum(speaking_rms) / len(speaking_rms) if speaking_rms else 0.0
-    log.info("Zoom RMS baseline: %.6f (from %d speaking frames)",
-             rms_baseline, len(speaking_rms) if mic_rms else 0)
-
     current_scale = 1.0
     window_start = 0.0
     continuous_speech = 0.0
     silence_duration = 0.0
-    # Per-speech-run intermediate scale (picked once at onset, held for the run)
-    seg_intermediate = _ZOOM_INTERMEDIATE_OPTIONS[1]  # default
-    prev_ctx = "desktop"
-    jcut_suppress_until = -1.0  # J-cut: suppress zoom until this timestamp
 
     for f in range(n_frames):
         t = f / fps
         ctx = context_per_frame[f] if f < len(context_per_frame) else "desktop"
         is_speaking = speech_active[f]
-
-        # J-cut: when transitioning desktop→webcam, delay zoom by _JCUT_DELAY_S
-        # so the viewer hears the creator before the visual zoom kicks in.
-        if ctx == "webcam" and prev_ctx == "desktop":
-            jcut_suppress_until = t + _JCUT_DELAY_S
-        prev_ctx = ctx
 
         if ctx == "desktop":
             # Desktop context → always scale 1.0, reset speech tracking
@@ -646,22 +495,8 @@ def _build_zoom_windows(
         else:
             # Webcam context → track speech and compute progressive zoom
             if is_speaking:
-                # RMS-weighted accumulation: louder = faster zoom ramp
-                rms_weight = 1.0
-                if mic_rms and rms_baseline > 0 and f < len(mic_rms):
-                    ratio = mic_rms[f] / rms_baseline
-                    # Clamp weight to 0.5x–2.0x range
-                    rms_weight = max(0.5, min(2.0, ratio))
-
-                was_silent = continuous_speech < 0.01
-                continuous_speech += (1.0 / fps) * rms_weight
+                continuous_speech += 1.0 / fps
                 silence_duration = 0.0
-
-                # Pick intermediate scale ONCE at the start of each speech run
-                if was_silent and mic_rms and f < len(mic_rms):
-                    seg_intermediate = _pick_intermediate_scale(
-                        mic_rms[f], rms_baseline,
-                    )
             else:
                 silence_duration += 1.0 / fps
                 if silence_duration > 2.0:
@@ -669,13 +504,7 @@ def _build_zoom_windows(
                 elif silence_duration > 0.8:
                     continuous_speech = max(0, continuous_speech - 1.0 / fps)
 
-            target = _target_scale_2phase(
-                continuous_speech, config.max_zoom, seg_intermediate,
-            )
-
-            # J-cut suppression: hold zoom at 1.0 during the delay window
-            if t < jcut_suppress_until:
-                target = 1.0
+            target = _target_scale_for_duration(continuous_speech, config.max_zoom)
 
         if abs(target - current_scale) > 0.01:
             # Emit current window
@@ -690,12 +519,8 @@ def _build_zoom_windows(
                     "center_y": cy,
                 })
 
-            if config.zoom_speed == "instant":
-                # Instant zoom: jump directly to target scale, no transition
-                current_scale = target
-                window_start = t
-            else:
-                # Animated transition: micro-step easing over transition_dur
+            # Generate transition (skip micro-steps for instant/sub-frame)
+            if transition_dur >= 1.0 / fps:
                 micro_windows = _micro_step_transition(
                     t, current_scale, target, transition_dur,
                     total_duration, webcam_regions,
@@ -703,6 +528,10 @@ def _build_zoom_windows(
                 zoom_windows.extend(micro_windows)
                 current_scale = target
                 window_start = t + transition_dur
+            else:
+                # Instant: jump directly to target scale, no transition
+                current_scale = target
+                window_start = t
 
     # Emit final window
     if window_start < total_duration:
@@ -715,18 +544,6 @@ def _build_zoom_windows(
             "center_y": cy,
         })
 
-    # --- Energy burst detection (laughter/gasps/exclamations) ---
-    # Short loud bursts (>2x average RMS, <0.5s) that aren't sustained speech
-    # get a quick zoom punch for emphasis.
-    if mic_rms and rms_baseline > 0:
-        burst_windows = _detect_energy_bursts(
-            mic_rms, speech_active, context_per_frame,
-            rms_baseline, config.max_zoom, fps, webcam_regions,
-        )
-        if burst_windows:
-            zoom_windows.extend(burst_windows)
-            log.info("Burst detection: %d zoom punches added", len(burst_windows))
-
     # Merge adjacent windows with same scale
     zoom_windows = _merge_zoom_windows(zoom_windows)
 
@@ -737,74 +554,6 @@ def _build_zoom_windows(
              len(zoom_windows), config.max_zoom, config.zoom_speed)
 
     return zoom_windows
-
-
-def _detect_energy_bursts(
-    mic_rms: List[float],
-    speech_active: List[bool],
-    context_per_frame: List[str],
-    rms_baseline: float,
-    max_zoom: float,
-    fps: int,
-    webcam_regions: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """
-    Detect short loud bursts (laughter, gasps, exclamations) that aren't
-    sustained speech. These are high-energy reaction moments that the speech
-    tracker misses because they're too brief to accumulate continuous_speech.
-
-    Criteria:
-    - Webcam context only
-    - RMS > 2x baseline for at least 3 frames (~0.1s)
-    - Burst duration < 0.5s (15 frames)
-    - NOT already in sustained speech (speech_active was False just before)
-
-    Each detected burst gets a quick zoom punch to max_zoom for ~0.3s.
-    """
-    n = min(len(mic_rms), len(speech_active), len(context_per_frame))
-    burst_threshold = rms_baseline * 2.0
-    min_burst_frames = 3       # ~0.1s minimum burst
-    max_burst_frames = int(0.5 * fps)  # 0.5s max
-    punch_duration = 0.3       # how long the zoom punch lasts
-    cooldown_frames = int(1.5 * fps)  # minimum gap between bursts
-
-    bursts: List[Dict[str, Any]] = []
-    last_burst_end = -cooldown_frames
-
-    i = 0
-    while i < n:
-        # Skip non-webcam or quiet frames
-        if context_per_frame[i] != "webcam" or mic_rms[i] < burst_threshold:
-            i += 1
-            continue
-
-        # Check if this is NOT sustained speech (was silent in recent frames)
-        lookback = max(0, i - 5)
-        was_speaking = any(speech_active[j] for j in range(lookback, i))
-
-        # Find burst extent
-        burst_start = i
-        while i < n and mic_rms[i] >= burst_threshold and context_per_frame[i] == "webcam":
-            i += 1
-        burst_end = i
-        burst_len = burst_end - burst_start
-
-        # Validate: right duration, not sustained speech, past cooldown
-        if (min_burst_frames <= burst_len <= max_burst_frames
-                and not was_speaking
-                and burst_start - last_burst_end >= cooldown_frames):
-            t = burst_start / fps
-            cx, cy = _get_webcam_center(t, webcam_regions)
-            bursts.append({
-                "start": round(t, 3),
-                "end": round(t + punch_duration, 3),
-                "scale": round(max_zoom, 3),
-                "center_x": cx,
-                "center_y": cy,
-            })
-            last_burst_end = burst_end
-
-    return bursts
 
 
 def _micro_step_transition(
@@ -820,9 +569,13 @@ def _micro_step_transition(
     Uses ease-in-out curve split into _ZOOM_STEPS sub-windows.
     """
     windows: List[Dict[str, Any]] = []
-    step_dur = duration / _ZOOM_STEPS
+    # Ensure each step is at least one frame long to avoid sub-frame chunks
+    # that break FFmpeg rendering during export
+    frame_dur = 1.0 / 30  # minimum step = 1 frame at 30fps
+    num_steps = max(1, min(_ZOOM_STEPS, int(duration / frame_dur)))
+    step_dur = duration / num_steps
 
-    for i in range(_ZOOM_STEPS):
+    for i in range(num_steps):
         t0 = start_time + i * step_dur
         t1 = start_time + (i + 1) * step_dur
         if t0 >= max_time:
@@ -830,7 +583,7 @@ def _micro_step_transition(
         t1 = min(t1, max_time)
 
         # Ease-in-out interpolation
-        progress = (i + 0.5) / _ZOOM_STEPS
+        progress = (i + 0.5) / num_steps
         ease = 0.5 - 0.5 * math.cos(math.pi * progress)
         scale = from_scale + (to_scale - from_scale) * ease
 

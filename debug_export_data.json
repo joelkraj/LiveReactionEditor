@@ -1,0 +1,232 @@
+{
+  "desktop_track": 1,
+  "mic_track": 0,
+  "output_path": "C:\\Users\\Yeyian PC\\Videos\\2026-02-10 12-35-03_edited.mp4",
+  "segments": [
+    {
+      "context": "webcam",
+      "end": 0.5,
+      "start": 0
+    },
+    {
+      "context": "webcam",
+      "end": 3.4,
+      "start": 0.633
+    },
+    {
+      "context": "webcam",
+      "end": 5.767,
+      "start": 4.167
+    },
+    {
+      "context": "desktop",
+      "end": 21.4,
+      "start": 6.867
+    },
+    {
+      "context": "webcam",
+      "end": 22.733,
+      "start": 21.7
+    },
+    {
+      "context": "webcam",
+      "end": 25.033,
+      "start": 22.9
+    },
+    {
+      "context": "webcam",
+      "end": 27.7,
+      "start": 25.8
+    },
+    {
+      "context": "webcam",
+      "end": 32.5,
+      "start": 30.667
+    },
+    {
+      "context": "desktop",
+      "end": 51.667,
+      "start": 33.467
+    },
+    {
+      "context": "webcam",
+      "end": 56.767,
+      "start": 52.367
+    },
+    {
+      "context": "webcam",
+      "end": 60.967,
+      "start": 57.433
+    },
+    {
+      "context": "webcam",
+      "end": 62.933,
+      "start": 61.233
+    },
+    {
+      "context": "desktop",
+      "end": 90.6,
+      "start": 64.067
+    },
+    {
+      "context": "webcam",
+      "end": 93.633,
+      "start": 92.367
+    },
+    {
+      "context": "webcam",
+      "end": 96.7,
+      "start": 95.633
+    },
+    {
+      "context": "webcam",
+      "end": 99.2,
+      "start": 97.767
+    },
+    {
+      "context": "webcam",
+      "end": 101.833,
+      "start": 99.433
+    },
+    {
+      "context": "webcam",
+      "end": 103.133,
+      "start": 102.033
+    },
+    {
+      "context": "desktop",
+      "end": 129.967,
+      "start": 105.7
+    },
+    {
+      "context": "webcam",
+      "end": 137.167,
+      "start": 135
+    },
+    {
+      "context": "desktop",
+      "end": 156.133,
+      "start": 138.9
+    }
+  ],
+  "video_height": 1080,
+  "video_path": "C:\\Users\\Yeyian PC\\Videos\\2026-02-10 12-35-03.mp4",
+  "video_width": 1920,
+  "webcam_regions": [
+    {
+      "end_time": 156.05,
+      "h": 271,
+      "start_time": 0,
+      "w": 439,
+      "x": 19,
+      "y": 801
+    }
+  ],
+  "zoom_windows": [
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 3.2,
+      "scale": 1.5,
+      "start": 1.733
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 5.233,
+      "scale": 2,
+      "start": 3.2
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 7.367,
+      "scale": 2.5,
+      "start": 5.233
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 20.833,
+      "scale": 1.5,
+      "start": 19.133
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 22.867,
+      "scale": 2,
+      "start": 20.833
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 33.967,
+      "scale": 2.5,
+      "start": 22.867
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 52.5,
+      "scale": 1.5,
+      "start": 51.033
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 54.533,
+      "scale": 2,
+      "start": 52.5
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 70.933,
+      "scale": 2.5,
+      "start": 54.533
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 89.033,
+      "scale": 1.5,
+      "start": 87.567
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 91.067,
+      "scale": 2,
+      "start": 89.033
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 106.2,
+      "scale": 2.5,
+      "start": 91.067
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 131.267,
+      "scale": 1.5,
+      "start": 129.4
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 133.3,
+      "scale": 2,
+      "start": 131.267
+    },
+    {
+      "center_x": 0.1242,
+      "center_y": 0.8671,
+      "end": 139.4,
+      "scale": 2.5,
+      "start": 133.3
+    }
+  ]
+}

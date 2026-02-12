@@ -6,6 +6,15 @@ use tauri::{Emitter, Manager, State, Window};
 /// Holds the Python backend process
 struct PythonProcess(Mutex<Option<Child>>);
 
+/// Holds the batch automation Python process
+struct BatchProcess(Mutex<Option<Child>>);
+
+/// Holds the hotkey logger Python process
+struct HotkeyProcess(Mutex<Option<Child>>);
+
+/// Holds the Shorts Factory batch automation Python process
+struct SFBatchProcess(Mutex<Option<Child>>);
+
 /// Get the project root directory (parent of lre-app)
 fn get_project_root() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -270,32 +279,23 @@ async fn editor_analyze(
     min_silence_duration: f64,
     max_zoom: f64,
     zoom_speed: String,
-    use_whisper: Option<bool>,
-    whisper_model_size: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let regions_json = webcam_regions
         .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "[]".to_string()))
         .unwrap_or_else(|| "[]".to_string());
-    let whisper_model = whisper_model_size.unwrap_or_else(|| "base".to_string());
-
-    let mut args = vec![
-        "editor_api.py".to_string(), "analyze".to_string(),
-        "--video".to_string(), video_path,
-        "--mic-track".to_string(), mic_track.to_string(),
-        "--desktop-track".to_string(), desktop_track.to_string(),
-        "--webcam-regions".to_string(), regions_json,
-        "--silence-threshold-db".to_string(), silence_threshold_db.to_string(),
-        "--min-silence-duration".to_string(), min_silence_duration.to_string(),
-        "--max-zoom".to_string(), max_zoom.to_string(),
-        "--zoom-speed".to_string(), zoom_speed,
-        "--whisper-model-size".to_string(), whisper_model,
-    ];
-    if use_whisper.unwrap_or(false) {
-        args.push("--use-whisper".to_string());
-    }
 
     let output = std::process::Command::new("python")
-        .args(&args)
+        .args([
+            "editor_api.py", "analyze",
+            "--video", &video_path,
+            "--mic-track", &mic_track.to_string(),
+            "--desktop-track", &desktop_track.to_string(),
+            "--webcam-regions", &regions_json,
+            "--silence-threshold-db", &silence_threshold_db.to_string(),
+            "--min-silence-duration", &min_silence_duration.to_string(),
+            "--max-zoom", &max_zoom.to_string(),
+            "--zoom-speed", &zoom_speed,
+        ])
         .current_dir(get_project_root())
         .env("PATH", get_ffmpeg_path_env())
         .output()
@@ -319,54 +319,6 @@ async fn editor_analyze(
     Ok(result)
 }
 
-/// Run shorts analysis (whisper transcription + reaction detection)
-/// Uses spawn + inherited stderr so Python logs stream to terminal in real-time.
-#[tauri::command]
-async fn shorts_analyze(
-    video_path: String,
-    mic_track: i32,
-    desktop_track: i32,
-    model_size: Option<String>,
-    max_candidates: Option<i32>,
-) -> Result<serde_json::Value, String> {
-    let model = model_size.unwrap_or_else(|| "base".to_string());
-    let max_c = max_candidates.unwrap_or(5);
-
-    eprintln!("[shorts_analyze] Starting: video={}, mic={}, desktop={}", video_path, mic_track, desktop_track);
-
-    let child = std::process::Command::new("python")
-        .args([
-            "editor_api.py", "shorts_analyze",
-            "--video", &video_path,
-            "--mic-track", &mic_track.to_string(),
-            "--desktop-track", &desktop_track.to_string(),
-            "--model-size", &model,
-            "--max-candidates", &max_c.to_string(),
-        ])
-        .current_dir(get_project_root())
-        .env("PATH", get_ffmpeg_path_env())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit()) // Stream logs to terminal in real-time
-        .spawn()
-        .map_err(|e| format!("Failed to spawn shorts analysis: {}", e))?;
-
-    let output = child.wait_with_output()
-        .map_err(|e| format!("Shorts analysis process failed: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    eprintln!("[shorts_analyze] Python exited with code: {:?}", output.status.code());
-
-    let result = parse_python_result(&stdout)?;
-
-    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
-        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
-        return Err(error.to_string());
-    }
-
-    Ok(result)
-}
-
 /// Get preview frame at timestamp
 #[tauri::command]
 async fn editor_preview_frame(video_path: String, timestamp: f64) -> Result<serde_json::Value, String> {
@@ -383,107 +335,6 @@ async fn editor_preview_frame(video_path: String, timestamp: f64) -> Result<serd
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let result = parse_python_result(&stdout)?;
-
-    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
-        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
-        return Err(error.to_string());
-    }
-
-    Ok(result)
-}
-
-/// Export a single short as 9:16 video with webcam overlay + smart crop
-#[tauri::command]
-async fn shorts_export(
-    app: tauri::AppHandle,
-    video_path: String,
-    output_path: String,
-    segments: serde_json::Value,
-    webcam_region: Option<serde_json::Value>,
-    desktop_crop: Option<serde_json::Value>,
-    mic_track: Option<i32>,
-    desktop_track: Option<i32>,
-    video_width: Option<i32>,
-    video_height: Option<i32>,
-    title: Option<String>,
-) -> Result<serde_json::Value, String> {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-
-    let temp_dir = std::env::temp_dir();
-    let data_file = temp_dir.join("lre_shorts_export_data.json");
-
-    let export_data = serde_json::json!({
-        "video_path": video_path,
-        "output_path": output_path,
-        "segments": segments,
-        "webcam_region": webcam_region,
-        "desktop_crop": desktop_crop,
-        "mic_track": mic_track.unwrap_or(0),
-        "desktop_track": desktop_track.unwrap_or(-1),
-        "video_width": video_width.unwrap_or(1920),
-        "video_height": video_height.unwrap_or(1080),
-        "title": title.unwrap_or_default(),
-    });
-
-    let data_json = serde_json::to_string(&export_data)
-        .map_err(|e| format!("Failed to serialize shorts export data: {}", e))?;
-    std::fs::write(&data_file, &data_json)
-        .map_err(|e| format!("Failed to write shorts data file: {}", e))?;
-
-    eprintln!("[shorts_export] Starting: output={}", output_path);
-
-    let mut child = std::process::Command::new("python")
-        .args([
-            "editor_api.py", "shorts_export",
-            "--shorts-data-file", data_file.to_str().unwrap_or(""),
-        ])
-        .current_dir(get_project_root())
-        .env("PATH", get_ffmpeg_path_env())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("Failed to start shorts export: {}", e))?;
-
-    // Stream stdout for progress updates
-    let stdout_pipe = child.stdout.take();
-    let app_clone = app.clone();
-
-    let stdout_handle = std::thread::spawn(move || -> String {
-        let mut all_output = String::new();
-        if let Some(stdout) = stdout_pipe {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().flatten() {
-                if line.contains("\"progress\"") {
-                    if let Ok(progress) = serde_json::from_str::<serde_json::Value>(&line) {
-                        let _ = app_clone.emit("shorts_export_progress", &progress);
-                    }
-                }
-                all_output.push_str(&line);
-                all_output.push('\n');
-            }
-        }
-        all_output
-    });
-
-    let status = child.wait()
-        .map_err(|e| format!("Shorts export process failed: {}", e))?;
-
-    let all_stdout = stdout_handle.join()
-        .map_err(|_| "Failed to join stdout reader thread".to_string())?;
-
-    let _ = std::fs::remove_file(&data_file);
-
-    eprintln!("[shorts_export] Python exited with code: {:?}", status.code());
-
-    if all_stdout.trim().is_empty() {
-        return Err(format!(
-            "Shorts export crashed with no output. Exit code: {:?}.",
-            status.code()
-        ));
-    }
-
-    let result = parse_python_result(&all_stdout)?;
 
     if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
         let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
@@ -545,6 +396,7 @@ async fn editor_export(
 
     // Stream stdout for progress updates — progress lines are emitted before the final result
     let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let app_clone = app.clone();
 
     let stdout_handle = std::thread::spawn(move || -> String {
@@ -565,6 +417,19 @@ async fn editor_export(
         all_output
     });
 
+    // Drain stderr on a separate thread to prevent pipe buffer deadlock
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut all_stderr = String::new();
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                all_stderr.push_str(&line);
+                all_stderr.push('\n');
+            }
+        }
+        all_stderr
+    });
+
     // Wait for process to complete
     let status = child.wait()
         .map_err(|e| format!("Export process failed: {}", e))?;
@@ -572,6 +437,13 @@ async fn editor_export(
     // Get all stdout
     let all_stdout = stdout_handle.join()
         .map_err(|_| "Failed to join stdout reader thread".to_string())?;
+
+    // Get all stderr and print diagnostics
+    let all_stderr = stderr_handle.join()
+        .map_err(|_| "Failed to join stderr reader thread".to_string())?;
+    if !all_stderr.is_empty() {
+        eprintln!("[editor_export] Python stderr:\n{}", all_stderr);
+    }
 
     // Clean up temp file
     let _ = std::fs::remove_file(&data_file);
@@ -584,6 +456,525 @@ async fn editor_export(
     }
 
     let result = parse_python_result(&all_stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
+/// Start batch watching (long-lived process)
+#[tauri::command]
+fn batch_start_watching(
+    app: tauri::AppHandle,
+    batch_state: State<'_, BatchProcess>,
+    workspace_path: String,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut guard = batch_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Batch process already running".into());
+    }
+
+    let mut child = Command::new("python")
+        .args(["batch_api.py", "start", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start batch process: {}", e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_clone.emit("batch_event", &event);
+                }
+            }
+        }
+    });
+
+    let stderr_pipe = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                eprintln!("[batch] {}", line);
+            }
+        }
+    });
+
+    *guard = Some(child);
+    Ok("Batch watching started".into())
+}
+
+/// Stop batch watching
+#[tauri::command]
+fn batch_stop_watching(batch_state: State<'_, BatchProcess>) -> Result<String, String> {
+    let mut guard = batch_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill batch process: {}", e))?;
+        Ok("Batch watching stopped".into())
+    } else {
+        Ok("No batch process was running".into())
+    }
+}
+
+/// Check if batch process is running
+#[tauri::command]
+fn batch_is_running(batch_state: State<'_, BatchProcess>) -> bool {
+    let guard = batch_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+/// Get all batch jobs from the database
+#[tauri::command]
+async fn batch_get_jobs(workspace_path: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["batch_api.py", "list_jobs", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to list batch jobs: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = parse_python_result(&stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
+/// Delete a batch job
+#[tauri::command]
+async fn batch_delete_job(workspace_path: String, job_id: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["batch_api.py", "delete_job", "--workspace-path", &workspace_path, "--job-id", &job_id])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to delete batch job: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = parse_python_result(&stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
+/// Get batch configuration (webcam regions, analysis settings)
+#[tauri::command]
+async fn batch_get_config(workspace_path: String) -> Result<serde_json::Value, String> {
+    let config_path = std::path::Path::new(&workspace_path).join("batch_config.json");
+
+    if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("Failed to read batch config: {}", e))?;
+        let config: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse batch config: {}", e))?;
+        Ok(config)
+    } else {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// Set webcam regions for batch processing
+#[tauri::command]
+async fn batch_set_webcam_regions(workspace_path: String, regions: serde_json::Value) -> Result<String, String> {
+    let config_path = std::path::Path::new(&workspace_path).join("batch_config.json");
+
+    let mut config = if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("Failed to read batch config: {}", e))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse batch config: {}", e))?
+    } else {
+        serde_json::json!({})
+    };
+
+    config["webcam_regions"] = regions;
+
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap())
+        .map_err(|e| format!("Failed to write batch config: {}", e))?;
+
+    Ok("Webcam regions saved".into())
+}
+
+/// Set analysis config for batch processing
+#[tauri::command]
+async fn batch_set_analysis_config(workspace_path: String, config: serde_json::Value) -> Result<String, String> {
+    let config_path = std::path::Path::new(&workspace_path).join("batch_config.json");
+
+    let mut batch_config = if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("Failed to read batch config: {}", e))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse batch config: {}", e))?
+    } else {
+        serde_json::json!({})
+    };
+
+    batch_config["analysis_config"] = config;
+
+    std::fs::write(&config_path, serde_json::to_string_pretty(&batch_config).unwrap())
+        .map_err(|e| format!("Failed to write batch config: {}", e))?;
+
+    Ok("Analysis config saved".into())
+}
+
+/// Set track config (mic_track, desktop_track) for batch processing
+#[tauri::command]
+async fn batch_set_track_config(workspace_path: String, mic_track: i32, desktop_track: i32) -> Result<String, String> {
+    let config_path = std::path::Path::new(&workspace_path).join("batch_config.json");
+
+    let mut config = if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("Failed to read batch config: {}", e))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse batch config: {}", e))?
+    } else {
+        serde_json::json!({})
+    };
+
+    config["mic_track"] = serde_json::json!(mic_track);
+    config["desktop_track"] = serde_json::json!(desktop_track);
+
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap())
+        .map_err(|e| format!("Failed to write batch config: {}", e))?;
+
+    Ok("Track config saved".into())
+}
+
+// ---------------------------------------------------------------------------
+// Shorts Factory commands
+// ---------------------------------------------------------------------------
+
+/// Analyze a scrolling session for clip detection (streaming progress)
+#[tauri::command]
+async fn sf_analyze_session(
+    app: tauri::AppHandle,
+    workspace_path: String,
+    video_path: String,
+    mic_track: Option<i32>,
+    desktop_track: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mic = mic_track.unwrap_or(0);
+    let desktop = desktop_track.unwrap_or(1);
+
+    let mut child = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.factory_api",
+            "analyze_session",
+            "--workspace", &workspace_path,
+            "--video", &video_path,
+            "--mic-track", &mic.to_string(),
+            "--desktop-track", &desktop.to_string(),
+        ])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start SF analysis: {}", e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let app_clone = app.clone();
+
+    let stdout_handle = std::thread::spawn(move || -> String {
+        let mut all_output = String::new();
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_clone.emit("sf_event", &event);
+                }
+                all_output.push_str(&line);
+                all_output.push('\n');
+            }
+        }
+        all_output
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut all_stderr = String::new();
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                all_stderr.push_str(&line);
+                all_stderr.push('\n');
+            }
+        }
+        all_stderr
+    });
+
+    let status = child.wait()
+        .map_err(|e| format!("SF analysis process failed: {}", e))?;
+
+    let all_stdout = stdout_handle.join()
+        .map_err(|_| "Failed to join stdout reader".to_string())?;
+    let all_stderr = stderr_handle.join()
+        .map_err(|_| "Failed to join stderr reader".to_string())?;
+
+    if !all_stderr.is_empty() {
+        eprintln!("[sf_analyze] Python stderr:\n{}", all_stderr);
+    }
+
+    if all_stdout.trim().is_empty() {
+        return Err(format!("SF analysis crashed. Exit code: {:?}", status.code()));
+    }
+
+    let result = parse_python_result(&all_stdout)?;
+    Ok(result)
+}
+
+/// List all Shorts Factory sessions
+#[tauri::command]
+async fn sf_list_sessions(workspace_path: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.factory_api",
+            "list_sessions",
+            "--workspace", &workspace_path,
+        ])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to list SF sessions: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_python_result(&stdout)
+}
+
+/// Get clips for a session
+#[tauri::command]
+async fn sf_get_clips(workspace_path: String, session_id: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.factory_api",
+            "get_clips",
+            "--workspace", &workspace_path,
+            "--session-id", &session_id,
+        ])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to get SF clips: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_python_result(&stdout)
+}
+
+/// Export selected clips as 9:16 shorts (streaming progress)
+#[tauri::command]
+async fn sf_export_clips(
+    app: tauri::AppHandle,
+    workspace_path: String,
+    session_id: String,
+    clip_ids: String,
+    mic_track: Option<i32>,
+    desktop_track: Option<i32>,
+    mic_volume: Option<f64>,
+    desktop_volume: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mic = mic_track.unwrap_or(0);
+    let desktop = desktop_track.unwrap_or(1);
+    let mic_vol = mic_volume.unwrap_or(1.0);
+    let desk_vol = desktop_volume.unwrap_or(0.8);
+
+    let mut child = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.factory_api",
+            "export_clips",
+            "--workspace", &workspace_path,
+            "--session-id", &session_id,
+            "--clip-ids", &clip_ids,
+            "--mic-track", &mic.to_string(),
+            "--desktop-track", &desktop.to_string(),
+            "--mic-volume", &mic_vol.to_string(),
+            "--desktop-volume", &desk_vol.to_string(),
+        ])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start SF export: {}", e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let app_clone = app.clone();
+
+    let stdout_handle = std::thread::spawn(move || -> String {
+        let mut all_output = String::new();
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_clone.emit("sf_event", &event);
+                }
+                all_output.push_str(&line);
+                all_output.push('\n');
+            }
+        }
+        all_output
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut all_stderr = String::new();
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                all_stderr.push_str(&line);
+                all_stderr.push('\n');
+            }
+        }
+        all_stderr
+    });
+
+    let status = child.wait()
+        .map_err(|e| format!("SF export process failed: {}", e))?;
+
+    let all_stdout = stdout_handle.join()
+        .map_err(|_| "Failed to join stdout reader".to_string())?;
+    let all_stderr = stderr_handle.join()
+        .map_err(|_| "Failed to join stderr reader".to_string())?;
+
+    if !all_stderr.is_empty() {
+        eprintln!("[sf_export] Python stderr:\n{}", all_stderr);
+    }
+
+    if all_stdout.trim().is_empty() {
+        return Err(format!("SF export crashed. Exit code: {:?}", status.code()));
+    }
+
+    let result = parse_python_result(&all_stdout)?;
+    Ok(result)
+}
+
+/// Delete a Shorts Factory session and its clips
+#[tauri::command]
+async fn sf_delete_session(workspace_path: String, session_id: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.factory_api",
+            "delete_session",
+            "--workspace", &workspace_path,
+            "--session-id", &session_id,
+        ])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to delete SF session: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_python_result(&stdout)
+}
+
+/// Start the hotkey logger for Shorts Factory recording
+#[tauri::command]
+fn sf_start_hotkey_logger(
+    hotkey_state: State<'_, HotkeyProcess>,
+    workspace_path: String,
+    session_name: String,
+) -> Result<String, String> {
+    let mut guard = hotkey_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Hotkey logger already running".into());
+    }
+
+    // Build marker file path in shorts_factory/inbox/
+    let marker_path = std::path::Path::new(&workspace_path)
+        .join("shorts_factory")
+        .join("inbox")
+        .join(format!("{}_markers.json", session_name));
+
+    // Ensure directory exists
+    if let Some(parent) = marker_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create marker directory: {}", e))?;
+    }
+
+    let child = Command::new("python")
+        .args([
+            "-m", "core.shorts_factory.hotkey_logger",
+            "--marker-file", marker_path.to_str().unwrap_or(""),
+            "--video-file", &session_name,
+        ])
+        .current_dir(get_project_root())
+        .spawn()
+        .map_err(|e| format!("Failed to start hotkey logger: {}", e))?;
+
+    *guard = Some(child);
+    Ok(marker_path.to_string_lossy().to_string())
+}
+
+/// Stop the hotkey logger
+#[tauri::command]
+fn sf_stop_hotkey_logger(hotkey_state: State<'_, HotkeyProcess>) -> Result<String, String> {
+    let mut guard = hotkey_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill hotkey logger: {}", e))?;
+        Ok("Hotkey logger stopped".into())
+    } else {
+        Ok("No hotkey logger was running".into())
+    }
+}
+
+/// Check if hotkey logger is running
+#[tauri::command]
+fn sf_hotkey_is_running(hotkey_state: State<'_, HotkeyProcess>) -> bool {
+    let guard = hotkey_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+/// Initialize workspace directory structure
+#[tauri::command]
+async fn workspace_setup(base_path: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["editor_api.py", "workspace_setup", "--base-path", &base_path])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to run workspace setup: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = parse_python_result(&stdout)?;
+
+    if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        return Err(error.to_string());
+    }
+
+    Ok(result)
+}
+
+/// Get workspace paths for a given base directory
+#[tauri::command]
+async fn workspace_get_paths(base_path: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["editor_api.py", "workspace_get_paths", "--base-path", &base_path])
+        .current_dir(get_project_root())
+        .output()
+        .map_err(|e| format!("Failed to get workspace paths: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = parse_python_result(&stdout)?;
 
     if result.get("success").and_then(|v| v.as_bool()) == Some(false) {
         let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
@@ -634,6 +1025,96 @@ async fn show_in_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Start Shorts Factory batch automation (long-lived watcher + runner)
+#[tauri::command]
+fn sf_batch_start(
+    app: tauri::AppHandle,
+    sf_batch_state: State<'_, SFBatchProcess>,
+    workspace_path: String,
+) -> Result<String, String> {
+    let mut guard = sf_batch_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("SF batch automation already running".into());
+    }
+
+    let child = Command::new("python")
+        .args(["sf_batch_api.py", "start", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start SF batch automation: {}", e))?;
+
+    // Stream stdout events to frontend
+    let app_clone = app.clone();
+    let mut child_for_thread = child;
+    let stdout = child_for_thread.stdout.take();
+
+    if let Some(stdout) = stdout {
+        let app_stream = app_clone.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_stream.emit("sf_batch_event", &event);
+                }
+            }
+        });
+    }
+
+    *guard = Some(child_for_thread);
+    Ok("SF batch automation started".into())
+}
+
+/// Stop Shorts Factory batch automation
+#[tauri::command]
+fn sf_batch_stop(sf_batch_state: State<'_, SFBatchProcess>) -> Result<String, String> {
+    let mut guard = sf_batch_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill SF batch process: {}", e))?;
+        Ok("SF batch automation stopped".into())
+    } else {
+        Ok("No SF batch automation was running".into())
+    }
+}
+
+/// Check if SF batch automation is running
+#[tauri::command]
+fn sf_batch_is_running(sf_batch_state: State<'_, SFBatchProcess>) -> bool {
+    let guard = sf_batch_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+/// List SF batch jobs
+#[tauri::command]
+async fn sf_batch_get_jobs(workspace_path: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["sf_batch_api.py", "list_jobs", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .output()
+        .map_err(|e| format!("Failed to list SF batch jobs: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_python_result(&stdout)
+}
+
+/// Delete an SF batch job
+#[tauri::command]
+async fn sf_batch_delete_job(workspace_path: String, job_id: String) -> Result<serde_json::Value, String> {
+    let output = Command::new("python")
+        .args(["sf_batch_api.py", "delete_job", "--workspace-path", &workspace_path, "--job-id", &job_id])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .output()
+        .map_err(|e| format!("Failed to delete SF batch job: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_python_result(&stdout)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -642,6 +1123,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(PythonProcess(Mutex::new(None)))
+        .manage(BatchProcess(Mutex::new(None)))
+        .manage(HotkeyProcess(Mutex::new(None)))
+        .manage(SFBatchProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             start_live_chat,
             stop_live_chat,
@@ -655,8 +1139,30 @@ pub fn run() {
             editor_analyze,
             editor_preview_frame,
             editor_export,
-            shorts_analyze,
-            shorts_export,
+            workspace_setup,
+            workspace_get_paths,
+            batch_start_watching,
+            batch_stop_watching,
+            batch_is_running,
+            batch_get_jobs,
+            batch_delete_job,
+            batch_get_config,
+            batch_set_webcam_regions,
+            batch_set_analysis_config,
+            batch_set_track_config,
+            sf_analyze_session,
+            sf_list_sessions,
+            sf_get_clips,
+            sf_export_clips,
+            sf_delete_session,
+            sf_start_hotkey_logger,
+            sf_stop_hotkey_logger,
+            sf_hotkey_is_running,
+            sf_batch_start,
+            sf_batch_stop,
+            sf_batch_is_running,
+            sf_batch_get_jobs,
+            sf_batch_delete_job,
             show_in_folder,
         ])
         .run(tauri::generate_context!())

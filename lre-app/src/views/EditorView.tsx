@@ -1,5 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEditorStore } from "../stores/editorStore";
+import { AutomationPanel } from "../components/Editor/AutomationPanel";
 import { VideoPreview } from "../components/Editor/VideoPreview";
 import { TrackSelector } from "../components/Editor/TrackSelector";
 import { RegionManager } from "../components/Editor/RegionManager";
@@ -7,7 +8,6 @@ import { EditSettings } from "../components/Editor/EditSettings";
 import { ActionButtons } from "../components/Editor/ActionButtons";
 import { AnalysisStats } from "../components/Editor/AnalysisStats";
 import { ExportProgressModal } from "../components/Editor/ExportProgressModal";
-import { ShortsPanel } from "../components/Editor/ShortsPanel";
 import { ProgressBar } from "../components/shared/ProgressBar";
 
 function formatTime(seconds: number): string {
@@ -90,6 +90,9 @@ export default function EditorView() {
                         </div>
                     )}
                 </div>
+
+                {/* Batch Automation Panel */}
+                <AutomationPanel />
 
                 {/* Error display */}
                 {error && (
@@ -188,8 +191,8 @@ export default function EditorView() {
             {/* Action Buttons */}
             <ActionButtons />
 
-            {/* Shorts Generator */}
-            <ShortsPanel />
+            {/* Batch Automation Panel */}
+            <AutomationPanel />
 
             {/* Modals */}
             <ExportProgressModal />

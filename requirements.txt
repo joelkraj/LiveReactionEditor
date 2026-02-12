@@ -21,6 +21,9 @@ rapidfuzz>=3.6.0
 # YouTube metadata (no API key needed)
 yt-dlp>=2024.1.0
 
+# Folder watching for batch automation
+watchdog>=4.0.0
+
 # Development
 pytest>=8.0.0
 pytest-asyncio>=0.23.0

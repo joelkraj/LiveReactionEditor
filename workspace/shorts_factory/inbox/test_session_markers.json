@@ -1,0 +1,11 @@
+{
+  "video_file": "test_session.mp4",
+  "session_start": 1770919345.897529,
+  "markers": [
+    {
+      "type": "start",
+      "time": 110.50076198577881,
+      "wall_clock": 1770919456.3991513
+    }
+  ]
+}
