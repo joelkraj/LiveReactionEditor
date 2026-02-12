@@ -22,6 +22,16 @@ import os
 import sys
 from pathlib import Path
 
+# Load .env from project root
+_env_path = Path(__file__).parent / ".env"
+if _env_path.exists():
+    with open(_env_path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(), value.strip())
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -156,6 +166,140 @@ def cmd_delete_account(workspace_path: str, account_id: str):
     })
 
 
+def cmd_classify(workspace_path: str, content_id: str):
+    """Classify a single content item with AI."""
+    from core.content_manager.classifier import classify_content
+
+    db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+
+    if item["status"] not in ("scanned", "classified"):
+        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scanned'"})
+        return
+
+    result = classify_content(
+        video_path=item["file_path"],
+        content_type=item["type"],
+        duration=item.get("duration_seconds", 0) or 0,
+    )
+
+    if not result:
+        db.update_content(content_id, error_message="Classification failed")
+        _emit({"success": False, "error": "Classification failed (check logs)"})
+        return
+
+    # Store transcript + classification
+    transcript = result.pop("transcript", "")
+    db.update_content(
+        content_id,
+        status="classified",
+        transcript=transcript,
+        classification=json.dumps(result),
+    )
+
+    _emit({
+        "success": True,
+        "command": "classify",
+        "content_id": content_id,
+        "classification": result,
+    })
+
+
+def cmd_classify_all(workspace_path: str):
+    """Classify all unclassified content."""
+    from core.content_manager.classifier import classify_content
+
+    db = _get_db(workspace_path)
+    items = db.get_unclassified_content()
+
+    if not items:
+        _emit({"success": True, "command": "classify_all", "classified": 0, "total": 0})
+        return
+
+    classified = 0
+    failed = 0
+
+    for item in items:
+        log.info("Classifying %s (%s)...", item["file_name"], item["id"])
+
+        result = classify_content(
+            video_path=item["file_path"],
+            content_type=item["type"],
+            duration=item.get("duration_seconds", 0) or 0,
+        )
+
+        if result:
+            transcript = result.pop("transcript", "")
+            db.update_content(
+                item["id"],
+                status="classified",
+                transcript=transcript,
+                classification=json.dumps(result),
+            )
+            classified += 1
+            # Emit progress
+            _emit({
+                "type": "cm_classify_progress",
+                "content_id": item["id"],
+                "file_name": item["file_name"],
+                "classification": result,
+                "progress": classified,
+                "total": len(items),
+            })
+        else:
+            db.update_content(item["id"], error_message="Classification failed")
+            failed += 1
+
+    _emit({
+        "success": True,
+        "command": "classify_all",
+        "classified": classified,
+        "failed": failed,
+        "total": len(items),
+    })
+
+
+def cmd_generate_metadata(workspace_path: str, content_id: str):
+    """Generate upload metadata for a classified content item."""
+    from core.content_manager.metadata import generate_metadata
+
+    db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+
+    if not item.get("classification"):
+        _emit({"success": False, "error": f"Content {content_id} not classified yet"})
+        return
+
+    classification = json.loads(item["classification"])
+    transcript = item.get("transcript", "")
+
+    metadata = generate_metadata(
+        content_type=item["type"],
+        duration=item.get("duration_seconds", 0) or 0,
+        classification=classification,
+        transcript=transcript,
+    )
+
+    if not metadata:
+        _emit({"success": False, "error": "Metadata generation failed (check logs)"})
+        return
+
+    db.update_content(content_id, metadata=json.dumps(metadata))
+
+    _emit({
+        "success": True,
+        "command": "generate_metadata",
+        "content_id": content_id,
+        "metadata": metadata,
+    })
+
+
 def cmd_stats(workspace_path: str):
     """Get inventory statistics."""
     db = _get_db(workspace_path)
@@ -202,6 +346,7 @@ def main():
         choices=[
             "scan", "list_content", "get_content", "delete_content",
             "list_accounts", "add_account", "delete_account", "stats",
+            "classify", "classify_all", "generate_metadata",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -260,6 +405,21 @@ def main():
             _emit({"success": False, "error": "Missing --account-id"})
             return
         cmd_delete_account(args.workspace_path, args.account_id)
+
+    elif args.command == "classify":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_classify(args.workspace_path, args.content_id)
+
+    elif args.command == "classify_all":
+        cmd_classify_all(args.workspace_path)
+
+    elif args.command == "generate_metadata":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_generate_metadata(args.workspace_path, args.content_id)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
