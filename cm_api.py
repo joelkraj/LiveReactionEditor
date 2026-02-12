@@ -300,6 +300,55 @@ def cmd_generate_metadata(workspace_path: str, content_id: str):
     })
 
 
+def cmd_schedule(workspace_path: str, content_id: str,
+                account_id: str = None, scheduled_at: str = None):
+    """Schedule a single content item."""
+    from core.content_manager.scheduler import schedule_content
+
+    db = _get_db(workspace_path)
+    result = schedule_content(db, content_id, account_id, scheduled_at)
+
+    if not result:
+        _emit({"success": False, "error": f"Failed to schedule content {content_id}"})
+        return
+
+    _emit({
+        "success": True,
+        "command": "schedule",
+        "content_id": content_id,
+        "account_id": result.get("account_id"),
+        "scheduled_at": result.get("scheduled_at"),
+    })
+
+
+def cmd_auto_schedule(workspace_path: str):
+    """Auto-schedule all unscheduled classified content."""
+    from core.content_manager.scheduler import auto_schedule_all
+
+    db = _get_db(workspace_path)
+    result = auto_schedule_all(db)
+
+    _emit({
+        "success": True,
+        "command": "auto_schedule",
+        **result,
+    })
+
+
+def cmd_run_cycle(workspace_path: str):
+    """Run the full CM cycle: scan → classify → metadata → schedule → jobs."""
+    from core.content_manager.run_cycle import run_full_cycle
+
+    db = _get_db(workspace_path)
+    result = run_full_cycle(db, workspace_path)
+
+    _emit({
+        "success": True,
+        "command": "run_cycle",
+        **result,
+    })
+
+
 def cmd_stats(workspace_path: str):
     """Get inventory statistics."""
     db = _get_db(workspace_path)
@@ -347,6 +396,7 @@ def main():
             "scan", "list_content", "get_content", "delete_content",
             "list_accounts", "add_account", "delete_account", "stats",
             "classify", "classify_all", "generate_metadata",
+            "schedule", "auto_schedule", "run_cycle",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -356,6 +406,7 @@ def main():
     parser.add_argument("--platform", default="youtube", help="Platform (default: youtube)")
     parser.add_argument("--channel-url", default="", help="Channel URL")
     parser.add_argument("--daily-cap", type=int, default=4, help="Daily upload cap")
+    parser.add_argument("--scheduled-at", help="ISO datetime for scheduling")
     parser.add_argument("--status", help="Filter by status")
     parser.add_argument("--type", dest="content_type", help="Filter by type (longform/short)")
     parser.add_argument("--source", help="Filter by source (editor/shorts_factory)")
@@ -420,6 +471,22 @@ def main():
             _emit({"success": False, "error": "Missing --content-id"})
             return
         cmd_generate_metadata(args.workspace_path, args.content_id)
+
+    elif args.command == "schedule":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_schedule(
+            args.workspace_path, args.content_id,
+            account_id=args.account_id,
+            scheduled_at=args.scheduled_at,
+        )
+
+    elif args.command == "auto_schedule":
+        cmd_auto_schedule(args.workspace_path)
+
+    elif args.command == "run_cycle":
+        cmd_run_cycle(args.workspace_path)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
