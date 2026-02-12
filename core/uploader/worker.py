@@ -1,0 +1,268 @@
+"""
+Upload Worker — sequential job processor using Playwright.
+
+Processes one upload job at a time from the queue. On intervention
+(login/CAPTCHA/2FA), pauses the job and waits for human resolution
+via the UI or Telegram bot.
+
+Runs as a long-lived process spawned by Tauri.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Optional
+
+log = logging.getLogger(__name__)
+
+
+class UploadWorker:
+    """Sequential upload job processor."""
+
+    def __init__(
+        self,
+        db,
+        workspace_path: str,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        self.db = db
+        self.workspace_path = workspace_path
+        self.on_event = on_event or (lambda e: None)
+        self.is_running = False
+        self._current_job_id: Optional[str] = None
+
+    def _emit(self, event_type: str, **kwargs):
+        """Emit an event for UI/Telegram consumption."""
+        event = {"type": event_type, **kwargs}
+        self.on_event(event)
+
+    async def run(self, poll_interval: float = 10.0):
+        """Main worker loop — poll for queued jobs and process them.
+
+        Args:
+            poll_interval: Seconds between queue checks when idle.
+        """
+        self.is_running = True
+        self._emit("worker_started")
+        log.info("Upload worker started")
+
+        try:
+            while self.is_running:
+                job = self.db.get_next_queued_job()
+                if job:
+                    await self._process_job(job)
+                else:
+                    await asyncio.sleep(poll_interval)
+        except asyncio.CancelledError:
+            log.info("Upload worker cancelled")
+        finally:
+            self.is_running = False
+            self._emit("worker_stopped")
+            log.info("Upload worker stopped")
+
+    def stop(self):
+        """Signal the worker to stop after the current job."""
+        self.is_running = False
+
+    async def _process_job(self, job: Dict[str, Any]):
+        """Process a single upload job."""
+        job_id = job["id"]
+        content_id = job["content_id"]
+        account_id = job["account_id"]
+        self._current_job_id = job_id
+
+        log.info("Processing upload job %s (content=%s, account=%s)",
+                 job_id, content_id, account_id)
+
+        # Get content and account info
+        content = self.db.get_content(content_id)
+        account = self.db.get_account(account_id)
+
+        if not content or not account:
+            self.db.update_upload_job(
+                job_id, status="failed",
+                error_message="Content or account not found",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self._emit("job_failed", job_id=job_id, error="Content or account not found")
+            return
+
+        # Parse metadata
+        metadata = {}
+        if content.get("metadata"):
+            try:
+                metadata = json.loads(content["metadata"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        # Select a title (use balanced by default)
+        if "title" not in metadata:
+            metadata["title"] = metadata.get("title_balanced",
+                                             metadata.get("title_clickbait",
+                                                          content.get("file_name", "Untitled")))
+
+        # Default to public visibility
+        if "visibility" not in metadata:
+            metadata["visibility"] = "public"
+
+        # Update job status
+        now = datetime.now(timezone.utc).isoformat()
+        self.db.update_upload_job(job_id, status="running", started_at=now)
+        self._emit("job_started", job_id=job_id, content_id=content_id, account_id=account_id)
+
+        # Get resume point
+        resume_from = job.get("last_success_step")
+
+        try:
+            video_url = await self._run_playwright_upload(
+                account_id=account_id,
+                video_path=content["file_path"],
+                metadata=metadata,
+                job_id=job_id,
+                resume_from=resume_from,
+            )
+
+            # Success
+            self.db.update_upload_job(
+                job_id, status="done",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self.db.update_content(
+                content_id,
+                status="uploaded",
+                uploaded_at=datetime.now(timezone.utc).isoformat(),
+                youtube_video_id=video_url,
+            )
+            self.db.update_account(account_id, last_login_at=now)
+
+            self._emit("job_completed", job_id=job_id, video_url=video_url)
+            log.info("Upload job %s completed: %s", job_id, video_url)
+
+        except _NeedsInterventionError as e:
+            # Pause for human help
+            self.db.update_upload_job(
+                job_id,
+                status=e.reason,
+                current_step=e.step,
+                last_success_step=e.last_step,
+                artifact_path=e.screenshot,
+                error_message=str(e),
+            )
+            self._emit(
+                "job_needs_action",
+                job_id=job_id,
+                reason=e.reason,
+                screenshot=e.screenshot,
+                account_name=account.get("name", "Unknown"),
+            )
+            log.warning("Job %s needs intervention: %s", job_id, e.reason)
+
+        except Exception as e:
+            # Retry or fail
+            retry_count = job.get("retry_count", 0) + 1
+            max_retries = job.get("max_retries", 3)
+
+            if retry_count < max_retries:
+                self.db.update_upload_job(
+                    job_id, status="queued",
+                    retry_count=retry_count,
+                    error_message=str(e),
+                )
+                log.warning("Job %s failed (retry %d/%d): %s",
+                            job_id, retry_count, max_retries, e)
+                self._emit("job_retry", job_id=job_id, retry=retry_count, error=str(e))
+            else:
+                self.db.update_upload_job(
+                    job_id, status="failed",
+                    retry_count=retry_count,
+                    error_message=str(e),
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+                self.db.update_content(content_id, status="scheduled",
+                                       error_message=f"Upload failed: {e}")
+                log.error("Job %s failed permanently: %s", job_id, e)
+                self._emit("job_failed", job_id=job_id, error=str(e))
+
+        finally:
+            self._current_job_id = None
+
+    async def _run_playwright_upload(
+        self,
+        account_id: str,
+        video_path: str,
+        metadata: Dict[str, Any],
+        job_id: str,
+        resume_from: Optional[str] = None,
+    ) -> str:
+        """Run the Playwright upload flow.
+
+        Returns the video URL on success.
+        Raises _NeedsInterventionError or RuntimeError on failure.
+        """
+        from playwright.async_api import async_playwright
+        from .profiles import get_profile_dir
+        from .adapters.youtube import upload_video, NeedsIntervention
+
+        profile_dir = get_profile_dir(self.workspace_path, account_id)
+        last_successful_step = resume_from
+
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=True,
+                viewport={"width": 1280, "height": 800},
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                ],
+            )
+
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+
+                def on_step(step_name):
+                    nonlocal last_successful_step
+                    self.db.update_upload_job(
+                        job_id,
+                        current_step=step_name,
+                        last_success_step=last_successful_step,
+                    )
+                    self._emit("job_step", job_id=job_id, step=step_name)
+                    last_successful_step = step_name
+
+                video_url = await upload_video(
+                    page=page,
+                    video_path=video_path,
+                    metadata=metadata,
+                    workspace_path=self.workspace_path,
+                    job_id=job_id,
+                    resume_from=resume_from,
+                    on_step=on_step,
+                )
+
+                return video_url
+
+            except NeedsIntervention as e:
+                raise _NeedsInterventionError(
+                    reason=e.reason,
+                    step=last_successful_step or "check_login",
+                    last_step=last_successful_step,
+                    screenshot=e.screenshot_path,
+                )
+
+            finally:
+                await context.close()
+
+
+class _NeedsInterventionError(Exception):
+    """Internal error for intervention states."""
+    def __init__(self, reason: str, step: str, last_step: str, screenshot: str):
+        self.reason = reason
+        self.step = step
+        self.last_step = last_step
+        self.screenshot = screenshot
+        super().__init__(f"Needs {reason} at step {step}")
