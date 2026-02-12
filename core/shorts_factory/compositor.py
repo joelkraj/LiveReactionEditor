@@ -518,17 +518,22 @@ def export_clip(
     desktop_track: int = 1,
     mic_volume: float = 1.0,
     desktop_volume: float = 0.8,
+    enable_captions: bool = False,
+    enable_face_zoom: bool = False,
+    caption_font_size: int = 80,
+    caption_font_name: str = "Komika Axis",
+    whisper_model_size: str = "base",
 ) -> bool:
     """
     Export a single clip as a 9:16 vertical reaction short.
 
-    Pure video extraction:
-      - Desktop: motion analysis + black bar removal → pure video only
-      - Webcam: OpenCV face detection centers the crop on the creator
+    Enhanced editing (optional):
+      - Face zoom: random 1.2x zoompan bursts timed with speech for retention
+      - Dynamic captions: Stanimus-style Whisper captions with keyword coloring
 
     Layout:
       Top 65%  — Pure video content (no UI, no bars, no watermarks)
-      Bottom 35% — Creator webcam (face-centered crop)
+      Bottom 35% — Creator webcam (face-centered crop, static frame)
 
     Audio: mic + desktop mixed together.
     Output: 1080x1920
@@ -548,24 +553,124 @@ def export_clip(
     desk_w, desk_h, desk_x, desk_y = _detect_desktop_content(video_path, sample_time)
     cam_w, cam_h, cam_x, cam_y = _detect_face_center(video_path, sample_time)
 
-    # Build the complex filter:
-    # 1. Auto-crop shorts video from detected desktop region
-    # 2. Face-centered webcam crop
-    # 3. Scale each to exact output width (1080px)
-    # 4. Stack vertically
-    # 5. Force exact 1080x1920 output with setsar=1:1
-    # 6. Mix audio tracks
+    # --- Enhanced editing: face zoom + captions ---
+    ass_path = None
+    words = None
+
+    # Transcribe if either captions or face zoom is enabled (both need words)
+    if enable_captions or enable_face_zoom:
+        try:
+            from .transcriber import transcribe_clip
+            words = transcribe_clip(
+                video_path, clip_start, clip_end,
+                mic_track=mic_track, model_size=whisper_model_size,
+            )
+            if words:
+                log.info("Transcribed %d words for clip [%.1f-%.1f]", len(words), clip_start, clip_end)
+            else:
+                log.warning("No words transcribed for clip [%.1f-%.1f]", clip_start, clip_end)
+        except Exception as e:
+            log.warning("Transcription failed: %s", e)
+            words = None
+
+    # Face zoom: build zoom schedule → overlay enable expression
+    zoom_enable_expr = None
+    zoom_factor = 1.2
+    if enable_face_zoom:
+        try:
+            from .webcam_physics import (
+                generate_zoom_schedule,
+                generate_zoom_schedule_no_speech,
+                generate_zoom_enable_expr,
+            )
+            if words:
+                zoom_values = generate_zoom_schedule(
+                    words=words,
+                    clip_duration=duration,
+                    fps=30,
+                )
+            else:
+                # Fallback: random zooms without speech timing
+                zoom_values = generate_zoom_schedule_no_speech(
+                    clip_duration=duration,
+                    fps=30,
+                )
+            zoom_enable_expr = generate_zoom_enable_expr(zoom_values, fps=30)
+            if zoom_enable_expr:
+                log.info("Face zoom: enable expr length %d", len(zoom_enable_expr))
+            else:
+                log.warning("No zoomed frames in schedule, using static")
+        except Exception as e:
+            log.warning("Face zoom failed, using static: %s", e)
+            zoom_enable_expr = None
+
+    # Captions: generate .ASS from transcribed words
+    if enable_captions and words:
+        try:
+            from .subtitle_engine import generate_ass_subtitles, write_ass_file
+            ass_content = generate_ass_subtitles(
+                words,
+                font_name=caption_font_name, font_size=caption_font_size,
+            )
+            ass_path = write_ass_file(ass_content)
+            log.info("Generated %d caption words", len(words))
+        except Exception as e:
+            log.warning("Caption generation failed, exporting without: %s", e)
+            ass_path = None
+
+    # Build the complex filter — always static vstack layout
+    # Desktop stream
     filter_complex = (
-        # Crop detected shorts video area, scale to EXACT output width × desktop height
         f"[0:v]crop={desk_w}:{desk_h}:{desk_x}:{desk_y},"
         f"scale={OUT_W}:{DESKTOP_H}:flags=lanczos,setsar=1:1[desktop];"
-        # Face-centered webcam crop, scale to EXACT output width × webcam height
-        f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
-        f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[webcam];"
-        # Stack vertically → enforce exact 1080x1920
+    )
+
+    # Webcam stream — with optional overlay-based zoom
+    if zoom_enable_expr:
+        # Two-stream approach: normal webcam + zoomed webcam, overlay switches
+        # Normal webcam: full face crop → scale
+        filter_complex += (
+            f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
+            f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[wcam_n];"
+        )
+        # Zoomed webcam: tighter center crop (1/zoom_factor) → scale to same size
+        zw = int(cam_w / zoom_factor)
+        zh = int(cam_h / zoom_factor)
+        zx = cam_x + (cam_w - zw) // 2
+        zy = cam_y + (cam_h - zh) // 2
+        filter_complex += (
+            f"[0:v]crop={zw}:{zh}:{zx}:{zy},"
+            f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[wcam_z];"
+        )
+        # Overlay zoomed on top of normal when enable expr is active
+        filter_complex += (
+            f"[wcam_n][wcam_z]overlay=0:0:enable='{zoom_enable_expr}'[webcam];"
+        )
+        log.info("Face zoom (overlay) active: normal=%dx%d zoomed=%dx%d",
+                 cam_w, cam_h, zw, zh)
+    else:
+        # Static webcam: crop → scale
+        filter_complex += (
+            f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
+            f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[webcam];"
+        )
+
+    # Stack desktop + webcam
+    filter_complex += (
         f"[desktop][webcam]vstack=inputs=2,"
-        f"scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=disable,setsar=1:1[vout];"
-        # Mix audio: mic + desktop
+        f"scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=disable,setsar=1:1"
+    )
+
+    # Add subtitle burn if we have an .ASS file
+    if ass_path:
+        # Escape backslashes and colons for FFmpeg on Windows
+        safe_ass = ass_path.replace("\\", "/").replace(":", "\\:")
+        filter_complex += f",ass='{safe_ass}'"
+
+    filter_complex += "[vout];"
+
+    # Audio mix
+    filter_complex += (
         f"[0:a:{mic_track}]volume={mic_volume}[mic];"
         f"[0:a:{desktop_track}]volume={desktop_volume}[desk];"
         f"[mic][desk]amix=inputs=2:duration=shortest[aout]"
@@ -590,17 +695,12 @@ def export_clip(
         output_path,
     ]
 
-    log.info("Exporting clip [%.1f-%.1f] → %s (desktop crop: %dx%d@%d,%d, webcam crop: %dx%d@%d,%d)",
+    log.info("Exporting clip [%.1f-%.1f] → %s (captions=%s, face_zoom=%s)",
              clip_start, clip_end, output_path,
-             desk_w, desk_h, desk_x, desk_y,
-             cam_w, cam_h, cam_x, cam_y)
+             bool(ass_path), bool(zoom_enable_expr))
 
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=600,
-        )
+        result = subprocess.run(cmd, capture_output=True, timeout=600)
 
         if result.returncode != 0:
             stderr = result.stderr.decode(errors="replace")[-1000:]
@@ -616,6 +716,13 @@ def export_clip(
     except Exception as e:
         log.error("Export failed: %s", e)
         return False
+    finally:
+        # Clean up temp .ASS file
+        if ass_path:
+            try:
+                os.unlink(ass_path)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +738,11 @@ def export_clips_batch(
     desktop_track: int = 1,
     mic_volume: float = 1.0,
     desktop_volume: float = 0.8,
+    enable_captions: bool = False,
+    enable_face_zoom: bool = False,
+    caption_font_size: int = 80,
+    caption_font_name: str = "Komika Axis",
+    whisper_model_size: str = "base",
 ) -> List[Dict[str, Any]]:
     """
     Export multiple clips from a session.
@@ -666,6 +778,11 @@ def export_clips_batch(
             desktop_track=desktop_track,
             mic_volume=mic_volume,
             desktop_volume=desktop_volume,
+            enable_captions=enable_captions,
+            enable_face_zoom=enable_face_zoom,
+            caption_font_size=caption_font_size,
+            caption_font_name=caption_font_name,
+            whisper_model_size=whisper_model_size,
         )
 
         results.append({

@@ -152,6 +152,11 @@ def cmd_export_clips(
     desktop_track: int = 1,
     mic_volume: float = 1.0,
     desktop_volume: float = 0.8,
+    enable_captions: bool = False,
+    enable_face_zoom: bool = False,
+    caption_font_size: int = 80,
+    caption_font_name: str = "Komika Axis",
+    whisper_model_size: str = "base",
 ):
     """Export selected clips from a session as 9:16 shorts."""
     from .compositor import export_clips_batch
@@ -186,6 +191,11 @@ def cmd_export_clips(
         desktop_track=desktop_track,
         mic_volume=mic_volume,
         desktop_volume=desktop_volume,
+        enable_captions=enable_captions,
+        enable_face_zoom=enable_face_zoom,
+        caption_font_size=caption_font_size,
+        caption_font_name=caption_font_name,
+        whisper_model_size=whisper_model_size,
     )
 
     # Update clip statuses
@@ -257,6 +267,11 @@ def main():
     p_export.add_argument("--desktop-track", type=int, default=1)
     p_export.add_argument("--mic-volume", type=float, default=1.0)
     p_export.add_argument("--desktop-volume", type=float, default=0.8)
+    p_export.add_argument("--enable-captions", action="store_true", default=False)
+    p_export.add_argument("--enable-face-zoom", action="store_true", default=False)
+    p_export.add_argument("--caption-font-size", type=int, default=64)
+    p_export.add_argument("--caption-font-name", type=str, default="Komika Axis")
+    p_export.add_argument("--whisper-model-size", type=str, default="base")
 
     # list_sessions
     p_list = sub.add_parser("list_sessions")
@@ -280,8 +295,15 @@ def main():
         ids = [s.strip() for s in args.clip_ids.split(",") if s.strip()]
         cmd_export_clips(
             args.workspace, args.session_id, ids,
-            args.mic_track, args.desktop_track,
-            args.mic_volume, args.desktop_volume,
+            mic_track=args.mic_track,
+            desktop_track=args.desktop_track,
+            mic_volume=args.mic_volume,
+            desktop_volume=args.desktop_volume,
+            enable_captions=args.enable_captions,
+            enable_face_zoom=args.enable_face_zoom,
+            caption_font_size=args.caption_font_size,
+            caption_font_name=args.caption_font_name,
+            whisper_model_size=args.whisper_model_size,
         )
     elif args.command == "list_sessions":
         cmd_list_sessions(args.workspace)

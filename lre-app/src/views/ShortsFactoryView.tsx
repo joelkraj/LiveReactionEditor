@@ -7,6 +7,7 @@ import { getSetting } from '../lib/store';
 import { SessionList } from '../components/ShortsFactory/SessionList';
 import { ClipGrid } from '../components/ShortsFactory/ClipGrid';
 import { FactorySettings } from '../components/ShortsFactory/FactorySettings';
+import { EnhancedSettings } from '../components/ShortsFactory/EnhancedSettings';
 
 export default function ShortsFactoryView() {
   const {
@@ -434,6 +435,23 @@ export default function ShortsFactoryView() {
           onMicVolumeChange={setMicVolume}
           onDesktopVolumeChange={setDesktopVolume}
         />
+
+        {/* Enhanced Editing */}
+        <div style={{
+          background: 'var(--bg-card)', border: '1px solid var(--border-color)',
+          borderRadius: '8px', overflow: 'hidden',
+        }}>
+          <div style={{
+            padding: '0.6rem 0.75rem',
+            fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)',
+            borderBottom: '1px solid var(--border-color)',
+          }}>
+            Enhanced Editing
+          </div>
+          <div style={{ padding: '0.6rem 0.75rem' }}>
+            <EnhancedSettings />
+          </div>
+        </div>
       </div>
 
       {/* Right Panel — Clips */}

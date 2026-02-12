@@ -39,6 +39,11 @@ class SFBatchRunner:
             "desktop_track": 1,
             "mic_volume": 1.0,
             "desktop_volume": 0.8,
+            "enable_captions": True,
+            "enable_face_zoom": True,
+            "caption_font_size": 80,
+            "caption_font_name": "Komika Axis",
+            "whisper_model_size": "base",
         }
         self.is_running = False
         self.is_paused = False
@@ -286,6 +291,11 @@ class SFBatchRunner:
             desktop_track=desktop_track,
             mic_volume=mic_volume,
             desktop_volume=desktop_volume,
+            enable_captions=self.default_config.get("enable_captions", True),
+            enable_face_zoom=self.default_config.get("enable_face_zoom", True),
+            caption_font_size=self.default_config.get("caption_font_size", 80),
+            caption_font_name=self.default_config.get("caption_font_name", "Komika Axis"),
+            whisper_model_size=self.default_config.get("whisper_model_size", "base"),
         )
 
         # Update clip statuses

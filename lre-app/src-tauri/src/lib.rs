@@ -790,6 +790,11 @@ async fn sf_export_clips(
     desktop_track: Option<i32>,
     mic_volume: Option<f64>,
     desktop_volume: Option<f64>,
+    enable_captions: Option<bool>,
+    enable_face_zoom: Option<bool>,
+    caption_font_size: Option<i32>,
+    caption_font_name: Option<String>,
+    whisper_model_size: Option<String>,
 ) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
@@ -798,19 +803,37 @@ async fn sf_export_clips(
     let desktop = desktop_track.unwrap_or(1);
     let mic_vol = mic_volume.unwrap_or(1.0);
     let desk_vol = desktop_volume.unwrap_or(0.8);
+    let captions = enable_captions.unwrap_or(false);
+    let face_zoom = enable_face_zoom.unwrap_or(false);
+    let font_size = caption_font_size.unwrap_or(64);
+    let font_name = caption_font_name.unwrap_or_else(|| "Komika Axis".to_string());
+    let whisper_model = whisper_model_size.unwrap_or_else(|| "base".to_string());
+
+    let mut args_vec = vec![
+        "-m".to_string(), "core.shorts_factory.factory_api".to_string(),
+        "export_clips".to_string(),
+        "--workspace".to_string(), workspace_path.clone(),
+        "--session-id".to_string(), session_id.clone(),
+        "--clip-ids".to_string(), clip_ids.clone(),
+        "--mic-track".to_string(), mic.to_string(),
+        "--desktop-track".to_string(), desktop.to_string(),
+        "--mic-volume".to_string(), mic_vol.to_string(),
+        "--desktop-volume".to_string(), desk_vol.to_string(),
+        "--caption-font-size".to_string(), font_size.to_string(),
+        "--caption-font-name".to_string(), font_name,
+        "--whisper-model-size".to_string(), whisper_model,
+    ];
+    if captions {
+        args_vec.push("--enable-captions".to_string());
+    }
+    if face_zoom {
+        args_vec.push("--enable-face-zoom".to_string());
+    }
+
+    let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
 
     let mut child = Command::new("python")
-        .args([
-            "-m", "core.shorts_factory.factory_api",
-            "export_clips",
-            "--workspace", &workspace_path,
-            "--session-id", &session_id,
-            "--clip-ids", &clip_ids,
-            "--mic-track", &mic.to_string(),
-            "--desktop-track", &desktop.to_string(),
-            "--mic-volume", &mic_vol.to_string(),
-            "--desktop-volume", &desk_vol.to_string(),
-        ])
+        .args(&args_refs)
         .current_dir(get_project_root())
         .env("PATH", get_ffmpeg_path_env())
         .stdout(Stdio::piped())

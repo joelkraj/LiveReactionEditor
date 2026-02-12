@@ -49,6 +49,14 @@ export interface SFBatchJob {
   total_clips: number;
 }
 
+export interface SFEnhancedSettings {
+  enableCaptions: boolean;
+  enableFaceZoom: boolean;
+  captionFontSize: number;
+  captionFontName: string;
+  whisperModelSize: string;
+}
+
 type FactoryStatus = 'idle' | 'analyzing' | 'exporting' | 'error';
 
 interface SFProgress {
@@ -70,6 +78,9 @@ interface ShortsFactoryState {
   // Batch automation
   batchRunning: boolean;
   batchJobs: SFBatchJob[];
+
+  // Enhanced editing settings
+  enhancedSettings: SFEnhancedSettings;
 
   // Status
   status: FactoryStatus;
@@ -108,9 +119,20 @@ interface ShortsFactoryState {
     desktopVolume?: number,
   ) => Promise<void>;
 
+  // Actions — enhanced settings
+  updateEnhancedSettings: (settings: Partial<SFEnhancedSettings>) => void;
+
   // Reset
   reset: () => void;
 }
+
+const defaultEnhancedSettings: SFEnhancedSettings = {
+  enableCaptions: true,
+  enableFaceZoom: true,
+  captionFontSize: 80,
+  captionFontName: 'Komika Axis',
+  whisperModelSize: 'base',
+};
 
 const initialState = {
   sessions: [] as SFSession[],
@@ -119,6 +141,7 @@ const initialState = {
   selectedClipIds: new Set<string>(),
   batchRunning: false,
   batchJobs: [] as SFBatchJob[],
+  enhancedSettings: { ...defaultEnhancedSettings },
   status: 'idle' as FactoryStatus,
   progress: { percent: 0, stage: '' },
   error: null as string | null,
@@ -363,6 +386,7 @@ export const useShortsFactoryStore = create<ShortsFactoryState>((set, get) => ({
     try {
       const clipIdsStr = Array.from(selectedClipIds).join(',');
 
+      const es = get().enhancedSettings;
       await invoke('sf_export_clips', {
         workspacePath,
         sessionId,
@@ -371,6 +395,11 @@ export const useShortsFactoryStore = create<ShortsFactoryState>((set, get) => ({
         desktopTrack,
         micVolume,
         desktopVolume,
+        enableCaptions: es.enableCaptions,
+        enableFaceZoom: es.enableFaceZoom,
+        captionFontSize: es.captionFontSize,
+        captionFontName: es.captionFontName,
+        whisperModelSize: es.whisperModelSize,
       });
 
       set({
@@ -390,6 +419,12 @@ export const useShortsFactoryStore = create<ShortsFactoryState>((set, get) => ({
     } finally {
       if (unlisten) unlisten();
     }
+  },
+
+  updateEnhancedSettings: (settings) => {
+    set((state) => ({
+      enhancedSettings: { ...state.enhancedSettings, ...settings },
+    }));
   },
 
   reset: () => set(initialState),
