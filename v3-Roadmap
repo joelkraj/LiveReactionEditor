@@ -1,0 +1,448 @@
+# LiveReactionEditor — Autonomous Content System: Roadmap v3 (Rebased on v2 App State)
+
+**Status:** Planning
+**Date:** February 10, 2026
+**Author:** Joel + Claude
+**Revision:** v3 — Playwright-first local uploader + Content Manager, built on v2 Long-form Editor
+
+## Executive Summary
+
+LiveReactionEditor (LRE) evolves from a production-ready **long-form reaction editor** into a **local, autonomous creator operating system**.
+
+Creators record:
+
+* **Long-form reactions** (desktop + mic + webcam)
+* **Scrolling sessions** (Shorts Factory input)
+
+They drop files into watched folders. LRE performs:
+
+1. deterministic editing/export (existing v2 long-form engine)
+2. deterministic Shorts Factory generation (new)
+3. AI Content Manager classification + scheduling + metadata (new)
+4. **Local uploading via Playwright** (new) with a **Human Assist** UX for login/captcha/2FA.
+
+**Launch principle:**
+
+> “Fully automated until the platform requires a human. Then we pause, guide, and resume.”
+
+No dependence on Upload-Post or expensive third-party posting APIs.
+
+---
+
+# 1. Current Application Baseline (v2 Reality)
+
+### Repo structure (unchanged)
+
+```
+LiveReactionEditor/
+├── core/                # Python backend (audio/video/chat/context/server)
+├── lre-app/             # Tauri app (React/TS UI + Rust bridge)
+├── overlay-browser/
+├── tests/
+└── docs/
+```
+
+### Proven v2 strengths to preserve
+
+* Long-form editor engine: RMS hysteresis, priority boundary cutting, J-cuts, context-aware zoom windows
+* Export pipeline (FFmpeg), optional Whisper offline timeline
+* WebSocket-driven progress updates / realtime signals
+* Config-driven pipeline (`config.defaults.yaml`)
+* Production-ready Tauri command bridge invoking Python analysis/export
+
+**Implication:** v3 is an *extension* of v2, not a rewrite.
+
+---
+
+# 2. v3 System: Pipelines + Brain + Uploader (Grounded Version)
+
+## Pipelines
+
+1. **Long-form Editor (existing)** → produces edited long-form videos (YouTube)
+2. **Shorts Factory (new)** → produces 50–100 shorts/day from scrolling sessions (on-device)
+3. **Optional Long-form Shorts Generator (later / toggle)** → 3–5 shorts per long video (LLM-assisted) (not required for your personal operating plan)
+
+## Brain
+
+4. **AI Content Manager (new)**
+
+* scans finished content
+* classifies topic/energy/virality
+* assigns to channels/accounts + times
+* generates platform-specific metadata
+* creates upload jobs
+
+## Uploader (launch critical)
+
+5. **Local Upload Worker (new): Playwright + Human Assist**
+
+* runs on user machine
+* persistent browser profiles per account
+* resumable job state machine
+* “needs user action” UI + resume
+
+---
+
+# 3. UI Tabs (Rebased on your existing app UI)
+
+Instead of inventing a totally new tab structure, we extend your current single-editor window into a tabbed layout inside `lre-app`:
+
+**[Editor] [Live Chat] [Shorts Factory] [Content Manager] [Upload Console] [Settings]**
+
+* **Editor**: your current long-form editor UI (timeline, preview, control panel)
+* **Live Chat**: real-time chat during recording/live sessions with chat-to-content analysis
+* **Shorts Factory**: new session ingest/review/export UI
+* **Content Manager**: inventory + schedule + AI reasoning
+* **Upload Console**: job queue + "needs action" + per-account status + resume
+* **Settings**: folder paths, accounts/profiles, LLM budgets, pipeline toggles
+
+---
+
+# 4. Folder Watching + Project Model (Aligned to v2 “single video editing” limitation)
+
+Right now, v2 is “load a file → analyze → export.”
+v3 adds **Project + Batch Ingest**, but still uses your existing engine per file.
+
+## Standardized local workspace
+
+Configurable base path (default):
+`C:\Users\Joel\LiveReactionEditor\workspace\`
+
+```
+workspace/
+  longform/
+    inbox/
+    processing/
+    edited/
+  shorts_factory/
+    inbox/
+    processing/
+    exported/
+  content_manager/
+    ready/
+    scheduled/
+    uploaded/
+    failed/
+  uploader/
+    profiles/
+    artifacts/
+  logs/
+```
+
+**Key point:** This is a workspace convention, not a new repo structure.
+
+---
+
+# 5. Pipeline 1: Long-form Editor → Batch Automation (v2 extension)
+
+## What stays
+
+* `core/video/editor_engine.py` remains the engine of truth
+* J-cuts, priority cutting, zoom windows, whisper timeline are preserved
+
+## What we add
+
+### 5.1 Batch runner (new)
+
+* Watches `workspace/longform/inbox/`
+* Creates a “project” entry per file
+* Runs: analyze → export using the same code paths you already trust
+* Writes output to `workspace/longform/edited/`
+* Emits progress over WebSocket like your current flows
+
+### 5.2 Minimal UI changes
+
+* Add an **Automation panel** to the Editor tab:
+
+  * watch folder toggle
+  * queue list (pending/processing/done)
+  * default config preset applied to new files
+  * “pause batch” / “resume batch”
+
+### Optional toggle
+
+* **Long-form Shorts Generator** is NOT required for your personal plan.
+* Keep as:
+
+  * OFF by default
+  * enabled later as a premium feature or power-user toggle
+
+---
+
+# 6. Pipeline 2: Shorts Factory (New Deterministic Engine)
+
+A new pipeline under `core/shorts_factory/` (inside your existing `core/` pattern).
+
+## Inputs
+
+* scrolling session recording(s)
+* optional hotkey log (already on your Phase 0 list)
+* webcam region / layout config
+
+## Outputs
+
+* 9:16 composited short clips
+* clip metadata (quality score, timestamps, energy, detected boundaries)
+* exported shorts to `workspace/shorts_factory/exported/`
+
+## UI
+
+* Session grid (thumbnails + scores)
+* Filter: score threshold / hotkey-only
+* Select all + export selected
+* Export progress streaming via WebSocket
+
+---
+
+# 7. Pipeline 3: AI Content Manager (New, but uses your existing “server + websocket” patterns)
+
+Content Manager is a service inside `core/content_manager/` that:
+
+* watches `edited/` + `exported/`
+* builds an inventory DB (SQLite)
+* runs LLM classification + scheduling
+* writes upload jobs for the local uploader
+
+## Important v3 simplification (based on your current plan)
+
+**Default v1 behavior:**
+
+* Long-form edited videos → YouTube (long-form only)
+* Shorts Factory outputs → Shorts/TikTok/IG
+
+Long-form shorts generator can be deferred or optional.
+
+---
+
+# 8. Uploading: Replace Upload-Post with Local Playwright (Launch Path)
+
+This is the biggest architectural correction.
+
+## 8.1 Uploader is local + account-based
+
+Creators add accounts, each account maps to a persistent browser profile directory:
+`workspace/uploader/profiles/<platform>/<account_id>/`
+
+## 8.2 Job state machine (resumable)
+
+Each upload job stores:
+
+* current state
+* last successful step
+* artifacts (screenshots/HTML) on failure
+* retry_count + backoff
+* idempotency key (prevents duplicates)
+
+States:
+
+* `queued → open_upload → attach_file → wait_processing → fill_metadata → submit → confirm → done`
+  Intervention:
+* `needs_login / needs_captcha / needs_2fa / ui_changed`
+
+## 8.3 Human Assist UX (non-negotiable)
+
+When an intervention happens:
+
+* Upload Console shows a card:
+
+  * reason + screenshot
+  * **Open Browser**
+  * **Resume**
+  * Cancel
+
+This makes Playwright workable at scale *because the user is present on their own machine*.
+
+---
+
+# 9. Technical Architecture Changes (Accurate to your repo)
+
+Below are *additions*, not rewrites.
+
+## 9.1 Python (`core/`)
+
+Add modules alongside your existing ones:
+
+```
+core/
+  shorts_factory/
+    __init__.py
+    watcher.py
+    analyzer.py
+    scene_detect.py
+    scoring.py
+    exporter.py
+    compositor.py
+    hotkey_logger.py
+
+  content_manager/
+    __init__.py
+    scanner.py
+    classifier.py
+    distributor.py
+    metadata.py
+    scheduler.py
+    db.py
+    models.py
+    run_cycle.py
+
+  uploader/
+    __init__.py
+    worker.py
+    state_machine.py
+    profiles.py
+    adapters/
+      youtube.py
+      tiktok.py
+      instagram.py
+    artifacts.py
+```
+
+### Long-form batch extension
+
+Add a small wrapper without touching core engine logic:
+
+```
+core/video/
+  batch/
+    watcher.py
+    queue.py
+    runner.py
+```
+
+## 9.2 Tauri app (`lre-app/`)
+
+Add pages + components, keep your existing Editor page intact.
+
+```
+lre-app/src/
+  pages/
+    Editor.tsx              # existing (renamed or kept)
+    LiveChat.tsx            # new - extracted from existing chat functionality
+    ShortsFactory.tsx       # new
+    ContentManager.tsx      # new
+    UploadConsole.tsx       # new
+    Settings.tsx            # expanded
+
+  components/
+    editor/AutomationPanel.tsx
+    chat/ChatPanel.tsx      # existing - enhanced for v3
+    chat/ChatAnalyzer.tsx   # new - chat-to-content insights
+    uploader/NeedsActionQueue.tsx
+    uploader/JobFeed.tsx
+    content/InventoryTable.tsx
+    content/ScheduleTimeline.tsx
+    shorts/SessionGrid.tsx
+```
+
+## 9.3 Rust bridge (`lre-app/src-tauri/`)
+
+Add commands to trigger:
+
+* batch runner start/stop
+* shorts factory analyze/export
+* content manager run cycle
+* uploader worker run/pause/resume job
+
+Keep your existing `analyze_video()` command pattern.
+
+---
+
+# 10. Database Schema (Rebased)
+
+Single SQLite file in workspace, referenced by core services.
+
+Tables (high-level):
+
+* `content_items` (edited long videos + factory shorts)
+* `channels` (logical content buckets)
+* `accounts` (platform accounts + local profile mapping)
+* `schedule` (planned posts)
+* `upload_jobs` (Playwright jobs)
+* `run_log` (CM cycles)
+
+**Note:** this is an additive DB; it doesn’t conflict with v2 because v2 doesn’t have a global DB requirement today.
+
+---
+
+# 11. Implementation Phases (Corrected Critical Path for “post with my own app now”)
+
+This reorders phases so you can actually start publishing via your own tooling ASAP.
+
+## Phase 0 — Workspace + Conventions (1 session)
+
+* [ ] `workspace/` directory structure + Settings UI to choose base path
+* [ ] file naming conventions + manifests
+* [ ] hotkey logger (if needed for Shorts Factory filtering)
+
+## Phase 1 — Long-form Batch Automation (1–2 sessions)
+
+* [ ] folder watch `workspace/longform/inbox/`
+* [ ] queue + sequential runner that calls your existing v2 analyze/export pipeline
+* [ ] Editor AutomationPanel UI
+
+**Output:** you can drop 20 files and wake up to 20 edited exports.
+
+## Phase 2 — Playwright Uploader v1 (2–4 sessions) **(ship early)**
+
+* [ ] `core/uploader` worker + job table
+* [ ] persistent profiles per account
+* [ ] YouTube upload (shorts + long) adapter
+* [ ] Human Assist UX + resume
+* [ ] idempotency + retry artifacts
+
+**Output:** you can upload content reliably from your machine.
+
+## Phase 3 — Shorts Factory MVP (2–4 sessions)
+
+* [ ] ingest scrolling sessions
+* [ ] segment detection + scoring
+* [ ] export compositor 9:16
+* [ ] ShortsFactory tab for review + export
+
+**Output:** 2–3 hr session → 50–100 shorts/day.
+
+## Phase 4 — Content Manager v1 (2–4 sessions)
+
+* [ ] scanner for `edited/` and `exported/`
+* [ ] content inventory table
+* [ ] LLM classification (batched)
+* [ ] scheduling rules (caps, spacing, per-account)
+* [ ] metadata generation
+* [ ] write upload_jobs for uploader worker
+
+**Output:** drop content → CM schedules → uploader posts.
+
+## Phase 5 — Stability + Case Study Ops (ongoing)
+
+* [ ] daily summary (uploads, failures, needs-action queue)
+* [ ] error-rate pause + global pause button
+* [ ] adapter versioning + quick patch pipeline
+* [ ] performance optimizations (GPU export later)
+
+---
+
+# 12. Updated Success Metrics (v1 aligned to your real plan)
+
+### Launch Criteria
+
+* [ ] Drop 10+ long-form recordings → auto-exported via batch runner
+* [ ] Produce 50+ shorts from a scrolling session
+* [ ] Upload 10+ pieces across YT/TikTok/IG using Playwright
+* [ ] Human Assist works (login/captcha/2FA) and resumes cleanly
+* [ ] No double posts (idempotency)
+
+### Your Case Study Targets
+
+* 20 long-form exports/day (YouTube)
+* 50–100 shorts/day from Shorts Factory
+* CM schedules across dozens/hundreds of accounts (on your machine)
+* LLM cost remains bounded via batching + spend caps
+
+---
+
+If you want, next step is I’ll take **your current repo modules** (core/audio, core/video, core/server, lre-app commands) and produce a **“diff-style plan”**:
+
+* exactly which new folders/files get added
+* which existing files get minimally touched
+* the Tauri command list you’ll add
+* and the first 7 “vertical slice” milestones (so you’re posting with Playwright before CM is perfect)

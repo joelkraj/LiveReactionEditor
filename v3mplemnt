@@ -1,0 +1,1578 @@
+# LiveReactionEditor v3 - Complete Implementation Plan
+
+This plan provides a comprehensive roadmap for transforming LiveReactionEditor from v2 (long-form editor) into v3 (autonomous content system) with batch automation, Shorts Factory, Content Manager, and Playwright-based uploader.
+
+## Executive Summary
+
+The v3 transformation will be executed in 5 phases over 4-5 weeks, with each phase delivering immediate value:
+- Phase 0: Foundation (workspace setup)
+- Phase 1: Long-form batch automation (immediate publishing capability)
+- Phase 2: Playwright uploader (YouTube first)
+- Phase 3: Shorts Factory (content generation)
+- Phase 4: Content Manager (AI-powered orchestration)
+
+## Architecture Overview
+
+### Current v2 Structure (Preserved)
+```
+LiveReactionEditor-v3/
+├── core/                    # Python backend
+│   ├── audio/              # Audio processing (RMS, Whisper)
+│   ├── chat/               # Live chat functionality
+│   ├── video/              # Editor engine, export pipeline
+│   ├── server/             # WebSocket, HTTP
+│   └── config.py           # Configuration management
+├── lre-app/                # Tauri desktop app
+│   ├── src/                # React frontend
+│   └── src-tauri/          # Rust bridge
+└── overlay-browser/        # Browser overlay
+```
+
+### v3 Additions (Extension, Not Rewrite)
+```
+core/
+├── shorts_factory/         # New: Shorts generation pipeline
+├── content_manager/        # New: AI classification & scheduling
+├── uploader/               # New: Playwright upload system
+└── video/
+    └── batch/              # New: Batch automation wrapper
+
+lre-app/src/
+├── pages/
+│   ├── Editor.tsx          # Existing: Enhanced with automation panel
+│   ├── LiveChat.tsx        # New: Dedicated chat interface
+│   ├── ShortsFactory.tsx   # New: Shorts management UI
+│   ├── ContentManager.tsx  # New: Content inventory & scheduling
+│   ├── UploadConsole.tsx   # New: Upload queue & account management
+│   └── Settings.tsx        # Enhanced: Workspace, accounts, pipelines
+└── components/
+    ├── editor/
+    │   └── AutomationPanel.tsx    # New: Batch controls
+    ├── chat/
+    │   ├── ChatPanel.tsx          # Existing: Enhanced
+    │   └── ChatAnalyzer.tsx       # New: Chat-to-content insights
+    ├── uploader/
+    │   ├── NeedsActionQueue.tsx   # New: Human assist UI
+    │   └── JobFeed.tsx            # New: Upload progress
+    ├── content/
+    │   ├── InventoryTable.tsx     # New: Content browser
+    │   └── ScheduleTimeline.tsx   # New: Visual scheduling
+    └── shorts/
+        └── SessionGrid.tsx        # New: Shorts review interface
+```
+
+## Phase 0: Workspace & Conventions (1 session)
+
+### Objectives
+- Establish standardized workspace structure
+- Create settings management system
+- Implement file naming conventions
+
+### Implementation Details
+
+#### 0.1 Workspace Structure
+```python
+# Create workspace directory structure
+workspace/
+├── longform/
+│   ├── inbox/          # Drop recordings here
+│   ├── processing/     # Currently processing
+│   └── edited/         # Finished exports
+├── shorts_factory/
+│   ├── inbox/          # Scrolling sessions
+│   ├── processing/     # Being analyzed
+│   └── exported/       # Generated shorts
+├── content_manager/
+│   ├── ready/          # Approved for upload
+│   ├── scheduled/      # Scheduled posts
+│   ├── uploaded/       # Successfully posted
+│   └── failed/         # Upload failures
+├── uploader/
+│   ├── profiles/       # Browser profiles per account
+│   └── artifacts/      # Screenshots, logs
+└── logs/               # System logs
+```
+
+#### 0.2 Settings System
+- Extend existing `config.py` with workspace paths
+- Add Settings UI tab with folder selection
+- Persist settings using Tauri store plugin
+
+#### 0.3 File Naming Conventions
+```python
+# Examples:
+longform/edited/2025-02-11_reaction-coding-demo_edited.mp4
+shorts_factory/exported/2025-02-11_session-001_clip-042_short.mp4
+content_manager/ready/2025-02-11_youtube-gaming_001.json
+```
+
+### Success Criteria
+- [ ] Workspace directories created automatically
+- [ ] Settings UI allows path configuration
+- [ ] File naming convention documented and enforced
+
+---
+
+## Phase 1: Long-form Batch Automation (1-2 sessions)
+
+### Objectives
+- Automate existing v2 editor pipeline for batch processing
+- Add folder watching capabilities
+- Create automation UI in Editor tab
+
+### Implementation Details
+
+#### 1.1 Batch Runner System
+```python
+# core/video/batch/watcher.py
+class FolderWatcher:
+    def __init__(self, inbox_path: str):
+        self.inbox_path = inbox_path
+        self.processing = set()
+        
+    async def watch_folder(self):
+        # Watch for new files using asyncio
+        # Move to processing/ immediately
+        # Create job entry in SQLite
+        
+# core/video/batch/runner.py
+class BatchRunner:
+    async def process_file(self, file_path: str):
+        # 1. Load video using existing editor_api.py
+        # 2. Run analyze with default settings
+        # 3. Export to edited/ folder
+        # 4. Update job status
+        # 5. Emit WebSocket progress updates
+```
+
+#### 1.2 Job Queue Database
+```sql
+-- SQLite database: workspace/lre.db
+CREATE TABLE batch_jobs (
+    id TEXT PRIMARY KEY,
+    input_file TEXT,
+    status TEXT,  -- pending, processing, completed, failed
+    created_at TIMESTAMP,
+    started_at TIMESTAMP,
+    completed_at TIMESTAMP,
+    output_file TEXT,
+    error_message TEXT
+);
+```
+
+#### 1.3 Automation Panel UI
+```typescript
+// lre-app/src/components/editor/AutomationPanel.tsx
+interface AutomationPanelProps {
+  isWatching: boolean;
+  jobs: BatchJob[];
+  onStartStop: () => void;
+  onPauseResume: () => void;
+}
+
+// Features:
+- Toggle folder watching
+- Show queue (pending/processing/done)
+- Default config preset selector
+- Pause/Resume batch processing
+- Progress bars for active jobs
+```
+
+#### 1.4 Tauri Commands
+```rust
+// Add to lib.rs
+#[tauri::command]
+async fn batch_start_watching(workspace_path: String) -> Result<String, String>
+
+#[tauri::command]
+async fn batch_stop_watching() -> Result<String, String>
+
+#[tauri::command]
+async fn batch_get_jobs() -> Result<Vec<BatchJob>, String>
+
+#[tauri::command]
+async fn batch_pause_resume() -> Result<String, String>
+```
+
+### Integration Points
+- **Reuses existing**: `editor_api.py`, `core/video/editor_engine.py`
+- **Minimal changes**: Wrap existing pipeline, don't modify core engine
+- **WebSocket updates**: Use existing progress emission pattern
+
+### Success Criteria
+- [ ] Drop 10 files in inbox → all processed automatically
+- [ ] Real-time progress updates in UI
+- [ ] Failed jobs show error messages
+- [ ] Can pause/resume processing
+
+---
+
+## Phase 2: Playwright Uploader v1 - YouTube (2-4 sessions)
+
+### Objectives
+- Build local upload system using Playwright
+- Implement account management with persistent profiles
+- Create Human-in-the-loop UX for platform challenges
+
+### Implementation Details
+
+#### 2.1 Account Management
+```python
+# core/uploader/profiles.py
+class AccountProfile:
+    def __init__(self, account_id: str, platform: str):
+        self.account_id = account_id
+        self.platform = platform
+        self.profile_path = f"workspace/uploader/profiles/{platform}/{account_id}/"
+        
+    async def create_profile(self):
+        # Create persistent browser context
+        # Store cookies, localStorage, etc.
+        
+# core/uploader/models.py
+class Account(BaseModel):
+    id: str
+    name: str
+    platform: str
+    profile_path: str
+    status: str  # connected, needs_login, error
+    channel_id: Optional[str]
+    last_login: Optional[datetime]
+```
+
+#### 2.2 Upload State Machine
+```python
+# core/uploader/state_machine.py
+class UploadJob(BaseModel):
+    id: str
+    content_path: str
+    account_id: str
+    platform: str
+    status: UploadStatus
+    metadata: dict
+    retry_count: int = 0
+    last_success_step: Optional[str] = None
+    
+class UploadStatus(Enum):
+    QUEUED = "queued"
+    OPEN_UPLOAD = "open_upload"
+    ATTACH_FILE = "attach_file"
+    WAIT_PROCESSING = "wait_processing"
+    FILL_METADATA = "fill_metadata"
+    SUBMIT = "submit"
+    CONFIRM = "confirm"
+    DONE = "done"
+    NEEDS_LOGIN = "needs_login"
+    NEEDS_CAPTCHA = "needs_captcha"
+    NEEDS_2FA = "needs_2fa"
+    UI_CHANGED = "ui_changed"
+```
+
+#### 2.3 YouTube Adapter with Anti-Detection
+```python
+# core/uploader/adapters/youtube.py
+class YouTubeAdapter:
+    def __init__(self):
+        self.human_behavior = HumanBehaviorSimulator()
+        self.fingerprint_manager = FingerprintManager()
+        
+    async def upload_video(self, job: UploadJob):
+        context = await self.get_browser_context(job.account_id)
+        page = await context.new_page()
+        
+        # Random delays to simulate human behavior
+        await self.human_behavior.random_delay(2, 5)  # 2-5 seconds before navigation
+        
+        # Navigate to Studio with random mouse movements
+        await self.human_settings.human_navigate(page, "https://studio.youtube.com")
+        
+        # Handle login if needed
+        if not await self.verify_logged_in(page):
+            job.status = UploadStatus.NEEDS_LOGIN
+            return
+            
+        # Human-like delay before clicking upload
+        await self.human_behavior.random_delay(1, 3)
+        await self.human_behavior.human_click(page, '[aria-label="Create"]')
+        
+        # Another delay before upload button
+        await self.human_behavior.random_delay(0.5, 2)
+        await self.human_behavior.human_click(page, 'text="Upload video"')
+        
+        # Select file with realistic delay
+        await self.human_behavior.random_delay(1, 2)
+        await page.set_input_files('input[type="file"]', job.content_path)
+        
+        # Wait for processing with variable patience
+        processing_time = random.uniform(30, 120)  # 30-120 seconds
+        await self.wait_for_processing(page, max_wait=processing_time)
+        
+        # Fill metadata with human-like typing
+        await self.human_behavior.human_type(page, '#textbox', job.metadata['title'])
+        await self.human_behavior.random_delay(0.5, 1.5)
+        await self.human_behavior.human_type(page, '#textbox', job.metadata['description'])
+        
+        # Random tab navigation and scrolling
+        await self.human_behavior.human_interact_with_page(page)
+        
+        # Set visibility with delay
+        await self.set_visibility(page, job.metadata)
+        
+        # Final delay before submit
+        await self.human_behavior.random_delay(2, 5)
+        await self.human_behavior.human_click(page, 'text="Publish"')
+        
+        job.status = UploadStatus.DONE
+
+# core/uploader/human_behavior.py
+class HumanBehaviorSimulator:
+    def __init__(self):
+        self.typing_speed = (50, 150)  # chars per minute
+        self.mouse_speed = (200, 800)  # pixels per second
+        
+    async def random_delay(self, min_seconds: float, max_seconds: float):
+        delay = random.uniform(min_seconds, max_seconds)
+        await asyncio.sleep(delay)
+        
+    async def human_navigate(self, page, url: str):
+        # Random mouse movements before navigation
+        await self.random_mouse_movement(page)
+        await page.goto(url)
+        
+    async def human_click(self, page, selector: str):
+        # Move mouse to element with human-like path
+        element = page.locator(selector).first
+        await element.hover()
+        await self.random_delay(0.1, 0.3)
+        await element.click()
+        
+    async def human_type(self, page, selector: str, text: str):
+        element = page.locator(selector).first
+        await element.click()
+        
+        # Type with realistic speed and occasional typos
+        for char in text:
+            await element.type(char)
+            delay = random.uniform(0.05, 0.15)  # 60-200 chars per minute
+            await asyncio.sleep(delay)
+            
+        # Occasional backspace and retype (5% chance)
+        if random.random() < 0.05:
+            await element.press('Backspace')
+            await asyncio.sleep(0.2)
+            await element.type(text[-1])  # Retype last character
+            
+    async def random_mouse_movement(self, page):
+        # Move mouse randomly around the page
+        viewport = page.viewport_size
+        for _ in range(random.randint(1, 3)):
+            x = random.randint(0, viewport['width'])
+            y = random.randint(0, viewport['height'])
+            await page.mouse.move(x, y)
+            await asyncio.sleep(random.uniform(0.1, 0.5))
+            
+    async def human_interact_with_page(self, page):
+        # Random scrolling, tab switching, etc.
+        if random.random() < 0.3:  # 30% chance
+            await page.mouse.wheel(0, random.randint(-200, 200))
+            await self.random_delay(0.5, 1.5)
+            
+        if random.random() < 0.2:  # 20% chance
+            await page.keyboard.press('Tab')
+            await self.random_delay(0.2, 0.8)
+
+# core/uploader/fingerprint.py
+class FingerprintManager:
+    def __init__(self):
+        self.user_agents = [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            # Rotate between similar but distinct user agents
+        ]
+        
+    async def setup_browser_fingerprint(self, context):
+        # Random viewport sizes
+        viewport_sizes = [
+            {"width": 1920, "height": 1080},
+            {"width": 1366, "height": 768},  
+            {"width": 1440, "height": 900},
+        ]
+        
+        # Set random viewport
+        viewport = random.choice(viewport_sizes)
+        await context.set_viewport_size(viewport['width'], viewport['height'])
+        
+        # Random user agent
+        user_agent = random.choice(self.user_agents)
+        await context.set_extra_http_headers({"User-Agent": user_agent})
+        
+        # Random timezone
+        timezones = ["America/New_York", "America/Chicago", "America/Los_Angeles"]
+        await context.add_init_script(f"""
+            Object.defineProperty(Intl.DateTimeFormat.prototype, 'resolvedOptions', {{
+                value: () => ({{
+                    timeZone: '{random.choice(timezones)}'
+                }})
+            }});
+        """)
+```
+
+#### 2.4 Human Assist UX
+```typescript
+// lre-app/src/components/uploader/NeedsActionQueue.tsx
+interface NeedsActionJob {
+  jobId: string;
+  reason: 'login' | 'captcha' | '2fa' | 'ui_changed';
+  screenshot: string;
+  accountName: string;
+}
+
+// UI shows:
+- Card with reason explanation
+- Screenshot of what Playwright sees
+- "Open Browser" button (opens profile in focused window)
+- "Resume" button (retries after human intervention)
+- "Cancel" button (fails the job)
+```
+
+#### 2.5 Upload Worker
+```python
+# core/uploader/worker.py
+class UploadWorker:
+    async def process_queue(self):
+        while True:
+            job = await self.get_next_job()
+            if job:
+                try:
+                    await self.upload_job(job)
+                except NeedsHumanIntervention as e:
+                    # Pause job, notify UI
+                    await self.notify_needs_action(job, e)
+            await asyncio.sleep(5)
+```
+
+### Database Schema
+```sql
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    platform TEXT,
+    profile_path TEXT,
+    status TEXT,
+    channel_id TEXT,
+    last_login TIMESTAMP
+);
+
+CREATE TABLE upload_jobs (
+    id TEXT PRIMARY KEY,
+    content_path TEXT,
+    account_id TEXT,
+    platform TEXT,
+    status TEXT,
+    metadata TEXT,  -- JSON
+    retry_count INTEGER,
+    last_success_step TEXT,
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP,
+    FOREIGN KEY (account_id) REFERENCES accounts(id)
+);
+```
+
+### Success Criteria
+- [ ] Add YouTube account successfully
+- [ ] Upload long-form video automatically
+- [ ] Upload short video automatically
+- [ ] Handle login/captcha with Human Assist
+- [ ] Resume upload after human intervention
+- [ ] No duplicate uploads (idempotency)
+
+---
+
+## Phase 3: Shorts Factory MVP (2-4 sessions)
+
+### Objectives
+- Build pipeline to convert scrolling sessions into 50-100 shorts
+- Implement scene detection and quality scoring
+- Create 9:16 compositor with webcam overlay
+
+### Implementation Details
+
+#### 3.1 Input Processing & Audio-First Detection
+```python
+# core/shorts_factory/ingest.py
+class SessionIngestor:
+    def __init__(self):
+        self.hotkey_logger = SimpleHotkeyLogger()
+        self.audio_detector = AudioReactionDetector()
+        self.skip_detector = SkipDetector()
+        
+    async def process_session(self, session_path: str, hotkey_log_path: str):
+        # 1. Load 4K recording with 2 audio tracks
+        video = VideoFile(session_path)
+        mic_audio = video.get_audio_track(track=1)  # Your voice
+        desktop_audio = video.get_audio_track(track=2)  # YouTube Shorts audio
+        
+        # 2. Load hotkey markers (F1/F2 only)
+        hotkey_markers = self.hotkey_logger.load_markers(hotkey_log_path)
+        
+        # 3. Audio-first detection: Find ALL voice segments
+        voice_segments = self.audio_detector.find_voice_segments(mic_audio)
+        
+        # 4. Correlate with hotkeys (±30 second window)
+        correlated_reactions = self.audio_detector.correlate_hotkeys_with_audio(
+            voice_segments, hotkey_markers
+        )
+        
+        # 5. Filter out skipped shorts (<5 seconds)
+        valid_reactions = self.skip_detector.detect_skipped_shorts(
+            correlated_reactions, desktop_audio
+        )
+        
+        # 6. Generate candidate clips with quality scores
+        clips = self.generate_clips_from_reactions(valid_reactions, video)
+        
+        return clips
+```
+
+#### 3.1.1 OBS Recording Setup
+```python
+# core/shorts_factory/obs_processor.py
+class OBSRecordingProcessor:
+    def __init__(self):
+        # Layout: 3840x2160 total
+        # Left: Webcam (1920x1080)
+        # Right: Desktop (1920x1080) with YouTube Shorts in center
+        
+    def extract_regions(self, video_path: str):
+        video = VideoFile(video_path)
+        
+        # Extract webcam region (left side)
+        webcam_region = Rectangle(0, 0, 1920, 1080)
+        webcam_video = video.crop_region(webcam_region)
+        
+        # Extract YouTube Shorts region (center-right)
+        # YouTube Shorts typically ~1080x1920 in the center of right side
+        shorts_region = Rectangle(2560, 120, 1280, 1920)  # Approximate center
+        desktop_video = video.crop_region(shorts_region)
+        
+        return {
+            'webcam': webcam_video,
+            'shorts_content': desktop_video,
+            'full_video': video
+        }
+        
+    def get_audio_tracks(self, video_path: str):
+        video = VideoFile(video_path)
+        return {
+            'mic_audio': video.get_audio_track(1),      # Your reactions
+            'desktop_audio': video.get_audio_track(2)   # YouTube Shorts audio
+        }
+```
+
+#### 3.1.2 Minimal Hotkey System
+```python
+# core/shorts_factory/simple_hotkey.py
+class SimpleHotkeyLogger:
+    def __init__(self):
+        self.markers = []
+        self.session_start = None
+        
+    async def start_logging(self, session_file: str):
+        self.session_start = time.time()
+        self.session_file = session_file
+        
+        # Only TWO hotkeys needed:
+        keyboard.on_press_key('f1', self.mark_good_moment)
+        keyboard.on_press_key('f2', self.mark_highlight_moment)
+        
+    def mark_good_moment(self):
+        # F1 = "This was a good reaction" (loose timing ±30s)
+        timestamp = time.time()
+        self.markers.append({
+            'type': 'good_reaction',
+            'timestamp': timestamp,
+            'relative_time': timestamp - self.session_start,
+            'note': 'Good reaction content'
+        })
+        self.save_markers()
+        
+    def mark_highlight_moment(self):
+        # F2 = "This was exceptional" (viral potential)
+        timestamp = time.time()
+        self.markers.append({
+            'type': 'highlight',
+            'timestamp': timestamp,
+            'relative_time': timestamp - self.session_start,
+            'note': 'Highlight moment - priority'
+        })
+        self.save_markers()
+        
+    def save_markers(self):
+        # Save markers to JSON file for processing
+        marker_file = self.session_file.replace('.mp4', '_markers.json')
+        with open(marker_file, 'w') as f:
+            json.dump({
+                'session_start': self.session_start,
+                'markers': self.markers
+            }, f, indent=2)
+```
+
+#### 3.2 Audio-First Scene Detection
+```python
+# core/shorts_factory/audio_detector.py
+class AudioReactionDetector:
+    def __init__(self):
+        self.voice_activity_detector = VoiceActivityDetector()
+        self.silence_threshold = -30  # dB
+        
+    def find_voice_segments(self, mic_audio: AudioTrack) -> List[VoiceSegment]:
+        # Find ALL moments when you're speaking
+        # Group continuous speech into segments
+        # Filter out very short segments (<3 seconds)
+        
+    def correlate_hotkeys_with_audio(self, voice_segments: List[VoiceSegment], hotkey_markers: List[Marker]) -> List[CorrelatedReaction]:
+        # Match hotkeys to voice segments with ±30 second tolerance
+        # Unmarked voice segments still considered (lower confidence)
+        # Calculate confidence based on timing correlation
+        
+    def estimate_short_duration(self, reaction: CorrelatedReaction, desktop_audio: AudioTrack) -> float:
+        # Analyze desktop audio to estimate if short was skipped
+        # YouTube Shorts have characteristic patterns
+        # <5 seconds = skipped, exclude from results
+```
+
+#### 3.3 Skip Detection (5-Second Rule)
+```python
+# core/shorts_factory/skip_detector.py
+class SkipDetector:
+    def detect_skipped_shorts(self, reactions: List[CorrelatedReaction], desktop_audio: AudioTrack) -> List[CorrelatedReaction]:
+        valid_reactions = []
+        
+        for reaction in reactions:
+            # Method 1: Desktop audio pattern analysis
+            short_duration = self.analyze_short_audio_pattern(reaction, desktop_audio)
+            
+            # Method 2: Your voice timing (quick reactions = skipped)
+            voice_ratio = self.calculate_voice_continuity(reaction)
+            
+            # Method 3: Energy distribution (skipped shorts have abrupt start/end)
+            energy_pattern = self.analyze_energy_pattern(reaction, desktop_audio)
+            
+            # Combine estimates
+            estimated_duration = self.combine_duration_estimates(
+                short_duration, voice_ratio, energy_pattern
+            )
+            
+            if estimated_duration >= 5.0:  # 5-second rule
+                reaction.estimated_short_duration = estimated_duration
+                valid_reactions.append(reaction)
+            # else: skipped - exclude automatically
+                
+        return valid_reactions
+```
+
+#### 3.4 9:16 Compositor with Dynamic Webcam Effects
+```python
+# core/shorts_factory/compositor.py
+class ShortsCompositor:
+    def __init__(self):
+        # Output: 1080x1920 (9:16 portrait)
+        # Input: 3840x2160 with specific regions
+        self.caption_animator = CaptionAnimator()
+        self.webcam_animator = WebcamAnimator()
+        
+    def composite_short(self, clip: Clip, obs_regions: dict) -> str:
+        # 1. Extract the regions from original 4K recording
+        shorts_content = self.extract_shorts_region(clip, obs_regions['shorts_region'])
+        webcam_content = self.extract_webcam_region(clip, obs_regions['webcam_region'])
+        mic_audio = clip.get_audio_track(track=1)  # Your voice
+        
+        # 2. Smart crop the shorts content to 9:16
+        cropped_shorts = self.smart_crop_to_vertical(shorts_content)
+        
+        # 3. Analyze mic audio for volume levels
+        volume_levels = self.analyze_audio_volume(mic_audio)
+        
+        # 4. Generate animated captions from mic audio
+        caption_track = self.caption_animator.generate_captions(mic_audio, clip.duration)
+        
+        # 5. Create dynamic webcam overlay with volume-reactive sizing
+        webcam_overlay = self.webcam_animator.create_dynamic_webcam(
+            webcam_content, 
+            volume_levels,
+            base_size=(320, 180),  # Base webcam size
+            position="bottom"
+        )
+        
+        # 6. Composite final short with all effects
+        final_short = self.composite_layers_with_effects(
+            cropped_shorts, 
+            webcam_overlay, 
+            caption_track
+        )
+        
+        return final_short
+        
+    def composite_layers_with_effects(self, base_video: Video, webcam_overlay: Video, captions: CaptionTrack) -> Video:
+        # Compose base video (1080x1920)
+        # Add webcam overlay at bottom with dynamic sizing
+        # Add animated captions at top of webcam border
+        # Apply smooth transitions and animations
+        
+# OBS Layout Specification:
+# Total recording: 3840x2160 (4K)
+# ┌─────────────────────────────────────────────────────┐
+# │ Webcam (1920x1080) │    Desktop (1920x1080)          │
+# │                     │  ┌─────────────────────────┐  │
+# │                     │  │                         │  │
+# │                     │  │   YouTube Shorts        │  │
+# │                     │  │   (center area)         │  │
+# │                     │  │   ~1080x1920            │  │
+# │                     │  │                         │  │
+# │                     │  └─────────────────────────┘  │
+# │                     │    Browser UI around        │
+# └─────────────────────────────────────────────────────┘
+#
+# Final 9:16 Layout:
+# ┌─────────────────┐
+# │                 │
+# │   Shorts        │
+# │   Content       │
+# │   (1080x1450)   │
+# │                 │
+# │                 │
+# ├─────────────────┤  ← Caption track (animated)
+# │ [Captions Here] │
+# ├─────────────────┤  ← Webcam overlay (dynamic size)
+# │   Webcam        │  ← Grows/shrinks with volume
+# │   (320-400x180) │
+# └─────────────────┘
+```
+
+#### 3.4.1 Dynamic Webcam Animation (Optimized for Speed)
+```python
+# core/shorts_factory/webcam_animator.py
+class WebcamAnimator:
+    def __init__(self):
+        self.base_scale = 1.0
+        self.max_scale = 1.25  # 25% growth at max volume
+        # NO smoothing - direct volume to scale for maximum speed
+        
+    def create_dynamic_webcam(self, webcam_video: Video, volume_levels: List[float], 
+                             base_size: tuple, position: str) -> Video:
+        animated_frames = []
+        
+        for frame_idx, frame in enumerate(webcam_video.frames):
+            # Direct volume to scale mapping (no smoothing)
+            current_volume = volume_levels[frame_idx] if frame_idx < len(volume_levels) else 0
+            volume_normalized = min(current_volume / self.max_volume, 1.0)
+            
+            # Immediate scale based on current volume
+            scale = self.base_scale + (self.max_scale - self.base_scale) * volume_normalized
+            
+            # Fast resize using OpenCV
+            new_width = int(base_size[0] * scale)
+            new_height = int(base_size[1] * scale)
+            resized_frame = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_LINEAR)
+            
+            # Simple border (no complex effects)
+            bordered_frame = self.add_simple_border(resized_frame, volume_normalized)
+            
+            animated_frames.append(bordered_frame)
+            
+        return Video.from_frames(animated_frames)
+        
+    def add_simple_border(self, frame: np.ndarray, volume_level: float) -> np.ndarray:
+        # Fast border with fixed thickness
+        border_thickness = 3
+        border_color = self.get_volume_color(volume_level)
+        
+        # Fast border operation
+        framed = cv2.copyMakeBorder(
+            frame, 
+            border_thickness, border_thickness, 
+            border_thickness, border_thickness,
+            cv2.BORDER_CONSTANT, 
+            value=border_color
+        )
+        
+        return framed
+        
+    def get_volume_color(self, volume_level: float) -> tuple:
+        # Simple 3-color gradient (fast calculation)
+        if volume_level < 0.33:
+            return (50, 100, 255)  # Blue
+        elif volume_level < 0.66:
+            return (50, 255, 200)  # Cyan/Green
+        else:
+            return (100, 50, 255)  # Red/Pink
+```
+
+#### 3.4.2 Animated Caption System
+```python
+# core/shorts_factory/caption_animator.py
+class CaptionAnimator:
+    def __init__(self):
+        self.font_size = 24
+        self.font = ImageFont.truetype("arial.ttf", self.font_size)
+        self.colors = {
+            'normal': (255, 255, 255),      # White
+            'emphasis': (255, 200, 50),      # Gold
+            'highlight': (100, 200, 255)     # Light blue
+        }
+        
+    def generate_captions(self, mic_audio: AudioTrack, duration: float) -> CaptionTrack:
+        # 1. Transcribe audio using Whisper
+        transcript = self.transcribe_audio(mic_audio)
+        
+        # 2. Split into words with timestamps
+        words = self.parse_transcript_words(transcript)
+        
+        # 3. Create animated caption segments
+        caption_segments = []
+        for word_group in self.group_words_for_display(words):
+            segment = CaptionSegment(
+                text=word_group['text'],
+                start_time=word_group['start'],
+                end_time=word_group['end'],
+                animation_type=self.determine_animation_style(word_group),
+                emphasis_score=self.calculate_emphasis(word_group, mic_audio)
+            )
+            caption_segments.append(segment)
+            
+        return CaptionTrack(segments=caption_segments)
+        
+    def create_caption_frame(self, caption: CaptionSegment, frame_time: float) -> Image:
+        # Create caption overlay for specific frame
+        progress = (frame_time - caption.start_time) / (caption.end_time - caption.start_time)
+        
+        # Animate based on type
+        if caption.animation_type == 'fade_in':
+            alpha = int(255 * progress)
+        elif caption.animation_type == 'slide_up':
+            offset = int(20 * (1 - progress))
+        elif caption.animation_type == 'pop':
+            scale = 0.8 + 0.2 * progress
+        else:
+            alpha = 255
+            offset = 0
+            scale = 1.0
+            
+        # Render text with effects
+        text_color = (*self.colors['normal'], alpha)
+        if caption.emphasis_score > 0.7:
+            text_color = (*self.colors['emphasis'], alpha)
+            
+        # Create caption image
+        caption_img = Image.new('RGBA', (1080, 60), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(caption_img)
+        
+        # Apply text shadow for readability
+        shadow_offset = 2
+        draw.text(
+            (10 + shadow_offset, 18 + shadow_offset), 
+            caption.text, 
+            font=self.font, 
+            fill=(0, 0, 0, alpha // 2)
+        )
+        
+        # Draw main text
+        draw.text((10, 18), caption.text, font=self.font, fill=text_color)
+        
+        return caption_img
+        
+    def determine_animation_style(self, word_group: dict) -> str:
+        # Choose animation based on content
+        if '?' in word_group['text'] or '!' in word_group['text']:
+            return 'pop'  # Exciting words pop in
+        elif len(word_group['text']) > 20:
+            return 'slide_up'  # Longer phrases slide up
+        else:
+            return 'fade_in'  # Normal words fade in
+```
+
+#### 3.5 Shorts Factory UI with Audio-First Processing
+```typescript
+// lre-app/src/pages/ShortsFactory.tsx
+interface ShortsFactoryProps {
+  sessions: Session[];
+  detectedClips: Clip[];
+  hotkeyMarkers: Marker[];
+}
+
+// Features:
+- Session thumbnail grid with duration
+- Audio waveform visualization with voice segments
+- Hotkey markers (F1/F2) overlaid on timeline
+- Clip preview with quality scores
+- Filter: score threshold / hotkey-marked only / include unmarked
+- Select all/highlighted clips
+- Export progress streaming via WebSocket
+
+// UI Layout:
+┌─────────────────────────────────────────────────────────────┐
+│ Shorts Factory Processing                                   │
+├─────────────────────────────────────────────────────────────┤
+│ ┌─────────────────┐ ┌─────────────────────────────────────┐ │
+│ │   Session List  │ │           Clip Analysis             │ │
+│ │                 │ │                                     │ │
+│ │ 📹 session_001  │ │ Timeline: [Voice][ ][Voice][ ][V]   │ │
+│ │   2:34:15       │ │ Markers:  [F1]        [F2]          │ │
+│ │   87 clips      │ │                                     │ │
+│ │                 │ │ ┌─────────────────────────────────────┐ │ │
+│ │ 📹 session_002  │ │ │ Clip Preview                    │ │ │
+│ │   1:45:32       │ │ │ 🎬 Quality: 85/100              │ │ │
+│ │   62 clips      │ │ │ 🎙️ Voice: 12s                   │ │ │
+│ │                 │ │ │ ⏱️ Short: 18s                   │ │ │
+│ │ [Process New]   │ │ │ 🏷️ F1 Marked                    │ │ │
+│ └─────────────────┘ │ │                                 │ │ │
+│                    │ │ [Export] [Skip] [Details]        │ │ │
+│                    │ └─────────────────────────────────────┘ │ │
+│                    │                                     │ │
+│                    │ Filters: ☑ Marked  ☑ Unmarked       │ │
+│                    │ Min Score: [30]  Duration: 15-45s    │ │
+│                    │                                     │ │
+│                    │ [Select All 87] [Export Selected]    │ │
+│ └─────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### 3.6 Recording Instructions UI
+```typescript
+// lre-app/src/components/shorts/RecordingGuide.tsx
+const RecordingInstructions = {
+  title: "Shorts Factory Recording Setup",
+  setup: [
+    "🎥 OBS: Record 3840x2160 with 2 audio tracks",
+    "🎙️ Track 1: Microphone (your voice)",
+    "🔊 Track 2: Desktop audio (YouTube Shorts)",
+    "📹 Layout: Webcam left (1920x1080), Desktop right (1920x1080)"
+  ],
+  workflow: [
+    "🎬 Start OBS recording + Hotkey Logger",
+    "📱 Scroll YouTube Shorts naturally",
+    "🎯 Press F1 for good reactions (timing not critical)",
+    "⭐ Press F2 for exceptional moments",
+    "⏭️ No need to mark skips - system detects <5s shorts",
+    "🏁 Stop recording after 2-3 hours"
+  ],
+  processing: [
+    "🧠 Audio-first detection finds your voice segments",
+    "🔗 Hotkeys matched with ±30 second tolerance",
+    "🚫 Skipped shorts (<5s) filtered out automatically",
+    "📊 Quality scored by voice energy + hotkey confirmation",
+    "🎬 Generate 50-100 high-quality shorts"
+  ]
+};
+```
+
+### Export Pipeline
+```python
+# core/shorts_factory/exporter.py
+async def export_clips(clips: List[Clip], output_dir: str):
+    for clip in clips:
+        output_path = f"{output_dir}/{clip.id}_short.mp4"
+        await compositor.composite_short(clip)
+        await emit_progress(clip.id, "exported")
+```
+
+### Success Criteria
+- [ ] Process 2-hour scrolling session
+- [ ] Generate 50-100 clip candidates
+- [ ] Score and rank clips by quality
+- [ ] Export selected clips in 9:16 format
+- [ ] Include webcam overlay in exports
+
+---
+
+## Phase 4: Content Manager v1 (2-4 sessions)
+
+### Objectives
+- Build AI-powered content classification system
+- Implement scheduling logic across accounts
+- Generate platform-specific metadata
+
+### Implementation Details
+
+#### 4.1 Content Scanner
+```python
+# core/content_manager/scanner.py
+class ContentScanner:
+    async def scan_directories(self):
+        # Watch workspace/longform/edited/
+        # Watch workspace/shorts_factory/exported/
+        # Create content_items entries for new files
+        # Extract basic metadata (duration, size, type)
+```
+
+#### 4.1.1 YouTube Analytics Integration
+```python
+# core/content_manager/analytics.py
+class YouTubeAnalytics:
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        
+    async def fetch_video_metrics(self, video_id: str) -> VideoMetrics:
+        # Views, watch time, engagement, CTR
+        # Performance over time (first 24h, 7d, 30d)
+        # Audience demographics
+        # Traffic sources
+        
+    async def fetch_channel_metrics(self, channel_id: str) -> ChannelMetrics:
+        # Subscriber growth
+        # Total views, watch time
+        # Top performing videos
+        # Audience retention patterns
+        
+    async def get_trending_topics(self, niche: str) -> List[TrendingTopic]:
+        # What's trending in your content niche
+        # Rising search terms
+        # Competitor performance
+        # Trending hashtags
+        # Trending challenges
+```
+
+#### 4.1.2 Content Performance Learning
+```python
+# core/content_manager/learning.py
+class ContentLearner:
+    def __init__(self):
+        self.performance_history = {}
+        self.topic_performance = {}
+        self.timing_performance = {}
+        
+    async def learn_from_metrics(self, content_id: str, metrics: VideoMetrics):
+        # Update performance models
+        # Learn which topics work for which channels
+        # Learn optimal posting times
+        # Identify evergreen vs time-sensitive patterns
+        
+    def predict_performance(self, content: ContentItem, channel: Account) -> float:
+        # Score content based on learned patterns
+        # Consider topic, timing, format, energy
+        # Adjust for channel audience preferences
+
+#### 4.2 AI Classification
+```python
+# core/content_manager/classifier.py
+class ContentClassifier:
+    async def classify_content(self, content: ContentItem) -> Classification:
+        prompt = f"""
+        Analyze this content and classify:
+        - Topic (gaming, coding, reaction, etc.)
+        - Energy level (low, medium, high)
+        - Virality potential (1-10)
+        - Target audience
+        - Best posting time
+        - Suggested tags
+        
+        Content: {content.transcript_summary}
+        """
+        
+        response = await llm_client.complete(prompt)
+        return Classification.from_response(response)
+```
+
+#### 4.3 Distribution Engine with Anti-Detection
+```python
+# core/content_manager/distributor.py
+class Distributor:
+    def __init__(self):
+        self.jitter_manager = JitterManager()
+        self.bot_detector = BotDetector()
+        
+    async def distribute_content(self, content: ContentItem):
+        # 1. Check account constraints (posting limits)
+        # 2. Apply scheduling rules (spacing, caps)
+        # 3. Add sophisticated jitter to timing
+        # 4. Select best account for this content
+        # 5. Generate platform-specific metadata
+        # 6. Create upload_jobs with randomized delays
+        
+    def calculate_upload_time(self, base_time: datetime, account: Account) -> datetime:
+        # Add jitter to avoid bot detection
+        jittered_time = self.jitter_manager.apply_jitter(base_time, account)
+        
+        # Ensure we're not in bot detection patterns
+        if self.bot_detector.is_suspicious_pattern(jittered_time, account):
+            jittered_time = self.jitter_manager.apply_extra_jitter(jittered_time)
+            
+        return jittered_time
+
+# core/content_manager/jitter.py
+class JitterManager:
+    def __init__(self):
+        self.base_jitter_range = (5, 45)  # 5-45 minutes base jitter
+        self.account_patterns = {}  # Track patterns per account
+        
+    def apply_jitter(self, scheduled_time: datetime, account: Account) -> datetime:
+        # Base random jitter
+        base_minutes = random.randint(*self.base_jitter_range)
+        jittered = scheduled_time + timedelta(minutes=base_minutes)
+        
+        # Account-specific jitter based on posting frequency
+        account_multiplier = self.get_account_multiplier(account)
+        extra_minutes = random.randint(0, 30) * account_multiplier
+        jittered += timedelta(minutes=extra_minutes)
+        
+        # Time-of-day based jitter (peak hours = more jitter)
+        hour_multiplier = self.get_hour_multiplier(jittered.hour)
+        peak_minutes = random.randint(0, 60) * hour_multiplier
+        jittered += timedelta(minutes=peak_minutes)
+        
+        return jittered
+        
+    def get_account_multiplier(self, account: Account) -> float:
+        # High-frequency posters get more jitter
+        daily_posts = self.get_daily_post_count(account)
+        if daily_posts > 10:
+            return 2.0
+        elif daily_posts > 5:
+            return 1.5
+        else:
+            return 1.0
+            
+    def get_hour_multiplier(self, hour: int) -> float:
+        # Peak hours (9AM-9PM) get more jitter
+        if 9 <= hour <= 21:
+            return 1.5
+        else:
+            return 0.5
+
+# core/content_manager/bot_detection.py
+class BotDetector:
+    def __init__(self):
+        self.suspicious_patterns = {
+            'exact_intervals': [],  # Posts at exactly same intervals
+            'perfect_timing': [],    # Posts at :00 or :30 exactly
+            'consistent_duration': [], # Same video lengths
+        }
+        
+    def is_suspicious_pattern(self, upload_time: datetime, account: Account) -> bool:
+        # Check for exact intervals (every 23 hours exactly)
+        if self.has_exact_intervals(account, upload_time):
+            return True
+            
+        # Check for perfect timing (always at :00 or :30)
+        if self.is_perfect_timing(upload_time):
+            return True
+            
+        # Check for consistent patterns
+        if self.has_consistent_patterns(account, upload_time):
+            return True
+            
+        return False
+        
+    def has_exact_intervals(self, account: Account, current_time: datetime) -> bool:
+        recent_posts = self.get_recent_posts(account, days=7)
+        if len(recent_posts) < 3:
+            return False
+            
+        intervals = []
+        for i in range(1, len(recent_posts)):
+            interval = (recent_posts[i] - recent_posts[i-1]).total_seconds()
+            intervals.append(interval)
+            
+        # Check if all intervals are within 5 minutes of each other
+        avg_interval = sum(intervals) / len(intervals)
+        for interval in intervals:
+            if abs(interval - avg_interval) < 300:  # 5 minutes
+                return True
+                
+        return False
+        
+    def is_perfect_timing(self, upload_time: datetime) -> bool:
+        # Check if always posted at exactly :00, :15, :30, or :45
+        return upload_time.minute in [0, 15, 30, 45] and upload_time.second == 0
+```
+
+#### 4.4 Metadata Generation
+```python
+# core/content_manager/metadata.py
+class MetadataGenerator:
+    def generate_youtube_metadata(self, content: ContentItem) -> dict:
+        return {
+            'title': self.generate_title(content),
+            'description': self.generate_description(content),
+            'tags': self.generate_tags(content),
+            'category': self.map_category(content.topic),
+            'visibility': 'scheduled',
+            'schedule_time': self.optimal_posting_time(content)
+        }
+```
+
+#### 4.5 Content Manager UI with AI Assistant
+```typescript
+// lre-app/src/pages/ContentManager.tsx
+interface ContentManagerProps {
+  insights: Insight[];
+  content: ContentItem[];
+  schedule: ScheduleItem[];
+  analytics: ChannelAnalytics;
+}
+
+// Layout:
+┌─────────────────────────────────────────────────────────────┐
+│ Content Manager                                      [💬]  │
+├─────────────────────────────────────────────────────────────┤
+│ ┌─────────────────┐ ┌─────────────────────────────────────┐ │
+│ │   Inventory     │ │           Schedule Timeline          │ │
+│ │   Table         │ │                                     │ │
+│ │                 │ │  Mon  Tue  Wed  Thu  Fri            │ │
+│ │ 📊 Performance  │ │  [Y]  [Y]  [T]  [I]  [Y]           │ │
+│ │ 🎯 AI Score     │ │                                     │ │
+│ │ ⏰ Upload Time  │ │  Optimized posting times shown      │ │
+│ └─────────────────┘ └─────────────────────────────────────┘ │
+│                                                             │
+│ ┌─────────────────────────────────────────────────────────┐ │
+│ │              AI Assistant Chat                          │ │
+│ │                                                         │ │
+│ │ 🔥 Drama reactions are doing great (2.5x views)        │ │
+│ │    Should I prioritize more of this content?            │ │
+│ │    [Yes] [No] [Show Data]                              │ │
+│ │                                                         │ │
+│ │ ⚠️ Running low on content for Political channel         │ │
+│ │    Found 2 suitable shorts in inventory.               │ │
+│ │    [Schedule Now] [Review]                             │ │
+│ │                                                         │ │
+│ │ ┌─────────────────────────────────────────────────────┐ │ │
+│ │ │ Type your question...                    [Send]     │ │ │
+│ │ └─────────────────────────────────────────────────────┘ │ │
+│ └─────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+```
+
+#### 4.5.1 AI Assistant Components
+```typescript
+// lre-app/src/components/content/AIAssistant.tsx
+interface AIAssistantProps {
+  insights: Insight[];
+  onUserResponse: (insightId: string, response: string) => void;
+  onSendMessage: (message: string) => void;
+}
+
+// Proactive Message Types:
+interface Insight {
+  id: string;
+  type: 'opportunity' | 'warning' | 'urgent' | 'performance';
+  title: string;
+  message: string;
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  actions: Action[];
+  data?: any;
+}
+
+// Example Insights:
+- "🔥 Trending: Drama reactions up 150% this week"
+- "⚠️ Content Gap: Gaming channel empty for 3 days"
+- "🚨 Time Sensitive: News topic needs posting today"
+- "📊 Optimization: Best posting time is 2PM EST"
+- "🎯 Channel Match: This content fits Political audience"
+```
+
+#### 4.5.2 WhatsApp/Telegram Bot Integration
+```python
+# core/content_manager/notifications.py
+class ContentManagerBot:
+    def __init__(self, provider: str = 'telegram'):  # telegram easier than whatsapp
+        self.provider = provider
+        self.bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
+        self.chat_id = os.getenv('TELEGRAM_CHAT_ID')
+        
+    async def send_critical_alert(self, message: str, priority: str = 'high'):
+        """Immediate alerts for account issues, upload failures"""
+        await self.send_message(f"🚨 {priority.upper()}: {message}")
+        
+    async def send_performance_update(self, insights: List[Insight]):
+        """Daily/weekly performance summaries"""
+        message = "📊 Content Performance Update:\n"
+        for insight in insights[:5]:  # Top 5 insights
+            message += f"• {insight.title}\n"
+        await self.send_message(message)
+        
+    async def send_urgent_content_alert(self, content: ContentItem):
+        """New urgent content needs attention"""
+        message = f"⚡ Urgent content detected: '{content.topic}'\n"
+        message += f"Upload window: 1 hour\n"
+        message += f"AI Score: {content.performance_score}/100\n"
+        message += "[Approve] [Reject] [Modify]"
+        await self.send_message(message)
+        
+    async def interactive_commands(self, message: str):
+        """Handle user commands via chat"""
+        if message.startswith('/status'):
+            await self.send_system_status()
+        elif message.startswith('/urgent'):
+            await self.list_urgent_content()
+        elif message.startswith('/accounts'):
+            await self.send_account_health()
+        elif message.startswith('/approve'):
+            content_id = message.split()[1]
+            await self.approve_urgent_content(content_id)
+
+# Available Commands:
+# /status - System status and active uploads
+# /urgent - List urgent content needing approval
+# /accounts - Account health and issues
+# /approve <id> - Approve urgent content for upload
+# /pause - Pause all uploads
+# /resume - Resume paused uploads
+# /performance - Today's performance metrics
+```
+
+#### 4.5.3 Hotkey File Synchronization
+```python
+# core/shorts_factory/hotkey_file_sync.py
+class HotkeyFileSynchronizer:
+    def __init__(self):
+        self.active_recordings = {}
+        
+    def start_recording_session(self, video_file_path: str):
+        """Create marker file that tracks with recording"""
+        session_id = os.path.basename(video_file_path).replace('.mp4', '')
+        marker_file = video_file_path.replace('.mp4', '_markers.json')
+        
+        # Create marker file with session start time
+        with open(marker_file, 'w') as f:
+            json.dump({
+                'session_id': session_id,
+                'video_file': video_file_path,
+                'start_time': time.time(),
+                'markers': []
+            }, f, indent=2)
+            
+        # Start hotkey logger in background process
+        self.start_hotkey_process(marker_file)
+        
+    def start_hotkey_process(self, marker_file: str):
+        """Run hotkey logger as separate process for reliability"""
+        cmd = [
+            'python', '-m', 'core.shorts_factory.hotkey_logger',
+            '--marker-file', marker_file
+        ]
+        subprocess.Popen(cmd, cwd=get_project_root())
+
+# Workflow:
+# 1. User starts recording in OBS
+# 2. LRE creates marker file: session_001_markers.json
+# 3. Hotkey process starts and writes to marker file
+# 4. When processing: LRE finds video.mp4 + video_markers.json
+# 5. Markers automatically synced with audio analysis
+```
+
+### Database Schema
+```sql
+CREATE TABLE content_items (
+    id TEXT PRIMARY KEY,
+    file_path TEXT,
+    type TEXT,  -- longform, short
+    duration INTEGER,
+    file_size INTEGER,
+    created_at TIMESTAMP,
+    status TEXT,  -- scanned, classified, scheduled, uploaded
+    classification TEXT,  -- JSON
+    metadata TEXT,  -- JSON
+    youtube_video_id TEXT,  -- For analytics tracking
+    performance_score REAL,  -- AI-predicted performance
+    evergreen_score REAL,  -- 0-1, how timeless the content is
+    urgency_score REAL  -- 0-1, how time-sensitive
+);
+
+CREATE TABLE schedule (
+    id TEXT PRIMARY KEY,
+    content_id TEXT,
+    account_id TEXT,
+    scheduled_at TIMESTAMP,
+    platform TEXT,
+    status TEXT,
+    FOREIGN KEY (content_id) REFERENCES content_items(id),
+    FOREIGN KEY (account_id) REFERENCES accounts(id)
+);
+
+CREATE TABLE video_analytics (
+    id TEXT PRIMARY KEY,
+    content_id TEXT,
+    youtube_video_id TEXT,
+    views INTEGER,
+    watch_time_minutes INTEGER,
+    likes INTEGER,
+    comments INTEGER,
+    shares INTEGER,
+    ctr REAL,  -- Click-through rate
+    audience_retention REAL,  -- Average percentage
+    published_at TIMESTAMP,
+    last_updated TIMESTAMP,
+    FOREIGN KEY (content_id) REFERENCES content_items(id)
+);
+
+CREATE TABLE topic_performance (
+    id TEXT PRIMARY KEY,
+    topic TEXT,
+    channel_id TEXT,
+    avg_views INTEGER,
+    avg_engagement_rate REAL,
+    best_posting_time INTEGER,  -- Hour of day (0-23)
+    evergreen_potential REAL,
+    trend_score REAL,  -- Current trending momentum
+    last_calculated TIMESTAMP,
+    FOREIGN KEY (channel_id) REFERENCES accounts(id)
+);
+
+CREATE TABLE ai_insights (
+    id TEXT PRIMARY KEY,
+    type TEXT,  -- opportunity, warning, urgent, performance
+    title TEXT,
+    message TEXT,
+    priority TEXT,
+    data TEXT,  -- JSON with supporting data
+    created_at TIMESTAMP,
+    acknowledged BOOLEAN DEFAULT FALSE,
+    user_response TEXT
+);
+
+CREATE TABLE content_recommendations (
+    id TEXT PRIMARY KEY,
+    content_id TEXT,
+    recommended_channel_id TEXT,
+    confidence_score REAL,
+    reason TEXT,  -- Why this content fits this channel
+    created_at TIMESTAMP,
+    FOREIGN KEY (content_id) REFERENCES content_items(id),
+    FOREIGN KEY (recommended_channel_id) REFERENCES accounts(id)
+);
+```
+
+### Success Criteria
+- [ ] Auto-scan and catalog new content
+- [ ] Classify content with AI (topic, energy, virality)
+- [ ] Generate appropriate metadata for each platform
+- [ ] Schedule posts across multiple accounts
+- [ ] Respect posting limits and spacing rules
+- [ ] Fetch YouTube Analytics for performance tracking
+- [ ] Learn which topics perform best on which channels
+- [ ] Proactive AI assistant sends actionable insights
+- [ ] Identify evergreen vs time-sensitive content automatically
+- [ ] Recommend optimal content-to-channel matching
+- [ ] Notify about content inventory gaps and opportunities
+
+---
+
+## Phase 5: Stability & Operations (Ongoing)
+
+### Objectives
+- Add monitoring and error handling
+- Implement daily summaries
+- Create adapter versioning system
+
+### Implementation Details
+
+#### 5.1 Daily Summary
+```python
+# core/operations/daily_summary.py
+async def generate_daily_summary():
+    return {
+        'uploads_completed': UploadJob.filter(date=today).count(),
+        'uploads_failed': UploadJob.filter(status='failed', date=today).count(),
+        'content_generated': ContentItem.filter(date=today).count(),
+        'needs_action': UploadJob.filter(status__in=['needs_login', 'needs_captcha']).count(),
+        'top_performing': get_top_content(),
+        'account_status': get_all_account_status()
+    }
+```
+
+#### 5.2 Error Rate Monitoring
+```python
+# core/operations/monitor.py
+class ErrorMonitor:
+    async def check_error_rates(self):
+        if error_rate > threshold:
+            await self.pause_all_operations()
+            await self.notify_admin("High error rate detected")
+```
+
+#### 5.3 Adapter Versioning
+```python
+# core/uploader/adapters/base.py
+class PlatformAdapter:
+    version = "1.0.0"
+    platform = "youtube"
+    
+    async def verify_ui(self):
+        # Check if known selectors still work
+        # Update version if UI changes detected
+```
+
+### Success Criteria
+- [ ] Daily email/summary reports
+- [ ] Automatic pause on high error rates
+- [ ] Quick adapter updates for UI changes
+- [ ] Performance metrics dashboard
+
+---
+
+## Implementation Dependencies & Risks
+
+### Critical Dependencies
+1. **Playwright Installation**: Must install browsers on user machines
+2. **FFmpeg Path**: Already handled in v2, ensure workspace compatibility
+3. **SQLite Setup**: New database, need migration strategy
+4. **LLM Integration**: OpenRouter API key management
+
+### Risk Mitigation
+- **Playwright Maintenance**: Build adapter versioning from start
+- **UI Changes**: Human Assist UX as fallback
+- **Account Bans**: Implement rate limiting and human-like patterns
+- **Performance**: Process queue sequentially, add parallel later
+
+### Testing Strategy
+- Unit tests for core logic (scoring, classification)
+- Integration tests for upload adapters
+- Manual testing for Human Assist flows
+- Load testing with batch processing
+
+---
+
+## Resource Allocation
+
+### Development Time (Estimated)
+- Phase 0: 4-6 hours
+- Phase 1: 8-12 hours
+- Phase 2: 16-24 hours
+- Phase 3: 16-24 hours
+- Phase 4: 16-24 hours
+- Phase 5: Ongoing
+
+### Technical Debt Management
+- Document all new APIs
+- Add logging from day one
+- Build tests alongside features
+- Keep v2 functionality untouched
+
+---
+
+## Success Metrics
+
+### Launch Criteria
+- [ ] Drop 10+ long-form → auto-exported (Phase 1)
+- [ ] Upload 10+ pieces to YouTube (Phase 2)
+- [ ] Produce 50+ shorts from session (Phase 3)
+- [ ] AI schedules content automatically (Phase 4)
+- [ ] Human Assist handles challenges smoothly (Phase 2)
+
+### Case Study Targets
+- 20 long-form exports/day
+- 50-100 shorts/day
+- 100+ uploads/day across accounts
+- <5% failure rate
+- <2min human intervention per issue
+
+---
+
+## Next Steps
+
+1. **Start with Phase 0** - Workspace setup (can be done today)
+2. **Begin Phase 1** - Batch automation (immediate value)
+3. **Prototype Phase 2** - YouTube uploader while Phase 1 runs
+4. **Parallel Development** - Shorts Factory and Content Manager can overlap
+
+Each phase delivers standalone value, ensuring the system is useful even if not all phases are completed.
