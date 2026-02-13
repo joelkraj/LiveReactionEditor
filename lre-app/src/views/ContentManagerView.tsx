@@ -455,20 +455,31 @@ function AnalyticsView() {
   );
 }
 
-// ---------------------------------------------------------------------------
 // Accounts View
 // ---------------------------------------------------------------------------
 
 function AccountsView() {
-  const { accounts, addAccount, deleteAccount } = useContentManagerStore();
+  const {
+    accounts, addAccount, deleteAccount, connectAccount,
+    updateAccount, updateScheduleRules, testTelegram,
+  } = useContentManagerStore();
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [telegramStatus, setTelegramStatus] = useState<"idle" | "sending" | "ok" | "fail">("idle");
 
   const handleAdd = async () => {
     if (!newName.trim()) return;
     await addAccount(WORKSPACE, newName.trim(), newUrl.trim() || undefined);
     setNewName("");
     setNewUrl("");
+  };
+
+  const handleTestTelegram = async () => {
+    setTelegramStatus("sending");
+    const ok = await testTelegram(WORKSPACE);
+    setTelegramStatus(ok ? "ok" : "fail");
+    setTimeout(() => setTelegramStatus("idle"), 3000);
   };
 
   return (
@@ -509,59 +520,133 @@ function AccountsView() {
           />
         </div>
         <ActionButton label="Add Account" icon="+" onClick={handleAdd} accent />
+        <div style={{ marginLeft: "auto" }}>
+          <ActionButton
+            label={telegramStatus === "sending" ? "Sending..." : telegramStatus === "ok" ? "Sent!" : telegramStatus === "fail" ? "Failed" : "Test Telegram"}
+            icon={telegramStatus === "ok" ? "✅" : telegramStatus === "fail" ? "❌" : "📱"}
+            onClick={handleTestTelegram}
+            disabled={telegramStatus === "sending"}
+          />
+        </div>
       </div>
 
       {/* Account list */}
-      {accounts.map((acc) => {
-        const statusEmoji = acc.status === "connected" ? "🟢" : acc.status === "needs_login" ? "🟡" : "🔴";
-        return (
-          <div
-            key={acc.id}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "1rem",
-              padding: "0.75rem 1rem",
-              borderRadius: "8px",
-              background: "var(--card-bg, #1e1e2e)",
-              border: "1px solid var(--border-color, #333)",
-            }}
-          >
-            <span style={{ fontSize: "1.5rem" }}>{statusEmoji}</span>
-            <div style={{ flex: 1 }}>
-              <div style={{ fontWeight: 600 }}>{acc.name}</div>
-              <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-                {acc.platform} • {acc.status} • Cap: {acc.daily_upload_cap}/day
-                {acc.channel_url && ` • ${acc.channel_url}`}
-              </div>
-            </div>
-            <ActionButton
-              label="Connect"
-              icon="🔗"
-              onClick={() => {}}
-              disabled={acc.status === "connected"}
-            />
-            <button
-              onClick={() => deleteAccount(WORKSPACE, acc.id)}
-              style={{
-                padding: "0.4rem 0.75rem",
-                border: "1px solid #ef4444",
-                borderRadius: "6px",
-                background: "transparent",
-                color: "#ef4444",
-                cursor: "pointer",
-                fontSize: "0.8rem",
-              }}
-            >
-              Delete
-            </button>
-          </div>
-        );
-      })}
+      {accounts.map((acc) => (
+        <AccountCard
+          key={acc.id}
+          acc={acc}
+          isEditing={editingId === acc.id}
+          onToggleEdit={() => setEditingId(editingId === acc.id ? null : acc.id)}
+          onConnect={() => connectAccount(WORKSPACE, acc.id)}
+          onDelete={() => deleteAccount(WORKSPACE, acc.id)}
+          onUpdateAccount={(fields) => updateAccount(WORKSPACE, acc.id, fields)}
+          onUpdateRules={(fields) => updateScheduleRules(WORKSPACE, acc.id, fields)}
+        />
+      ))}
       {accounts.length === 0 && (
         <p style={{ color: "var(--text-secondary)", textAlign: "center", padding: "2rem" }}>
           No accounts configured. Add a YouTube channel above.
         </p>
+      )}
+    </div>
+  );
+}
+
+function AccountCard({
+  acc, isEditing, onToggleEdit, onConnect, onDelete, onUpdateAccount, onUpdateRules,
+}: {
+  acc: any;
+  isEditing: boolean;
+  onToggleEdit: () => void;
+  onConnect: () => void;
+  onDelete: () => void;
+  onUpdateAccount: (fields: Record<string, string>) => void;
+  onUpdateRules: (fields: Record<string, string>) => void;
+}) {
+  const rules = acc.schedule_rules;
+  const [editName, setEditName] = useState(acc.name);
+  const [editUrl, setEditUrl] = useState(acc.channel_url || "");
+  const [editMaxLongs, setEditMaxLongs] = useState(String(rules?.max_longs_per_day ?? 2));
+  const [editMaxShorts, setEditMaxShorts] = useState(String(rules?.max_shorts_per_day ?? 6));
+
+  const statusEmoji = acc.status === "connected" ? "🟢" : acc.status === "needs_login" ? "🟡" : "🔴";
+
+  const handleSave = () => {
+    const accUpdates: Record<string, string> = {};
+    if (editName !== acc.name) accUpdates.name = editName;
+    if (editUrl !== (acc.channel_url || "")) accUpdates['channel-url'] = editUrl;
+    if (Object.keys(accUpdates).length > 0) onUpdateAccount(accUpdates);
+
+    const ruleUpdates: Record<string, string> = {};
+    if (editMaxLongs !== String(rules?.max_longs_per_day ?? 2)) ruleUpdates['max-longs-per-day'] = editMaxLongs;
+    if (editMaxShorts !== String(rules?.max_shorts_per_day ?? 6)) ruleUpdates['max-shorts-per-day'] = editMaxShorts;
+    if (Object.keys(ruleUpdates).length > 0) onUpdateRules(ruleUpdates);
+
+    onToggleEdit();
+  };
+
+  return (
+    <div style={{
+      borderRadius: "8px",
+      background: "var(--card-bg, #1e1e2e)",
+      border: isEditing ? "1px solid var(--accent-color, #3b82f6)" : "1px solid var(--border-color, #333)",
+      overflow: "hidden",
+    }}>
+      {/* Main row */}
+      <div style={{
+        display: "flex", alignItems: "center", gap: "1rem",
+        padding: "0.75rem 1rem",
+      }}>
+        <span style={{ fontSize: "1.5rem" }}>{statusEmoji}</span>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontWeight: 600 }}>{acc.name}</div>
+          <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+            {acc.platform} • {acc.status}
+            {rules && ` • ${rules.max_longs_per_day} longs / ${rules.max_shorts_per_day} shorts per day`}
+            {!rules && ` • Cap: ${acc.daily_upload_cap}/day`}
+            {acc.channel_url && ` • ${acc.channel_url}`}
+          </div>
+        </div>
+        <ActionButton label="Connect" icon="🔗" onClick={onConnect} disabled={acc.status === "connected"} />
+        <ActionButton label={isEditing ? "Cancel" : "Edit"} icon={isEditing ? "✕" : "✏️"} onClick={onToggleEdit} />
+        <button onClick={onDelete} style={{
+          padding: "0.4rem 0.75rem", border: "1px solid #ef4444", borderRadius: "6px",
+          background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: "0.8rem",
+        }}>
+          Delete
+        </button>
+      </div>
+
+      {/* Edit panel */}
+      {isEditing && (
+        <div style={{
+          padding: "0.75rem 1rem", borderTop: "1px solid var(--border-color, #333)",
+          display: "flex", flexDirection: "column", gap: "0.75rem",
+        }}>
+          <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div>
+              <label style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "block", marginBottom: "0.15rem" }}>Channel Name</label>
+              <input value={editName} onChange={(e) => setEditName(e.target.value)} style={{ ...inputStyle, width: "200px" }} />
+            </div>
+            <div>
+              <label style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "block", marginBottom: "0.15rem" }}>Channel URL</label>
+              <input value={editUrl} onChange={(e) => setEditUrl(e.target.value)} style={{ ...inputStyle, width: "280px" }} />
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div>
+              <label style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "block", marginBottom: "0.15rem" }}>Max Longs / Day</label>
+              <input type="number" min="0" max="20" value={editMaxLongs} onChange={(e) => setEditMaxLongs(e.target.value)}
+                style={{ ...inputStyle, width: "80px", textAlign: "center" as const }} />
+            </div>
+            <div>
+              <label style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "block", marginBottom: "0.15rem" }}>Max Shorts / Day</label>
+              <input type="number" min="0" max="50" value={editMaxShorts} onChange={(e) => setEditMaxShorts(e.target.value)}
+                style={{ ...inputStyle, width: "80px", textAlign: "center" as const }} />
+            </div>
+            <ActionButton label="Save" icon="💾" onClick={handleSave} accent />
+          </div>
+        </div>
       )}
     </div>
   );
@@ -588,7 +673,6 @@ function StrategistView() {
     loadMemories(WORKSPACE);
   }, []);
 
-  // Auto-scroll to bottom of chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chatMessages]);
@@ -609,61 +693,42 @@ function StrategistView() {
 
   return (
     <div style={{ display: "flex", gap: "1rem", height: "calc(100vh - 220px)" }}>
-      {/* Main chat area */}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-        {/* Top bar with notification bell */}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
           <h3 style={{ margin: 0 }}>Content Strategist</h3>
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
             <ActionButton label="Check Now" icon="🔔" onClick={() => proactiveCheck(WORKSPACE)} />
-            <button
-              onClick={() => { setShowNotifs(!showNotifs); setShowMemories(false); }}
-              style={{
-                position: "relative",
-                padding: "0.4rem 0.6rem",
-                border: showNotifs ? "1px solid var(--accent-color, #3b82f6)" : "1px solid var(--border-color, #333)",
-                borderRadius: "6px",
-                background: showNotifs ? "var(--accent-color, #3b82f6)22" : "var(--card-bg, #1e1e2e)",
-                color: "var(--text-primary, #e0e0e0)",
-                cursor: "pointer",
-                fontSize: "1rem",
-              }}
-            >
+            <button onClick={() => { setShowNotifs(!showNotifs); setShowMemories(false); }} style={{
+              position: "relative", padding: "0.4rem 0.6rem",
+              border: showNotifs ? "1px solid var(--accent-color, #3b82f6)" : "1px solid var(--border-color, #333)",
+              borderRadius: "6px",
+              background: showNotifs ? "var(--accent-color, #3b82f6)22" : "var(--card-bg, #1e1e2e)",
+              color: "var(--text-primary, #e0e0e0)", cursor: "pointer", fontSize: "1rem",
+            }}>
               🔔
               {unreadCount > 0 && (
                 <span style={{
-                  position: "absolute", top: -4, right: -4,
-                  background: "#ef4444", color: "#fff",
-                  borderRadius: "50%", width: 18, height: 18,
-                  fontSize: "0.65rem", fontWeight: 700,
+                  position: "absolute", top: -4, right: -4, background: "#ef4444", color: "#fff",
+                  borderRadius: "50%", width: 18, height: 18, fontSize: "0.65rem", fontWeight: 700,
                   display: "flex", alignItems: "center", justifyContent: "center",
-                }}>
-                  {unreadCount}
-                </span>
+                }}>{unreadCount}</span>
               )}
             </button>
-            <button
-              onClick={() => { setShowMemories(!showMemories); setShowNotifs(false); }}
-              style={{
-                padding: "0.4rem 0.6rem",
-                border: showMemories ? "1px solid var(--accent-color, #3b82f6)" : "1px solid var(--border-color, #333)",
-                borderRadius: "6px",
-                background: showMemories ? "var(--accent-color, #3b82f6)22" : "var(--card-bg, #1e1e2e)",
-                color: "var(--text-primary, #e0e0e0)",
-                cursor: "pointer",
-                fontSize: "1rem",
-              }}
-            >
+            <button onClick={() => { setShowMemories(!showMemories); setShowNotifs(false); }} style={{
+              padding: "0.4rem 0.6rem",
+              border: showMemories ? "1px solid var(--accent-color, #3b82f6)" : "1px solid var(--border-color, #333)",
+              borderRadius: "6px",
+              background: showMemories ? "var(--accent-color, #3b82f6)22" : "var(--card-bg, #1e1e2e)",
+              color: "var(--text-primary, #e0e0e0)", cursor: "pointer", fontSize: "1rem",
+            }}>
               💾 {memories.length}
             </button>
           </div>
         </div>
 
-        {/* Chat messages */}
         <div style={{
-          flex: 1, overflowY: "auto", padding: "0.75rem",
-          borderRadius: "8px", background: "var(--bg-color, #111)",
-          border: "1px solid var(--border-color, #333)",
+          flex: 1, overflowY: "auto", padding: "0.75rem", borderRadius: "8px",
+          background: "var(--bg-color, #111)", border: "1px solid var(--border-color, #333)",
           display: "flex", flexDirection: "column", gap: "0.75rem",
         }}>
           {chatMessages.length === 0 && !chatLoading && (
@@ -676,187 +741,117 @@ function StrategistView() {
               </p>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", justifyContent: "center", marginTop: "1rem" }}>
                 {["What should I upload next?", "How's my channel doing?", "Give me a content plan for this week", "What topics perform best?"].map((q) => (
-                  <button
-                    key={q}
-                    onClick={() => { setInput(q); }}
-                    style={{
-                      padding: "0.4rem 0.75rem", borderRadius: "16px",
-                      border: "1px solid var(--border-color, #444)",
-                      background: "transparent", color: "var(--text-primary, #ccc)",
-                      cursor: "pointer", fontSize: "0.8rem",
-                    }}
-                  >
-                    {q}
-                  </button>
+                  <button key={q} onClick={() => { setInput(q); }} style={{
+                    padding: "0.4rem 0.75rem", borderRadius: "16px",
+                    border: "1px solid var(--border-color, #444)",
+                    background: "transparent", color: "var(--text-primary, #ccc)",
+                    cursor: "pointer", fontSize: "0.8rem",
+                  }}>{q}</button>
                 ))}
               </div>
             </div>
           )}
 
           {chatMessages.map((msg) => (
-            <div
-              key={msg.id}
-              style={{
-                alignSelf: msg.role === "user" ? "flex-end" : "flex-start",
-                maxWidth: "80%",
-                padding: "0.6rem 0.85rem",
-                borderRadius: msg.role === "user" ? "12px 12px 2px 12px" : "12px 12px 12px 2px",
-                background: msg.role === "user" ? "var(--accent-color, #3b82f6)" : "var(--card-bg, #1e1e2e)",
-                color: msg.role === "user" ? "#fff" : "var(--text-primary, #e0e0e0)",
-                fontSize: "0.85rem",
-                lineHeight: 1.5,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-              }}
-            >
+            <div key={msg.id} style={{
+              alignSelf: msg.role === "user" ? "flex-end" : "flex-start", maxWidth: "80%",
+              padding: "0.6rem 0.85rem",
+              borderRadius: msg.role === "user" ? "12px 12px 2px 12px" : "12px 12px 12px 2px",
+              background: msg.role === "user" ? "var(--accent-color, #3b82f6)" : "var(--card-bg, #1e1e2e)",
+              color: msg.role === "user" ? "#fff" : "var(--text-primary, #e0e0e0)",
+              fontSize: "0.85rem", lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word",
+            }}>
               {msg.content}
-              <div style={{
-                fontSize: "0.65rem", marginTop: "0.25rem",
-                opacity: 0.5, textAlign: msg.role === "user" ? "right" : "left",
-              }}>
-                {new Date(msg.created_at).toLocaleTimeString()}
-              </div>
+              <div style={{ fontSize: "0.65rem", marginTop: "0.25rem", opacity: 0.5,
+                textAlign: msg.role === "user" ? "right" : "left",
+              }}>{new Date(msg.created_at).toLocaleTimeString()}</div>
             </div>
           ))}
 
           {chatLoading && (
             <div style={{
               alignSelf: "flex-start", padding: "0.6rem 0.85rem",
-              borderRadius: "12px 12px 12px 2px",
-              background: "var(--card-bg, #1e1e2e)",
-              color: "var(--text-secondary)",
-              fontSize: "0.85rem",
-            }}>
-              Thinking...
-            </div>
+              borderRadius: "12px 12px 12px 2px", background: "var(--card-bg, #1e1e2e)",
+              color: "var(--text-secondary)", fontSize: "0.85rem",
+            }}>Thinking...</div>
           )}
-
           <div ref={(el) => { chatEndRef.current = el; }} />
         </div>
 
-        {/* Input area */}
         <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem" }}>
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Ask your strategist..."
-            rows={1}
-            style={{
-              flex: 1, padding: "0.6rem 0.85rem",
-              borderRadius: "8px",
-              border: "1px solid var(--border-color, #333)",
-              background: "var(--bg-color, #111)",
-              color: "var(--text-primary, #e0e0e0)",
-              fontSize: "0.85rem", resize: "none",
-              fontFamily: "inherit",
-            }}
-          />
-          <button
-            onClick={handleSend}
-            disabled={chatLoading || !input.trim()}
-            style={{
-              padding: "0.6rem 1.25rem",
-              borderRadius: "8px",
-              border: "none",
-              background: chatLoading || !input.trim() ? "#555" : "var(--accent-color, #3b82f6)",
-              color: "#fff",
-              cursor: chatLoading || !input.trim() ? "not-allowed" : "pointer",
-              fontWeight: 600,
-              fontSize: "0.85rem",
-            }}
-          >
-            Send
-          </button>
+          <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={handleKeyDown}
+            placeholder="Ask your strategist..." rows={1} style={{
+              flex: 1, padding: "0.6rem 0.85rem", borderRadius: "8px",
+              border: "1px solid var(--border-color, #333)", background: "var(--bg-color, #111)",
+              color: "var(--text-primary, #e0e0e0)", fontSize: "0.85rem", resize: "none", fontFamily: "inherit",
+            }} />
+          <button onClick={handleSend} disabled={chatLoading || !input.trim()} style={{
+            padding: "0.6rem 1.25rem", borderRadius: "8px", border: "none",
+            background: chatLoading || !input.trim() ? "#555" : "var(--accent-color, #3b82f6)",
+            color: "#fff", cursor: chatLoading || !input.trim() ? "not-allowed" : "pointer",
+            fontWeight: 600, fontSize: "0.85rem",
+          }}>Send</button>
         </div>
       </div>
 
-      {/* Right sidebar — notifications or memories */}
       {(showNotifs || showMemories) && (
         <div style={{
-          width: "280px", flexShrink: 0,
-          borderRadius: "8px",
-          border: "1px solid var(--border-color, #333)",
-          background: "var(--card-bg, #1e1e2e)",
-          overflowY: "auto", padding: "0.75rem",
-          display: "flex", flexDirection: "column", gap: "0.5rem",
+          width: "280px", flexShrink: 0, borderRadius: "8px",
+          border: "1px solid var(--border-color, #333)", background: "var(--card-bg, #1e1e2e)",
+          overflowY: "auto", padding: "0.75rem", display: "flex", flexDirection: "column", gap: "0.5rem",
         }}>
-          {showNotifs && (
-            <>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <h4 style={{ margin: 0 }}>🔔 Notifications</h4>
-                {unreadCount > 0 && (
-                  <button
-                    onClick={() => markNotificationRead(WORKSPACE, "all")}
-                    style={{ fontSize: "0.7rem", background: "none", border: "none", color: "var(--accent-color, #3b82f6)", cursor: "pointer" }}
-                  >
-                    Mark all read
-                  </button>
-                )}
-              </div>
-              {notifications.length === 0 && (
-                <p style={{ color: "var(--text-secondary)", fontSize: "0.8rem" }}>No notifications yet.</p>
+          {showNotifs && (<>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h4 style={{ margin: 0 }}>🔔 Notifications</h4>
+              {unreadCount > 0 && (
+                <button onClick={() => markNotificationRead(WORKSPACE, "all")} style={{
+                  fontSize: "0.7rem", background: "none", border: "none",
+                  color: "var(--accent-color, #3b82f6)", cursor: "pointer",
+                }}>Mark all read</button>
               )}
-              {notifications.map((n) => {
-                const priorityColors: Record<string, string> = { urgent: "#ef4444", high: "#f59e0b", medium: "#3b82f6", low: "#6b7280" };
-                return (
-                  <div
-                    key={n.id}
-                    onClick={() => { if (!n.read) markNotificationRead(WORKSPACE, n.id); }}
-                    style={{
-                      padding: "0.5rem",
-                      borderRadius: "6px",
-                      borderLeft: `3px solid ${priorityColors[n.priority] || "#555"}`,
-                      background: n.read ? "transparent" : "var(--bg-color, #111)",
-                      cursor: n.read ? "default" : "pointer",
-                      opacity: n.read ? 0.6 : 1,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600, fontSize: "0.8rem" }}>{n.title}</div>
-                    <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>{n.message}</div>
-                    <div style={{ fontSize: "0.65rem", color: "var(--text-secondary)", marginTop: "0.2rem" }}>
-                      {new Date(n.created_at).toLocaleString()} · {n.source}
-                    </div>
+            </div>
+            {notifications.length === 0 && <p style={{ color: "var(--text-secondary)", fontSize: "0.8rem" }}>No notifications yet.</p>}
+            {notifications.map((n) => {
+              const pc: Record<string, string> = { urgent: "#ef4444", high: "#f59e0b", medium: "#3b82f6", low: "#6b7280" };
+              return (
+                <div key={n.id} onClick={() => { if (!n.read) markNotificationRead(WORKSPACE, n.id); }} style={{
+                  padding: "0.5rem", borderRadius: "6px", borderLeft: `3px solid ${pc[n.priority] || "#555"}`,
+                  background: n.read ? "transparent" : "var(--bg-color, #111)",
+                  cursor: n.read ? "default" : "pointer", opacity: n.read ? 0.6 : 1,
+                }}>
+                  <div style={{ fontWeight: 600, fontSize: "0.8rem" }}>{n.title}</div>
+                  <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>{n.message}</div>
+                  <div style={{ fontSize: "0.65rem", color: "var(--text-secondary)", marginTop: "0.2rem" }}>
+                    {new Date(n.created_at).toLocaleString()} · {n.source}
                   </div>
-                );
-              })}
-            </>
-          )}
+                </div>
+              );
+            })}
+          </>)}
 
-          {showMemories && (
-            <>
-              <h4 style={{ margin: 0 }}>💾 Memories ({memories.length})</h4>
-              {memories.length === 0 && (
-                <p style={{ color: "var(--text-secondary)", fontSize: "0.8rem" }}>
-                  No memories yet. Chat with the strategist and it will remember your preferences and strategies.
-                </p>
-              )}
-              {memories.map((m) => {
-                const typeColors: Record<string, string> = {
-                  preference: "#8b5cf6", strategy: "#10b981", fact: "#3b82f6", insight: "#f59e0b", goal: "#ef4444",
-                };
-                const typeIcons: Record<string, string> = {
-                  preference: "⚙️", strategy: "♟️", fact: "📌", insight: "💡", goal: "🎯",
-                };
-                return (
-                  <div
-                    key={m.id}
-                    style={{
-                      padding: "0.5rem",
-                      borderRadius: "6px",
-                      borderLeft: `3px solid ${typeColors[m.type] || "#555"}`,
-                      background: "var(--bg-color, #111)",
-                    }}
-                  >
-                    <div style={{ fontSize: "0.7rem", color: typeColors[m.type] || "#888", fontWeight: 600 }}>
-                      {typeIcons[m.type] || "📝"} {m.type.toUpperCase()}
-                    </div>
-                    <div style={{ fontSize: "0.8rem", marginTop: "0.15rem" }}>{m.content}</div>
+          {showMemories && (<>
+            <h4 style={{ margin: 0 }}>💾 Memories ({memories.length})</h4>
+            {memories.length === 0 && (
+              <p style={{ color: "var(--text-secondary)", fontSize: "0.8rem" }}>
+                No memories yet. Chat with the strategist and it will remember your preferences and strategies.
+              </p>
+            )}
+            {memories.map((m) => {
+              const tc: Record<string, string> = { preference: "#8b5cf6", strategy: "#10b981", fact: "#3b82f6", insight: "#f59e0b", goal: "#ef4444" };
+              const ti: Record<string, string> = { preference: "⚙️", strategy: "♟️", fact: "📌", insight: "💡", goal: "🎯" };
+              return (
+                <div key={m.id} style={{
+                  padding: "0.5rem", borderRadius: "6px", borderLeft: `3px solid ${tc[m.type] || "#555"}`,
+                  background: "var(--bg-color, #111)",
+                }}>
+                  <div style={{ fontSize: "0.7rem", color: tc[m.type] || "#888", fontWeight: 600 }}>
+                    {ti[m.type] || "📝"} {m.type.toUpperCase()}
                   </div>
-                );
-              })}
-            </>
-          )}
+                  <div style={{ fontSize: "0.8rem", marginTop: "0.15rem" }}>{m.content}</div>
+                </div>
+              );
+            })}
+          </>)}
         </div>
       )}
     </div>

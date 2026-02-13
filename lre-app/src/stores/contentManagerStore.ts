@@ -44,6 +44,17 @@ export interface CMMetadata {
   category: string;
 }
 
+export interface CMScheduleRules {
+  id: string;
+  account_id: string;
+  max_longs_per_day: number;
+  max_shorts_per_day: number;
+  preferred_long_times: string[];
+  preferred_short_times: string[];
+  jitter_minutes: number;
+  topics: string[];
+}
+
 export interface CMAccount {
   id: string;
   name: string;
@@ -54,16 +65,7 @@ export interface CMAccount {
   daily_upload_cap: number;
   last_login_at: string | null;
   created_at: string;
-  schedule_rules: CMScheduleRules | null;
-}
-
-export interface CMScheduleRules {
-  max_longs_per_day: number;
-  max_shorts_per_day: number;
-  preferred_long_times: string[];
-  preferred_short_times: string[];
-  jitter_minutes: number;
-  topics: string[];
+  schedule_rules?: CMScheduleRules | null;
 }
 
 export interface CMUploadJob {
@@ -175,6 +177,9 @@ interface ContentManagerState {
   addAccount: (workspacePath: string, name: string, channelUrl?: string) => Promise<void>;
   deleteAccount: (workspacePath: string, accountId: string) => Promise<void>;
   connectAccount: (workspacePath: string, accountId: string) => Promise<void>;
+  updateAccount: (workspacePath: string, accountId: string, fields: Record<string, string>) => Promise<void>;
+  updateScheduleRules: (workspacePath: string, accountId: string, fields: Record<string, string>) => Promise<void>;
+  testTelegram: (workspacePath: string) => Promise<boolean>;
 
   startUploadWorker: (workspacePath: string) => Promise<void>;
   stopUploadWorker: () => void;
@@ -377,9 +382,39 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   connectAccount: async (workspacePath, accountId) => {
     try {
-      await callCMApi(workspacePath, 'connect_account', { 'account-id': accountId });
+      // connect_account lives in upload_api.py, use the upload command
+      await invoke('cm_upload_command', {
+        workspacePath,
+        command: 'connect_account',
+        args: JSON.stringify({ 'account-id': accountId }),
+      });
+      await get().loadAccounts(workspacePath);
+    } catch (e) {
+      console.error('Connect account failed:', e);
+    }
+  },
+
+  updateAccount: async (workspacePath, accountId, fields) => {
+    try {
+      await callCMApi(workspacePath, 'update_account', { 'account-id': accountId, ...fields });
       await get().loadAccounts(workspacePath);
     } catch {}
+  },
+
+  updateScheduleRules: async (workspacePath, accountId, fields) => {
+    try {
+      await callCMApi(workspacePath, 'update_schedule_rules', { 'account-id': accountId, ...fields });
+      await get().loadAccounts(workspacePath);
+    } catch {}
+  },
+
+  testTelegram: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'test_telegram');
+      return result.success === true;
+    } catch {
+      return false;
+    }
   },
 
   startUploadWorker: async (workspacePath) => {

@@ -154,6 +154,93 @@ def cmd_add_account(workspace_path: str, name: str,
     })
 
 
+def cmd_update_account(workspace_path: str, account_id: str, **kwargs):
+    """Update an account's fields (name, channel_url, daily_upload_cap, status)."""
+    db = _get_db(workspace_path)
+    account = db.get_account(account_id)
+    if not account:
+        _emit({"success": False, "error": f"Account {account_id} not found"})
+        return
+
+    updates = {k: v for k, v in kwargs.items() if v is not None}
+    if updates:
+        db.update_account(account_id, **updates)
+
+    _emit({
+        "success": True,
+        "command": "update_account",
+        "account_id": account_id,
+        "updated": list(updates.keys()),
+    })
+
+
+def cmd_get_schedule_rules(workspace_path: str, account_id: str):
+    """Get schedule rules for an account."""
+    db = _get_db(workspace_path)
+    rules = db.get_schedule_rules(account_id)
+    if not rules:
+        _emit({"success": False, "error": f"No rules for account {account_id}"})
+        return
+
+    _emit({
+        "success": True,
+        "command": "get_schedule_rules",
+        "rules": rules,
+    })
+
+
+def cmd_update_schedule_rules(workspace_path: str, account_id: str, **kwargs):
+    """Update schedule rules (max_longs_per_day, max_shorts_per_day, etc)."""
+    db = _get_db(workspace_path)
+    rules = db.get_schedule_rules(account_id)
+    if not rules:
+        _emit({"success": False, "error": f"No rules for account {account_id}"})
+        return
+
+    updates = {}
+    for key in ("max_longs_per_day", "max_shorts_per_day", "jitter_minutes"):
+        if key in kwargs and kwargs[key] is not None:
+            updates[key] = int(kwargs[key])
+    for key in ("preferred_long_times", "preferred_short_times", "topics"):
+        if key in kwargs and kwargs[key] is not None:
+            import json as _json
+            try:
+                updates[key] = _json.loads(kwargs[key]) if isinstance(kwargs[key], str) else kwargs[key]
+            except Exception:
+                updates[key] = kwargs[key]
+
+    if updates:
+        db.update_schedule_rules(account_id, **updates)
+
+    _emit({
+        "success": True,
+        "command": "update_schedule_rules",
+        "account_id": account_id,
+        "updated": list(updates.keys()),
+    })
+
+
+def cmd_test_telegram(workspace_path: str):
+    """Send a test message via Telegram to verify configuration."""
+    import asyncio
+    try:
+        from core.notifications.telegram_bot import TelegramNotifier
+        notifier = TelegramNotifier()
+        if not notifier.is_configured:
+            _emit({"success": False, "error": "Telegram not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env"})
+            return
+
+        ok = asyncio.run(notifier.send_message(
+            "\U0001f916 <b>LRE Content Manager</b>\n\nTelegram integration is working! "
+            "You will receive upload alerts, proactive strategy prompts, and intervention requests here."
+        ))
+        _emit({"success": ok, "command": "test_telegram"})
+    except ImportError:
+        _emit({"success": False, "error": "python-telegram-bot not installed. Run: pip install python-telegram-bot"})
+    except Exception as e:
+        _emit({"success": False, "error": str(e)})
+
+
 def cmd_delete_account(workspace_path: str, account_id: str):
     """Delete an account."""
     db = _get_db(workspace_path)
@@ -531,6 +618,8 @@ def main():
             "scrape_analytics", "get_insights",
             "chat", "chat_history", "get_memories", "get_notifications",
             "mark_read", "proactive_check",
+            "update_account", "get_schedule_rules", "update_schedule_rules",
+            "test_telegram",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -549,6 +638,9 @@ def main():
     parser.add_argument("--memory-type", help="Filter memories by type")
     parser.add_argument("--notification-id", help="Notification ID")
     parser.add_argument("--unread-only", action="store_true", default=True, help="Only unread notifications")
+    parser.add_argument("--max-longs-per-day", type=int, help="Max longform uploads per day")
+    parser.add_argument("--max-shorts-per-day", type=int, help="Max shorts uploads per day")
+    parser.add_argument("--jitter-minutes", type=int, help="Schedule jitter in minutes")
 
     args = parser.parse_args()
 
@@ -656,6 +748,37 @@ def main():
 
     elif args.command == "proactive_check":
         cmd_proactive_check(args.workspace_path)
+
+    elif args.command == "update_account":
+        if not args.account_id:
+            _emit({"success": False, "error": "Missing --account-id"})
+            return
+        cmd_update_account(
+            args.workspace_path, args.account_id,
+            name=args.name,
+            channel_url=args.channel_url,
+            daily_upload_cap=args.daily_cap if hasattr(args, 'daily_cap') else None,
+        )
+
+    elif args.command == "get_schedule_rules":
+        if not args.account_id:
+            _emit({"success": False, "error": "Missing --account-id"})
+            return
+        cmd_get_schedule_rules(args.workspace_path, args.account_id)
+
+    elif args.command == "update_schedule_rules":
+        if not args.account_id:
+            _emit({"success": False, "error": "Missing --account-id"})
+            return
+        cmd_update_schedule_rules(
+            args.workspace_path, args.account_id,
+            max_longs_per_day=args.max_longs_per_day,
+            max_shorts_per_day=args.max_shorts_per_day,
+            jitter_minutes=args.jitter_minutes,
+        )
+
+    elif args.command == "test_telegram":
+        cmd_test_telegram(args.workspace_path)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
