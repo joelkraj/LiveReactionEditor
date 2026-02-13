@@ -76,12 +76,20 @@ async def launch_browser_for_login(
 
         log.info("Browser open — user should log in manually. Close browser when done.")
 
-        # Wait for user to close
+        # Wait for user to close all browser windows
+        import asyncio
+        while True:
+            await asyncio.sleep(1)
+            try:
+                # If no pages remain, user closed the browser
+                if len(context.pages) == 0:
+                    break
+            except Exception:
+                break
+
         try:
-            await page.wait_for_event("close", timeout=0)
+            await context.close()
         except Exception:
             pass
-
-        await context.close()
 
     log.info("Login browser closed. Profile saved for account %s", account_id)
