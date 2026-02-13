@@ -161,7 +161,7 @@ async def run_analytics_scrape(
     Returns summary dict.
     """
     from playwright.async_api import async_playwright
-    from core.uploader.profiles import get_profile_dir
+    from core.uploader.profiles import get_profile_dir, CHROME_USER_AGENT
 
     accounts = db.get_all_accounts()
     connected = [a for a in accounts if a.get("status") == "connected"]
@@ -182,6 +182,7 @@ async def run_analytics_scrape(
                     user_data_dir=profile_dir,
                     headless=True,
                     viewport={"width": 1280, "height": 800},
+                    user_agent=CHROME_USER_AGENT,
                     args=["--disable-blink-features=AutomationControlled"],
                 )
 

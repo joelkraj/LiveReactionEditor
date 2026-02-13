@@ -143,6 +143,16 @@ async def _step_navigate(page):
     await human_navigate(page, "https://studio.youtube.com")
     await random_delay(1.0, 2.0)
 
+    # Dismiss "Improve your experience" / unsupported browser interstitial
+    try:
+        skip_link = page.locator('text="SKIP TO YOUTUBE STUDIO"')
+        if await skip_link.count() > 0:
+            await skip_link.click()
+            await random_delay(1.5, 3.0)
+            log.info("Dismissed 'unsupported browser' interstitial")
+    except Exception:
+        pass
+
 
 async def _step_check_login(page, workspace_path: str, job_id: str):
     """Verify we're logged into YouTube Studio."""

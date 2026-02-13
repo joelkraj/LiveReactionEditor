@@ -17,6 +17,13 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
+# Modern Chrome user-agent to avoid YouTube's "unsupported browser" interstitial
+CHROME_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 
 def get_profile_dir(workspace_path: str, account_id: str, platform: str = "youtube") -> str:
     """Get the persistent browser profile directory for an account.
@@ -60,6 +67,7 @@ async def launch_browser_for_login(
             user_data_dir=profile_dir,
             headless=False,
             viewport={"width": 1280, "height": 800},
+            user_agent=CHROME_USER_AGENT,
             args=["--disable-blink-features=AutomationControlled"],
         )
 

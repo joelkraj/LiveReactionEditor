@@ -204,7 +204,7 @@ class UploadWorker:
         Raises _NeedsInterventionError or RuntimeError on failure.
         """
         from playwright.async_api import async_playwright
-        from .profiles import get_profile_dir
+        from .profiles import get_profile_dir, CHROME_USER_AGENT
         from .adapters.youtube import upload_video, NeedsIntervention
 
         profile_dir = get_profile_dir(self.workspace_path, account_id)
@@ -215,6 +215,7 @@ class UploadWorker:
                 user_data_dir=profile_dir,
                 headless=True,
                 viewport={"width": 1280, "height": 800},
+                user_agent=CHROME_USER_AGENT,
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
