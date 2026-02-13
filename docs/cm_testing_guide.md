@@ -391,3 +391,141 @@ python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\Con
 | Telegram "Chat not found" | Open Telegram, find your bot, tap `/start` |
 | Jobs stuck on `ui_changed` | Cancel job, reconnect account, retry |
 | `playwright install chromium` needed | `python -m playwright install chromium` |
+
+---
+
+# New Features Testing (Phases A–E)
+
+## Phase A: Agent Context + Action System
+
+### A1. Rich Agent Context (context.py)
+
+The agent now sees ALL DB metrics: per-channel analytics, topic performance, pending content with IDs, and memories.
+
+**Test: Verify context builds without errors**
+```bash
+python -c "from core.content_manager.db import CMDatabase; from core.content_manager.context import build_agent_context; db = CMDatabase('C:/Users/Yeyian PC/Videos/ContentBot/lre.db'); print(build_agent_context(db))"
+```
+- [ ] Output shows `=== OPERATION SNAPSHOT ===` with pipeline counts
+- [ ] Output shows `=== CHANNEL: <name> [<id>] ===` for each account
+- [ ] Each channel profile shows: status, cap, today's usage, remaining slots
+- [ ] If analytics scraped: shows 28d metrics (views, CTR, impressions, audience)
+- [ ] If videos uploaded: shows topic performance and recent uploads
+- [ ] If 2+ accounts with analytics: shows `=== TOPIC × CHANNEL MATRIX ===`
+- [ ] Shows `=== PENDING CONTENT ===` with content IDs and classification details
+- [ ] Shows `=== MEMORIES ===` if any memories stored
+
+### A2. Action Execution via Chat
+
+The strategist can now execute system actions when you give NL commands.
+
+**Test: Ask the strategist to take action**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Scan for new content"
+```
+- [ ] Response includes `--- Action Results ---`
+- [ ] Shows `✅ scan: scan completed` (or similar)
+- [ ] `actions_executed` field in JSON output contains the action result
+
+**Test: Schedule content by description**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Schedule the next unscheduled video for upload on <channel name>"
+```
+- [ ] Agent finds content from PENDING CONTENT list using IDs
+- [ ] Emits `schedule` action with correct content_id and account_id
+- [ ] Action result shows success or descriptive error
+
+**Test: Multiple actions in one message**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Classify all unclassified content and then auto-schedule everything"
+```
+- [ ] Agent emits 2 actions: `classify_all` + `auto_schedule`
+- [ ] Both appear in `--- Action Results ---`
+- [ ] Each shows ✅ or ❌ independently
+
+**Test: Upload now command**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Upload <video name> right now"
+```
+- [ ] Agent resolves video name to content_id from context
+- [ ] Emits `upload_now` action
+- [ ] If content has no account assigned: shows descriptive error
+- [ ] If content already uploading: shows "already has an active upload job"
+
+**Test: Ambiguous content reference**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Upload the reaction video"
+```
+- [ ] If multiple matches: agent lists candidates and asks for clarification
+- [ ] Does NOT guess or emit actions for wrong content
+
+### A3. Chat History Source Tracking
+
+**Test: Verify source field stored**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Hello"
+python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+```
+- [ ] Messages in history include `source: "panel"` field
+
+### A4. Error Handling
+
+**Test: Malformed action (if LLM emits bad JSON)**
+The system handles this gracefully — no crash, logs a warning.
+```bash
+python test_phase_a.py
+```
+- [ ] All 8 smoke tests pass
+- [ ] "Malformed JSON handled gracefully" test passes
+
+**Test: Partial action failure**
+If one action in a multi-action block fails, earlier successful actions are NOT rolled back:
+- [ ] Agent reports per-action status (✅ for succeeded, ❌ for failed)
+- [ ] Agent explains the failure conversationally
+
+### A5. Strategist Panel (UI)
+
+1. [ ] Open app → Content Manager → Strategist tab
+2. [ ] Send "What's my current status?" — response includes rich channel data
+3. [ ] Send "Scan for new content" — response includes action results with ✅
+4. [ ] Send "What topics perform best on each channel?" — response uses topic×channel matrix
+5. [ ] Chat history loads correctly with all messages
+
+---
+
+## Phase B: Telegram → Strategist Bridge
+*(Tests will be added when Phase B is implemented)*
+
+- [ ] Free-text Telegram messages route to strategist (not "Use /help")
+- [ ] `/chat <message>` command works
+- [ ] Action execution works from Telegram
+- [ ] Telegram messages appear in strategist panel chat history with 📱 badge
+- [ ] CAPTCHA/2FA/login replies still work as before
+
+---
+
+## Phase C: Proactive Proposals with Auto-Execute
+*(Tests will be added when Phase C is implemented)*
+
+- [ ] Agent proactively proposes actions (e.g., "scheduling time-sensitive video for 4pm")
+- [ ] Proposals sent via Telegram with reasoning
+- [ ] User can approve/reject/modify proposals via reply
+- [ ] Auto-execute fires after timeout if no response
+- [ ] Proposal state visible in agent context on next call
+- [ ] Active proposals show in strategist panel
+
+---
+
+## Phase E: God Mode Thumbnails
+*(Tests will be added when Phase E is implemented)*
+
+- [ ] Metadata generation includes `thumbnail_visual_prompt`, `thumbnail_expression`, `thumbnail_text`
+- [ ] Keyframe extraction picks high-energy frame
+- [ ] AI background generation works via API
+- [ ] Face bank PNGs load correctly from `assets/face_bank/`
+- [ ] Three-layer compositing produces 1280×720 thumbnail
+- [ ] Saturation/contrast polish applied
+- [ ] 3 variants generated for A/B testing
+- [ ] Thumbnail uploaded during YouTube Studio upload flow
+- [ ] Strategist can execute `generate_thumbnail` / `select_thumbnail` actions
+- [ ] Telegram sends 3 options, user replies A/B/C to approve
