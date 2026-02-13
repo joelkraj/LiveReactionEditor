@@ -209,6 +209,57 @@ def _do_reassign(db, content_id: str, account_id: str) -> dict:
     return {"success": True, "command": "reassign", "content_id": content_id, "account_id": account_id}
 
 
+def _do_generate_thumbnail(db, content_id: str, workspace_path: str = "") -> dict:
+    from core.content_manager.thumbnail_generator import generate_thumbnails
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if not item.get("metadata"):
+        return {"success": False, "error": f"Content {content_id} has no metadata (generate metadata first)"}
+
+    metadata = json.loads(item["metadata"])
+    if not metadata.get("thumbnail_visual_prompt"):
+        return {"success": False, "error": f"Content {content_id} metadata missing thumbnail fields (re-generate metadata)"}
+
+    result = generate_thumbnails(
+        content_id=content_id,
+        metadata=metadata,
+        video_path=item["file_path"],
+        workspace_path=workspace_path,
+    )
+    if result.get("success"):
+        db.update_content(
+            content_id,
+            thumbnail_status="generated",
+            thumbnail_options=json.dumps(result["variants"]),
+        )
+    return result
+
+
+def _do_select_thumbnail(db, content_id: str, variant_index: int = 0) -> dict:
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if not item.get("thumbnail_options"):
+        return {"success": False, "error": f"Content {content_id} has no thumbnail variants (generate first)"}
+
+    try:
+        variants = json.loads(item["thumbnail_options"])
+    except (json.JSONDecodeError, TypeError):
+        return {"success": False, "error": "Invalid thumbnail_options data"}
+
+    if variant_index < 0 or variant_index >= len(variants):
+        return {"success": False, "error": f"Variant index {variant_index} out of range (0-{len(variants)-1})"}
+
+    selected = variants[variant_index]
+    db.update_content(
+        content_id,
+        thumbnail_path=selected["path"],
+        thumbnail_status="selected",
+    )
+    return {"success": True, "command": "select_thumbnail", "content_id": content_id, "selected": selected}
+
+
 def _do_auto_schedule(db) -> dict:
     from core.content_manager.scheduler import auto_schedule_all
     result = auto_schedule_all(db)
@@ -816,6 +867,18 @@ def cmd_stats(workspace_path: str):
     })
 
 
+def cmd_generate_thumbnail(workspace_path: str, content_id: str):
+    """Generate thumbnail variants for a content item."""
+    db = _get_db(workspace_path)
+    _emit(_do_generate_thumbnail(db, content_id, workspace_path))
+
+
+def cmd_select_thumbnail(workspace_path: str, content_id: str, variant_index: int = 0):
+    """Select a thumbnail variant for a content item."""
+    db = _get_db(workspace_path)
+    _emit(_do_select_thumbnail(db, content_id, variant_index))
+
+
 def cmd_rename_all(workspace_path: str):
     """Rename all content files that have metadata to match their titles."""
     from core.content_manager.metadata import rename_content_file
@@ -864,6 +927,7 @@ def main():
             "update_account", "get_schedule_rules", "update_schedule_rules",
             "test_telegram", "reassign", "generate_metadata_all", "rename_all",
             "reschedule", "upload_now", "list_jobs",
+            "generate_thumbnail", "select_thumbnail",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -886,6 +950,7 @@ def main():
     parser.add_argument("--max-shorts-per-day", type=int, help="Max shorts uploads per day")
     parser.add_argument("--description-append", help="Custom description footer text")
     parser.add_argument("--jitter-minutes", type=int, help="Schedule jitter in minutes")
+    parser.add_argument("--variant-index", type=int, default=0, help="Thumbnail variant index")
 
     args = parser.parse_args()
 
@@ -1052,6 +1117,18 @@ def main():
             _emit({"success": False, "error": "Missing --content-id"})
             return
         cmd_upload_now(args.workspace_path, args.content_id)
+
+    elif args.command == "generate_thumbnail":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_generate_thumbnail(args.workspace_path, args.content_id)
+
+    elif args.command == "select_thumbnail":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_select_thumbnail(args.workspace_path, args.content_id, args.variant_index)
 
     elif args.command == "list_jobs":
         cmd_list_jobs(args.workspace_path)

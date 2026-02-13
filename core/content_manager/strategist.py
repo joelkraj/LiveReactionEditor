@@ -48,6 +48,8 @@ AVAILABLE ACTIONS — use ```action blocks to execute:
 - scan: {"action": "scan"}
 - run_cycle: {"action": "run_cycle"}
 - generate_metadata: {"action": "generate_metadata", "content_id": "<id>"}
+- generate_thumbnail: {"action": "generate_thumbnail", "content_id": "<id>"}
+- select_thumbnail: {"action": "select_thumbnail", "content_id": "<id>", "variant_index": 0}
 
 ACTION RULES:
 - ALWAYS use content_id and account_id from the SYSTEM STATE below. Never guess IDs.
@@ -174,18 +176,21 @@ def _get_action_map():
             _do_upload_now, _do_schedule, _do_reschedule, _do_reassign,
             _do_classify, _do_classify_all, _do_auto_schedule,
             _do_scan, _do_run_cycle, _do_generate_metadata,
+            _do_generate_thumbnail, _do_select_thumbnail,
         )
         _ACTION_MAP = {
-            "upload_now":        lambda db, wp, p: _do_upload_now(db, p["content_id"]),
-            "schedule":          lambda db, wp, p: _do_schedule(db, p["content_id"], p.get("account_id"), p.get("scheduled_at")),
-            "reschedule":        lambda db, wp, p: _do_reschedule(db, p["content_id"], p["scheduled_at"]),
-            "reassign":          lambda db, wp, p: _do_reassign(db, p["content_id"], p["account_id"]),
-            "classify":          lambda db, wp, p: _do_classify(db, p["content_id"]),
-            "classify_all":      lambda db, wp, p: _do_classify_all(db),
-            "auto_schedule":     lambda db, wp, p: _do_auto_schedule(db),
-            "scan":              lambda db, wp, p: _do_scan(db, wp),
-            "run_cycle":         lambda db, wp, p: _do_run_cycle(db, wp),
-            "generate_metadata": lambda db, wp, p: _do_generate_metadata(db, p["content_id"]),
+            "upload_now":          lambda db, wp, p: _do_upload_now(db, p["content_id"]),
+            "schedule":            lambda db, wp, p: _do_schedule(db, p["content_id"], p.get("account_id"), p.get("scheduled_at")),
+            "reschedule":          lambda db, wp, p: _do_reschedule(db, p["content_id"], p["scheduled_at"]),
+            "reassign":            lambda db, wp, p: _do_reassign(db, p["content_id"], p["account_id"]),
+            "classify":            lambda db, wp, p: _do_classify(db, p["content_id"]),
+            "classify_all":        lambda db, wp, p: _do_classify_all(db),
+            "auto_schedule":       lambda db, wp, p: _do_auto_schedule(db),
+            "scan":                lambda db, wp, p: _do_scan(db, wp),
+            "run_cycle":           lambda db, wp, p: _do_run_cycle(db, wp),
+            "generate_metadata":   lambda db, wp, p: _do_generate_metadata(db, p["content_id"]),
+            "generate_thumbnail":  lambda db, wp, p: _do_generate_thumbnail(db, p["content_id"], wp),
+            "select_thumbnail":    lambda db, wp, p: _do_select_thumbnail(db, p["content_id"], p.get("variant_index", 0)),
         }
     return _ACTION_MAP
 

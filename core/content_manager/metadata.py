@@ -35,7 +35,10 @@ Generate upload-ready metadata. Return ONLY valid JSON (no markdown, no code fen
   "description": "<200-300 word YouTube description with SEO keywords, relevant hashtags at end>",
   "tags": ["tag1", "tag2", ...up to 20 relevant YouTube tags],
   "pinned_comment": "<engaging comment to pin, drives discussion, max 200 chars>",
-  "category": "<YouTube category: Entertainment, Gaming, News & Politics, Education, Comedy, Sports, People & Blogs>"
+  "category": "<YouTube category: Entertainment, Gaming, News & Politics, Education, Comedy, Sports, People & Blogs>",
+  "thumbnail_visual_prompt": "<DALL-E/Flux image generation prompt for the background scene. Dramatic, colorful, emotional. NO text, NO faces. Just environment/vibe. Max 200 chars>",
+  "thumbnail_expression": "<the single best facial expression for the thumbnail: shocked, laughing, disgusted, angry, crying, scared, excited, confused>",
+  "thumbnail_text": "<1-4 bold words for the thumbnail overlay text. ALL CAPS. Max 25 chars. E.g. 'NO WAY', 'CAUGHT', 'THEY DID WHAT?!'>"
 }}
 
 Content type: longform ({duration:.0f} seconds)
@@ -67,7 +70,10 @@ Return ONLY valid JSON (no markdown, no code fences):
   "description": "<1-2 sentence description of the reaction content. VERY brief - no hallucinated details.>",
   "tags": ["tag1", "tag2", ...up to 20 relevant YouTube tags for shorts],
   "pinned_comment": "<quick engaging question, max 100 chars>",
-  "category": "Entertainment"
+  "category": "Entertainment",
+  "thumbnail_visual_prompt": "<DALL-E/Flux prompt for background scene. Dramatic, colorful. NO text, NO faces. Max 200 chars>",
+  "thumbnail_expression": "<best face expression: shocked, laughing, disgusted, angry, crying, scared, excited, confused>",
+  "thumbnail_text": "<1-4 bold words, ALL CAPS, max 25 chars. E.g. 'NO WAY', 'CAUGHT'>"
 }}
 
 Content type: short ({duration:.0f} seconds)

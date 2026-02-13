@@ -417,95 +417,90 @@ async def _navigate_to_advanced_mode(page) -> bool:
 
 
 async def _enable_extra_metrics(page):
-    """Open the column picker in Advanced Mode and enable all desired metrics.
+    """Open the Metrics picker in Advanced Mode and enable extra columns.
 
-    YouTube Studio Advanced Mode uses custom web components:
-    - yta-explore-column-picker-dialog for the picker panel
-    - ytcp-checkbox-lit elements with 'checked' attribute for each metric
-    - .label inside ytcp-checkbox-lit for the metric name text
+    YouTube Studio Advanced Mode sidebar has:
+    - yta-explore-column-picker-dropdown#metric-picker  (the trigger)
+    - Clicking it opens tp-yt-paper-dialog#dialog[aria-label="Metrics"]
+    - Inside that dialog: ytcp-checkbox-lit elements with div.label text
+    - Close button: ytcp-icon-button#close-button[aria-label="Close"]
     """
     from core.uploader.human_behavior import random_delay
 
-    # Step 1: Open the column picker dialog
+    # ------------------------------------------------------------------
+    # Step 1: Click the Metrics dropdown trigger (#metric-picker)
+    # ------------------------------------------------------------------
     picker_opened = False
 
-    # Check if picker is already visible
+    # Check if the Metrics dialog is already open
     try:
-        dialog = page.locator('yta-explore-column-picker-dialog')
-        if await dialog.count() > 0 and await dialog.is_visible():
+        existing = page.locator(
+            'tp-yt-paper-dialog#dialog[aria-label="Metrics"]'
+        )
+        if await existing.count() > 0 and await existing.is_visible():
             picker_opened = True
-            log.info("Column picker already open")
+            log.info("Metrics dialog already open")
     except Exception:
         pass
 
     if not picker_opened:
-        # Try various triggers to open the column picker
-        # The + circle button in the table header opens it
-        trigger_selectors = [
-            '#add-metric-button',
-            'button[aria-label*="Add" i]',
-            'button[aria-label*="metric" i]',
-            'button[aria-label*="column" i]',
-            '[class*="add-metric"]',
-            '[class*="add-column"]',
-            'tp-yt-iron-icon-button:has(iron-icon[icon="icons:add"])',
-        ]
-
-        for sel in trigger_selectors:
-            try:
-                el = page.locator(sel).first
-                if await el.count() > 0 and await el.is_visible():
-                    await el.click()
-                    picker_opened = True
-                    log.info("Opened column picker with: %s", sel)
-                    break
-            except Exception:
-                continue
+        # Primary: click #metric-picker in the sidebar
+        try:
+            trigger = page.locator(
+                'yta-explore-column-picker-dropdown#metric-picker'
+            )
+            if await trigger.count() > 0 and await trigger.is_visible():
+                await trigger.click()
+                picker_opened = True
+                log.info("Clicked #metric-picker dropdown trigger")
+        except Exception as e:
+            log.debug("Failed to click #metric-picker: %s", e)
 
     if not picker_opened:
-        # JS fallback: find add/plus icon buttons
+        # Fallback: JS click on the #metric-picker element
         try:
             picker_opened = await page.evaluate("""
                 () => {
-                    const icons = document.querySelectorAll(
-                        'iron-icon, yt-icon, tp-yt-iron-icon'
+                    const picker = document.querySelector(
+                        'yta-explore-column-picker-dropdown#metric-picker'
                     );
-                    for (const icon of icons) {
-                        const attr = icon.getAttribute('icon') || '';
-                        if (attr.includes('add') || attr.includes('plus')) {
-                            const btn = icon.closest(
-                                'button, [role="button"], tp-yt-iron-icon-button'
-                            );
-                            if (btn) { btn.click(); return true; }
-                            icon.click(); return true;
-                        }
+                    if (picker) { picker.click(); return true; }
+                    // Try the sidebar .column-picker that contains #metric-picker
+                    const containers = document.querySelectorAll(
+                        '.column-picker.style-scope.yta-explore-sidebar'
+                    );
+                    for (const c of containers) {
+                        const mp = c.querySelector('#metric-picker');
+                        if (mp) { mp.click(); return true; }
                     }
                     return false;
                 }
             """)
             if picker_opened:
-                log.info("Opened column picker via JS icon search")
+                log.info("Clicked #metric-picker via JS fallback")
         except Exception:
             pass
 
     if not picker_opened:
-        log.debug("Could not open column picker dialog")
+        log.warning("Could not open Metrics picker — #metric-picker not found")
         return
 
     await random_delay(0.8, 1.5)
 
-    # Step 2: Wait for dialog to appear
+    # ------------------------------------------------------------------
+    # Step 2: Wait for the Metrics dialog to appear
+    # ------------------------------------------------------------------
+    DIALOG_SEL = 'tp-yt-paper-dialog#dialog[aria-label="Metrics"]'
     try:
-        await page.wait_for_selector(
-            'yta-explore-column-picker-dialog', timeout=5000
-        )
+        await page.wait_for_selector(DIALOG_SEL, state="visible", timeout=5000)
+        log.info("Metrics dialog visible")
     except Exception:
-        log.debug("Column picker dialog did not appear")
+        log.warning("Metrics dialog did not appear after clicking #metric-picker")
         return
 
-    # Step 3: Enable desired metrics using page.evaluate() for reliability
-    # ytcp-checkbox-lit has 'checked' attribute when selected,
-    # .label child div contains the metric name text
+    # ------------------------------------------------------------------
+    # Step 3: Enable desired metrics via checkboxes inside the dialog
+    # ------------------------------------------------------------------
     desired_metrics = [
         "Engaged views",
         "Average view duration",
@@ -527,12 +522,14 @@ async def _enable_extra_metrics(page):
             clicked = await page.evaluate("""
                 (label) => {
                     const dialog = document.querySelector(
-                        'yta-explore-column-picker-dialog'
+                        'tp-yt-paper-dialog#dialog[aria-label="Metrics"]'
                     );
                     if (!dialog) return false;
                     const cbs = dialog.querySelectorAll('ytcp-checkbox-lit');
                     for (const cb of cbs) {
-                        const labelEl = cb.querySelector('.label');
+                        const labelEl = cb.querySelector(
+                            'div.label.style-scope.ytcp-checkbox-lit'
+                        ) || cb.querySelector('.label');
                         if (!labelEl) continue;
                         const text = labelEl.textContent.trim();
                         if (text.toLowerCase() === label.toLowerCase()) {
@@ -540,7 +537,7 @@ async def _enable_extra_metrics(page):
                                 cb.click();
                                 return true;
                             }
-                            return false;
+                            return false;   // already checked
                         }
                     }
                     return false;
@@ -552,40 +549,48 @@ async def _enable_extra_metrics(page):
         except Exception as e:
             log.debug("Failed to toggle metric %s: %s", metric_label, e)
 
-    # Step 4: Click "Apply" inside the dialog
+    # ------------------------------------------------------------------
+    # Step 4: Click "Apply" inside the Metrics dialog
+    # ------------------------------------------------------------------
     try:
         apply_clicked = await page.evaluate("""
             () => {
                 const dialog = document.querySelector(
-                    'yta-explore-column-picker-dialog'
+                    'tp-yt-paper-dialog#dialog[aria-label="Metrics"]'
                 );
                 if (!dialog) return false;
+                // Look for Apply button
                 const buttons = dialog.querySelectorAll(
-                    'button, ytcp-button, tp-yt-paper-button'
+                    'ytcp-button, tp-yt-paper-button, button'
                 );
                 for (const btn of buttons) {
-                    if (btn.textContent.trim().toLowerCase() === 'apply') {
+                    const text = btn.textContent.trim().toLowerCase();
+                    if (text === 'apply') {
                         btn.click();
                         return true;
                     }
                 }
+                // Try #apply-button
                 const applyBtn = dialog.querySelector('#apply-button');
                 if (applyBtn) { applyBtn.click(); return true; }
                 return false;
             }
         """)
         if apply_clicked:
-            log.info("Clicked Apply in column picker")
+            log.info("Clicked Apply in Metrics dialog")
             await random_delay(2.0, 3.0)
         else:
             # Playwright fallback
             apply_btn = page.locator(
-                'yta-explore-column-picker-dialog button:has-text("Apply")'
+                'tp-yt-paper-dialog#dialog[aria-label="Metrics"] '
+                'ytcp-button:has-text("Apply")'
             ).first
             if await apply_btn.count() > 0:
                 await apply_btn.click()
                 await random_delay(2.0, 3.0)
                 log.info("Clicked Apply via Playwright fallback")
+            else:
+                log.warning("Could not find Apply button in Metrics dialog")
     except Exception as e:
         log.debug("Apply button click failed: %s", e)
 
@@ -593,13 +598,11 @@ async def _enable_extra_metrics(page):
 async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
     """Scrape the 'Total' row from the Advanced Mode content table.
 
-    YouTube Studio uses custom web components:
-    - yta-explore-table-row for each data row
-    - .debug-metric-value inside value-container divs for cell values
-    - Column headers in the table header area
-
-    The 'Total' row is the summary row with aggregate metric values.
-    Each metric cell contains a .debug-metric-value element with the number.
+    Exact DOM structure (from browser DevTools analysis):
+      Table:   yta-explore-table#debug-explore-table
+      Headers: yta-explore-table-header-cell → div#header-title.debug-metric-title
+      Rows:    yta-explore-table-row  (first row text starts with "Total")
+      Values:  .yta-explore.metric-column .value.debug-metric-value
 
     Returns dict with mapped metric keys.
     """
@@ -608,131 +611,207 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
 
     # Wait for the table to fully render
+    try:
+        await page.wait_for_selector(
+            'yta-explore-table#debug-explore-table', timeout=10000
+        )
+        log.info("Table yta-explore-table#debug-explore-table is present")
+    except Exception:
+        log.warning("Table #debug-explore-table not found within 10s")
+
     await random_delay(1.5, 2.5)
 
     # ------------------------------------------------------------------
-    # Extract data using page.evaluate() for reliable DOM access
+    # Step 1: DOM diagnostic dump — log what is actually on the page
+    # ------------------------------------------------------------------
+    try:
+        diag = await page.evaluate("""
+            () => {
+                const d = {};
+                // Check table exists
+                const table = document.querySelector(
+                    'yta-explore-table#debug-explore-table'
+                );
+                d.tableFound = !!table;
+
+                // Count header cells
+                const hdrCells = document.querySelectorAll(
+                    'yta-explore-table-header-cell'
+                );
+                d.headerCellCount = hdrCells.length;
+
+                // Get header titles via .debug-metric-title
+                d.headerTitles = [];
+                hdrCells.forEach(cell => {
+                    const titleEl = cell.querySelector(
+                        '.debug-metric-title, #header-title'
+                    );
+                    if (titleEl) {
+                        d.headerTitles.push(titleEl.textContent.trim());
+                    } else {
+                        d.headerTitles.push(
+                            '[no .debug-metric-title] raw='
+                            + cell.textContent.trim().substring(0, 40)
+                        );
+                    }
+                });
+
+                // Count rows
+                const rows = document.querySelectorAll(
+                    'yta-explore-table-row'
+                );
+                d.rowCount = rows.length;
+
+                // First row snippet
+                if (rows.length > 0) {
+                    const first = rows[0];
+                    d.firstRowText = (first.innerText || '')
+                        .substring(0, 120);
+                    // Count metric columns & values in first row
+                    const metricCols = first.querySelectorAll(
+                        '.yta-explore.metric-column'
+                    );
+                    d.firstRowMetricColCount = metricCols.length;
+
+                    const vals = first.querySelectorAll(
+                        '.value.debug-metric-value'
+                    );
+                    d.firstRowValueCount = vals.length;
+                    d.firstRowValues = [];
+                    vals.forEach(v => {
+                        d.firstRowValues.push(v.textContent.trim());
+                    });
+
+                    // Also try broader selector
+                    const vals2 = first.querySelectorAll(
+                        '.debug-metric-value'
+                    );
+                    d.firstRowDebugMetricCount = vals2.length;
+                    d.firstRowDebugMetricValues = [];
+                    vals2.forEach(v => {
+                        d.firstRowDebugMetricValues.push(
+                            v.textContent.trim()
+                        );
+                    });
+                }
+                return d;
+            }
+        """)
+        log.info("=== DOM DIAGNOSTIC ===")
+        for k, v in diag.items():
+            log.info("  %s: %s", k, v)
+        log.info("=== END DIAGNOSTIC ===")
+    except Exception as e:
+        log.warning("DOM diagnostic failed: %s", e)
+
+    # ------------------------------------------------------------------
+    # Step 2: Extract headers + Total row values
     # ------------------------------------------------------------------
     try:
         data = await page.evaluate("""
             () => {
                 const out = { headers: [], totalValues: [], debug: {} };
 
-                // --- 1. Extract metric column headers ---
-                // Strategy A: header cells with metric-header class
-                let headerCells = document.querySelectorAll(
-                    'yta-explore-table-header-cell, '
-                    + '[class*="header-cell"][class*="metric"], '
-                    + '[class*="metric-header-label"]'
+                // --- Headers ---
+                // Primary: .debug-metric-title inside header cells
+                const hdrCells = document.querySelectorAll(
+                    'yta-explore-table-header-cell'
                 );
-                if (headerCells.length > 0) {
-                    headerCells.forEach(cell => {
-                        let t = cell.textContent.trim()
-                            .replace(/[↓↑▼▲]/g, '').trim();
-                        if (t) out.headers.push(t);
-                    });
-                }
-
-                // Strategy B: header row inner text
-                if (out.headers.length === 0) {
-                    const headerRows = document.querySelectorAll(
-                        'yta-explore-table-header-row, '
-                        + '[class*="header-row"], thead tr'
+                hdrCells.forEach(cell => {
+                    const titleEl = cell.querySelector(
+                        '.debug-metric-title, #header-title'
                     );
-                    for (const row of headerRows) {
-                        const text = row.innerText || '';
-                        if (text.includes('Views')) {
-                            out.headers = text.split(/[\\t\\n]+/)
-                                .map(h => h.trim()
-                                    .replace(/[↓↑▼▲]/g, '').trim())
-                                .filter(Boolean);
-                            break;
-                        }
-                    }
-                }
-
-                // Strategy C: find any sortable header buttons
-                if (out.headers.length === 0) {
-                    document.querySelectorAll(
-                        '[class*="sort"] [class*="label"], '
-                        + 'button[class*="header"]'
-                    ).forEach(el => {
-                        let t = el.textContent.trim()
+                    if (titleEl) {
+                        let t = titleEl.textContent.trim()
                             .replace(/[↓↑▼▲]/g, '').trim();
                         if (t) out.headers.push(t);
-                    });
-                }
-
-                out.debug.headerStrategy = out.headers.length > 0
-                    ? 'found' : 'none';
+                    }
+                });
                 out.debug.headerCount = out.headers.length;
 
-                // --- 2. Extract Total row values ---
-                // The Total row is a yta-explore-table-row whose text
-                // starts with "Total". Metric values are in elements
-                // with class .debug-metric-value (or .value).
-
-                // Strategy A: yta-explore-table-row
+                // --- Total row ---
                 const rows = document.querySelectorAll(
                     'yta-explore-table-row'
                 );
                 out.debug.rowCount = rows.length;
 
+                // The Total row is typically the FIRST row
                 for (const row of rows) {
                     const rowText = (row.innerText || '').trim();
-                    if (rowText.startsWith('Total')
-                        || rowText.match(/^Total\\b/)) {
-                        // Get .debug-metric-value elements
-                        const vals = row.querySelectorAll(
-                            '.debug-metric-value'
-                        );
-                        if (vals.length > 0) {
-                            vals.forEach(el => {
-                                out.totalValues.push(
-                                    el.textContent.trim()
-                                );
-                            });
-                            out.debug.valueStrategy = 'debug-metric-value';
-                        }
-                        // Fallback: .value elements
-                        if (out.totalValues.length === 0) {
-                            row.querySelectorAll('.value').forEach(el => {
-                                const t = el.textContent.trim();
-                                if (t && t !== 'Total') {
-                                    out.totalValues.push(t);
-                                }
-                            });
-                            out.debug.valueStrategy = 'value-class';
-                        }
+                    if (!rowText.match(/^Total\\b/)) continue;
+
+                    out.debug.totalRowFound = true;
+                    out.debug.totalRowTextSnippet =
+                        rowText.substring(0, 100);
+
+                    // Strategy A: .value.debug-metric-value
+                    // (the exact class combo from DOM analysis)
+                    let vals = row.querySelectorAll(
+                        '.value.debug-metric-value'
+                    );
+                    if (vals.length > 0) {
+                        vals.forEach(el => {
+                            out.totalValues.push(el.textContent.trim());
+                        });
+                        out.debug.valueStrategy =
+                            '.value.debug-metric-value';
                         break;
                     }
-                }
 
-                // Strategy B: standard tr fallback
-                if (out.totalValues.length === 0) {
-                    const trs = document.querySelectorAll(
-                        'tr, [class*="table-row"]'
+                    // Strategy B: just .debug-metric-value
+                    vals = row.querySelectorAll('.debug-metric-value');
+                    if (vals.length > 0) {
+                        vals.forEach(el => {
+                            out.totalValues.push(el.textContent.trim());
+                        });
+                        out.debug.valueStrategy = '.debug-metric-value';
+                        break;
+                    }
+
+                    // Strategy C: metric-column children
+                    const metricCols = row.querySelectorAll(
+                        '.yta-explore.metric-column'
                     );
-                    for (const row of trs) {
-                        const text = (row.textContent || '').trim();
-                        if (text.startsWith('Total')) {
-                            const vals = row.querySelectorAll(
-                                '.debug-metric-value, .value, td'
+                    if (metricCols.length > 0) {
+                        metricCols.forEach(col => {
+                            // Inside each metric-column, get the
+                            // .value-container > .value element
+                            const valEl = col.querySelector(
+                                '.value-container .value, .value'
                             );
-                            vals.forEach(el => {
-                                const t = el.textContent.trim();
-                                if (t && t !== 'Total'
-                                    && /[\\d.]/.test(t)) {
+                            if (valEl) {
+                                const t = valEl.textContent.trim();
+                                if (t) out.totalValues.push(t);
+                            } else {
+                                // Last resort: just get text
+                                const t = col.textContent.trim();
+                                if (t && /[\\d]/.test(t)) {
                                     out.totalValues.push(t);
                                 }
-                            });
-                            out.debug.valueStrategy = 'tr-fallback';
-                            break;
+                            }
+                        });
+                        out.debug.valueStrategy = 'metric-column';
+                        break;
+                    }
+
+                    // Strategy D: split innerText by tab/newline
+                    const parts = rowText.split(/[\\t\\n]+/)
+                        .map(s => s.trim()).filter(Boolean);
+                    // Skip "Total" and any non-numeric prefixes
+                    let foundTotal = false;
+                    for (const p of parts) {
+                        if (p === 'Total') { foundTotal = true; continue; }
+                        if (foundTotal && /[\\d]/.test(p)) {
+                            out.totalValues.push(p);
                         }
                     }
+                    if (out.totalValues.length > 0) {
+                        out.debug.valueStrategy = 'innerText-split';
+                    }
+                    break;
                 }
 
-                out.debug.totalCount = out.totalValues.length;
+                out.debug.totalValueCount = out.totalValues.length;
                 return out;
             }
         """)
@@ -741,29 +820,59 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
         total_values = data.get("totalValues", [])
         debug_info = data.get("debug", {})
 
-        log.info("Advanced Mode JS extraction — headers: %s", headers)
-        log.info("Advanced Mode JS extraction — totalValues: %s", total_values)
-        log.info("Advanced Mode JS extraction — debug: %s", debug_info)
+        log.info("Advanced Mode headers: %s", headers)
+        log.info("Advanced Mode totalValues: %s", total_values)
+        log.info("Advanced Mode debug: %s", debug_info)
 
     except Exception as e:
         log.warning("JS evaluation for Advanced Mode table failed: %s", e)
         headers = []
         total_values = []
 
-        # Playwright selector fallback
+    # ------------------------------------------------------------------
+    # Playwright selector fallback if JS eval got nothing
+    # ------------------------------------------------------------------
+    if not total_values:
         try:
             total_row = page.locator(
                 'yta-explore-table-row:has-text("Total")'
             ).first
             if await total_row.count() > 0:
-                value_els = total_row.locator('.debug-metric-value')
+                # Try .value.debug-metric-value
+                value_els = total_row.locator('.value.debug-metric-value')
                 count = await value_els.count()
+                if count == 0:
+                    value_els = total_row.locator('.debug-metric-value')
+                    count = await value_els.count()
                 for i in range(count):
                     val = (await value_els.nth(i).inner_text()).strip()
                     total_values.append(val)
-                log.info("Playwright fallback Total values: %s", total_values)
+                log.info("Playwright fallback Total values (%d): %s",
+                         count, total_values)
         except Exception as e2:
             log.warning("Playwright fallback also failed: %s", e2)
+
+    # Also try to get headers via Playwright if JS got none
+    if not headers:
+        try:
+            hdr_els = page.locator(
+                'yta-explore-table-header-cell .debug-metric-title'
+            )
+            count = await hdr_els.count()
+            if count == 0:
+                hdr_els = page.locator(
+                    'yta-explore-table-header-cell #header-title'
+                )
+                count = await hdr_els.count()
+            for i in range(count):
+                h = (await hdr_els.nth(i).inner_text()).strip()
+                h = re.sub(r'[↓↑▼▲]', '', h).strip()
+                if h:
+                    headers.append(h)
+            log.info("Playwright fallback headers (%d): %s",
+                     count, headers)
+        except Exception:
+            pass
 
     if not total_values:
         log.warning("Could not extract any values from Advanced Mode table")
@@ -772,7 +881,6 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
     # ------------------------------------------------------------------
     # Map headers → values
     # ------------------------------------------------------------------
-    # Filter out non-metric headers
     skip_headers = {"Content", "Duration", "Publish date", "", "Video"}
     metric_headers = [
         h for h in headers
@@ -801,7 +909,6 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
     }
 
     if metric_headers:
-        # Align headers 1:1 with total_values
         for i, header in enumerate(metric_headers):
             if i >= len(total_values):
                 break
@@ -826,9 +933,9 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
                         result[key] = _parse_percentage(raw_value)
                 except Exception:
                     pass
+            else:
+                log.debug("Unmapped header '%s' = '%s'", header, raw_value)
     else:
-        # No headers — use default YouTube Studio column order:
-        # Views, Watch time (hours), Subscribers (the 3 defaults)
         log.warning(
             "No metric headers found, using positional mapping "
             "for %d values", len(total_values)

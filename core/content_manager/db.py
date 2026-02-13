@@ -141,6 +141,18 @@ class CMDatabase:
             columns = [row[1] for row in cursor.fetchall()]
             if "description_append" not in columns:
                 conn.execute("ALTER TABLE cm_accounts ADD COLUMN description_append TEXT")
+            # Migration: add thumbnail columns to cm_content
+            cursor = conn.execute("PRAGMA table_info(cm_content)")
+            content_columns = [row[1] for row in cursor.fetchall()]
+            thumb_cols = {
+                "thumbnail_prompt": "TEXT",
+                "thumbnail_path": "TEXT",
+                "thumbnail_status": "TEXT DEFAULT 'pending'",
+                "thumbnail_options": "TEXT",
+            }
+            for col, typedef in thumb_cols.items():
+                if col not in content_columns:
+                    conn.execute(f"ALTER TABLE cm_content ADD COLUMN {col} {typedef}")
             # Migration: add advanced metric columns to cm_channel_analytics
             cursor = conn.execute("PRAGMA table_info(cm_channel_analytics)")
             ca_columns = [row[1] for row in cursor.fetchall()]
@@ -321,6 +333,8 @@ class CMDatabase:
             "account_id", "scheduled_at", "uploaded_at",
             "youtube_video_id", "error_message",
             "file_path", "file_name",
+            "thumbnail_prompt", "thumbnail_path",
+            "thumbnail_status", "thumbnail_options",
         }
         fields, values = [], []
         for k, v in kwargs.items():

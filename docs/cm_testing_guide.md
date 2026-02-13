@@ -616,15 +616,96 @@ python -c "from core.content_manager.db import CMDatabase; from core.content_man
 ---
 
 ## Phase E: God Mode Thumbnails
-*(Tests will be added when Phase E is implemented)*
 
-- [ ] Metadata generation includes `thumbnail_visual_prompt`, `thumbnail_expression`, `thumbnail_text`
-- [ ] Keyframe extraction picks high-energy frame
-- [ ] AI background generation works via API
-- [ ] Face bank PNGs load correctly from `assets/face_bank/`
-- [ ] Three-layer compositing produces 1280×720 thumbnail
-- [ ] Saturation/contrast polish applied
-- [ ] 3 variants generated for A/B testing
-- [ ] Thumbnail uploaded during YouTube Studio upload flow
-- [ ] Strategist can execute `generate_thumbnail` / `select_thumbnail` actions
-- [ ] Telegram sends 3 options, user replies A/B/C to approve
+Three-layer AI thumbnail pipeline: AI background + face cutout + bold typography. Metadata prompts now include `thumbnail_visual_prompt`, `thumbnail_expression`, `thumbnail_text`. New DB columns: `thumbnail_prompt`, `thumbnail_path`, `thumbnail_status`, `thumbnail_options`.
+
+### E1. Metadata Includes Thumbnail Fields
+
+**Test: Generate metadata and check for thumbnail fields**
+```bash
+python cm_api.py generate_metadata --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>"
+```
+- [ ] Output JSON includes `thumbnail_visual_prompt` (scene description, no faces/text)
+- [ ] Output JSON includes `thumbnail_expression` (one of: shocked, laughing, disgusted, angry, crying, scared, excited, confused)
+- [ ] Output JSON includes `thumbnail_text` (1-4 words, ALL CAPS, max 25 chars)
+
+### E2. Face Bank
+
+**Test: List available expressions**
+```bash
+python -c "from core.content_manager.thumbnail_generator import list_available_expressions; print(list_available_expressions('C:/Users/Yeyian PC/Videos/ContentBot'))"
+```
+- [ ] Lists any PNGs found in `assets/face_bank/` directory
+- [ ] Returns empty list if no PNGs present (expected before populating face bank)
+
+**Setup: Populate face bank**
+Place transparent-background PNG cutouts in `assets/face_bank/`:
+- `shocked.png`, `laughing.png`, `disgusted.png`, `angry.png`, `crying.png`, `scared.png`, `excited.png`, `confused.png`
+- Each should be a head/shoulders cutout with transparent background
+
+### E3. Keyframe Extraction (Fallback)
+
+**Test: Extract a keyframe from a video**
+```bash
+python -c "from core.content_manager.thumbnail_generator import extract_keyframe; data = extract_keyframe('C:/Users/Yeyian PC/Videos/ContentBot/edited/some_video.mp4'); print(f'Got {len(data)} bytes' if data else 'Failed')"
+```
+- [ ] Returns JPEG bytes (>1000 bytes)
+- [ ] Extracts frame at ~33% of video duration
+
+### E4. AI Background Generation
+
+**Prerequisite:** Set `OPENAI_API_KEY` in `.env` for DALL-E 3 access.
+
+**Test: Generate an AI background**
+```bash
+python -c "from core.content_manager.thumbnail_generator import generate_ai_background; bg = generate_ai_background('Explosive fiery basketball court, dramatic neon lighting'); print(f'Got {len(bg)} bytes' if bg else 'No API key or failed')"
+```
+- [ ] Returns PNG image bytes if API key is set
+- [ ] Falls back gracefully (returns None) if no API key
+
+### E5. Full Thumbnail Generation Pipeline
+
+**Test: Generate thumbnail variants via CLI**
+```bash
+python cm_api.py generate_thumbnail --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>"
+```
+- [ ] Generates 3 variant JPEGs in `thumbnails/<content_id>/`
+- [ ] Each variant is 1280×720 JPEG
+- [ ] Variants use different color schemes
+- [ ] DB `thumbnail_status` updated to "generated"
+- [ ] DB `thumbnail_options` contains JSON array of variant info
+
+**Test: Falls back to keyframe if no OPENAI_API_KEY**
+- [ ] Without API key: uses video keyframe as background instead of AI generation
+- [ ] Still produces valid composite thumbnails
+
+### E6. Thumbnail Selection
+
+**Test: Select a thumbnail variant**
+```bash
+python cm_api.py select_thumbnail --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>" --variant-index 0
+```
+- [ ] DB `thumbnail_path` set to selected variant's path
+- [ ] DB `thumbnail_status` updated to "selected"
+
+### E7. Strategist Integration
+
+**Test: Generate thumbnails via NL chat**
+```bash
+python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Generate thumbnails for the Trump video"
+```
+- [ ] Strategist emits `generate_thumbnail` action block
+- [ ] Action executes and shows ✅ result
+- [ ] Response mentions generated variants
+
+**Test: Select thumbnail via NL chat**
+- Send "Select thumbnail variant 2 for the Trump video"
+- [ ] Strategist emits `select_thumbnail` action with `variant_index: 1`
+
+### E8. Compositing Quality
+
+Visual checks on generated thumbnails:
+- [ ] Background fills entire 1280×720 canvas (no black bars)
+- [ ] Face cutout positioned on right side, properly scaled (~65% height)
+- [ ] Text is bold, high-contrast, readable at small sizes
+- [ ] Colors are saturated and contrast-boosted (polish pass applied)
