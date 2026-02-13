@@ -24,6 +24,12 @@ yt-dlp>=2024.1.0
 # Folder watching for batch automation
 watchdog>=4.0.0
 
+# Playwright browser automation (YouTube uploader)
+playwright>=1.40.0
+
+# Telegram bot (mobile notifications + human-assist)
+python-telegram-bot>=21.0
+
 # Development
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
