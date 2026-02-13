@@ -1,383 +1,285 @@
-# Content Manager — Full End-to-End Testing Guide
+# Content Manager — Testing Guide
 
-All commands use workspace: `C:\Users\Yeyian PC\Videos\ContentBot`
-Run from: `C:\Users\Yeyian PC\Desktop\LiveReactionEditor\LiveReactionEditor-v3`
-
----
-
-## 1. Account Management
-
-### List accounts
-```bash
-python cm_api.py list_accounts --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### Add a new account
-```bash
-python cm_api.py add_account --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --name "My Channel" --platform youtube --channel-url "https://youtube.com/@mychannel"
-```
-
-### Connect account (opens browser for YouTube login)
-```bash
-python upload_api.py connect_account --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --account-id <ACCOUNT_ID>
-```
-- Browser opens → sign into YouTube → close browser when Studio loads
-- Do NOT sign into Chrome itself, only YouTube
-
-### Update account details
-```bash
-python cm_api.py update_account --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --account-id <ID> --name "New Name" --channel-url "https://youtube.com/@newurl"
-```
-
-### Update upload caps (separate long/short)
-```bash
-python cm_api.py update_schedule_rules --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --account-id <ID> --max-longs-per-day 2 --max-shorts-per-day 4
-```
-
-### Delete account
-```bash
-python cm_api.py delete_account --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --account-id <ID>
-```
+Every test is designed to run from the **app UI** or **Telegram**. No terminal commands needed unless noted as a one-time prerequisite.
 
 ---
 
-## 2. Content Scanning & Classification
+## Prerequisites (one-time setup)
 
-### Scan workspace for new videos
-```bash
-python cm_api.py scan --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-Finds new videos in `longform/edited/` and `shorts/` folders.
-
-### List all content
-```bash
-python cm_api.py list_content --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### Filter by status
-```bash
-python cm_api.py list_content --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --status scanned
-python cm_api.py list_content --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --status classified
-python cm_api.py list_content --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --status scheduled
-python cm_api.py list_content --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --status uploaded
-```
-
-### Classify all unclassified content (uses Whisper + LLM)
-```bash
-python cm_api.py classify_all --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### Classify a single item
-```bash
-python cm_api.py classify --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id <ID>
-```
+1. **Start the app:** `npx tauri dev` from `lre-app/`
+2. **Telegram:** Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, send `/start` to your bot in Telegram
+3. **Face bank (Phase E):** Place transparent-background PNG cutouts in `assets/face_bank/` — `shocked.png`, `laughing.png`, `disgusted.png`, `angry.png`, `crying.png`, `scared.png`, `excited.png`, `confused.png`
+4. **AI thumbnails (Phase E, optional):** Set `OPENAI_API_KEY` in `.env` for DALL-E 3 backgrounds (falls back to keyframe extraction without it)
 
 ---
 
-## 3. Metadata Generation (Titles, Descriptions, Tags, Pinned Comments)
+## 1. Accounts
 
-### Generate metadata for one item
-```bash
-python cm_api.py generate_metadata --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id <ID>
-```
-Returns:
-- `title_clickbait` — high-energy clickbait title
-- `title_descriptive` — SEO-friendly descriptive title
-- `title_balanced` — best of both
-- `description` — full YouTube description with hashtags
-- `tags` — 20 relevant tags
-- `pinned_comment` — engagement-driving comment to pin
-- `category` — YouTube category
+**In app → Content Manager → 📺 Accounts tab**
+
+- [ ] **Add account** — Type a name + optional channel URL → click ➕ Add Account
+- [ ] **Edit account** — Click ✏️ Edit → change name, URL, description footer, daily caps → 💾 Save
+- [ ] **Delete account** — Click 🗑️ Delete → account removed from list
+- [ ] **Connect account** — (requires CLI once): `python upload_api.py connect_account --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --account-id <ID>` → browser opens → sign into YouTube → close when Studio loads
+
+**Via Telegram:**
+- [ ] Send `/accounts` → lists all accounts with connection status
 
 ---
 
-## 4. Scheduling
+## 2. Content Pipeline (Scan → Classify → Metadata → Schedule)
 
-### Auto-schedule all classified content
-```bash
-python cm_api.py auto_schedule --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-Assigns each item to an account and time slot, respecting:
-- Max longs per day / max shorts per day per account
-- Preferred upload times with jitter
-- Content type matching
+**In app → Content Manager → ⚡ Operations tab**
 
-### Manual schedule
-```bash
-python cm_api.py schedule --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id <ID> --account-id <ACCT_ID> --schedule-time "2026-02-14T14:00:00"
-```
+Click these Quick Action buttons in order:
 
----
+| # | Button | What it does | Check |
+|---|--------|-------------|-------|
+| 1 | 🔍 **Scan** | Finds new videos in `edited/` and `shorts/` | New items appear in Inventory |
+| 2 | 🧠 **Classify All** | Whisper + LLM classifies each video | Items get topic, energy, virality |
+| 3 | 📝 **Generate All Metadata** | LLM generates titles, desc, tags for each | Items show 3 title variants |
+| 4 | 📅 **Auto Schedule** | Assigns times & accounts respecting caps | Items move to "scheduled" |
 
-## 5. Upload Pipeline (Playwright)
+Or do it all at once:
+- [ ] Click 🔄 **Run Full Cycle** — runs scan → classify → metadata → schedule → create upload jobs
 
-### Start the upload worker (runs in background)
-```bash
-python upload_api.py run_worker --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-The worker polls every 10 seconds for queued jobs and uploads them.
-
-### Check worker status
-```bash
-python upload_api.py status --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### List all upload jobs
-```bash
-python upload_api.py list_jobs --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### Resume a stuck job
-```bash
-python upload_api.py resume_job --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --job-id <JOB_ID>
-```
-
-### Cancel a job
-```bash
-python upload_api.py cancel_job --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --job-id <JOB_ID>
-```
+**Via Telegram (same pipeline):**
+- [ ] Send `/scan` → scans for new videos
+- [ ] Send `/classify` → classifies all unclassified
+- [ ] Send `/metadata` → generates metadata for all missing
+- [ ] Send `/run_cycle` → full pipeline in one command
 
 ---
 
-## 6. Run Cycle (All-in-One)
+## 3. Inventory & Content Details
 
-### Full pipeline: scan → classify → metadata → schedule → create jobs
-```bash
-python cm_api.py run_cycle --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-Then start the worker to actually upload:
-```bash
-python upload_api.py run_worker --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+**In app → Content Manager → 📦 Inventory tab**
 
----
-
-## 7. Analytics & Insights
-
-### Scrape analytics from YouTube Studio (requires connected accounts)
-```bash
-python cm_api.py scrape_analytics --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### Generate AI insights about your content strategy
-```bash
-python cm_api.py get_insights --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-### View stats summary
-```bash
-python cm_api.py stats --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+- [ ] Content list shows all items with status, type, topic, virality columns
+- [ ] **Filter bar** — click status filters (scanned, classified, scheduled, uploaded, all)
+- [ ] **Click any row** → detail panel expands showing:
+  - **Upload Metadata** (left): 3 title variants, description, tags (blue pills), pinned comment, category
+  - **Classification** (right): topic, energy, virality, summary, AI tags (purple pills)
+  - **File Info**: path, size, duration, source, added date
+- [ ] Click row again → panel collapses
+- [ ] **Channel dropdown** in row → change it → content reassigns to that account
+- [ ] **Generate button** (if no metadata) → generates metadata for that item
 
 ---
 
-## 8. Content Strategist (AI Chat)
+## 4. Scheduling & Upload
 
-### Chat with the strategist
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "What should I upload next?"
-```
+**In app → Content Manager → 📅 Schedule tab**
 
-### View chat history
-```bash
-python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+- [ ] Shows upcoming scheduled uploads grouped by date
+- [ ] Each item shows time, channel, type badge
+- [ ] **✏️ Edit time** — click edit → pick new datetime → save
+- [ ] **⚡ Upload Now** — click to immediately queue for upload
+- [ ] **🗑️ Delete** — removes from schedule (confirm dialog)
 
-### View saved memories
-```bash
-python cm_api.py get_memories --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+**In app → Content Manager → 📤 Upload Queue tab**
 
-### View notifications
-```bash
-python cm_api.py get_notifications --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+- [ ] Shows worker status (running/stopped)
+- [ ] Lists jobs: active, queued, needs action, completed
+- [ ] **Needs Action** section highlights jobs needing login/CAPTCHA/2FA
 
-### Trigger proactive check (generates notifications + Telegram alerts)
-```bash
-python cm_api.py proactive_check --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+**In app → Content Manager → ⚡ Operations tab → Services**
 
----
+- [ ] Click ▶️ **Start** on Upload Worker → 🟢 turns green
+- [ ] Worker processes queued jobs automatically
+- [ ] Click ⏹ **Stop** → 🔴 turns red
 
-## 9. Telegram
-
-### Test Telegram bot connection
-```bash
-python cm_api.py test_telegram --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-Requires `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`.
-You must `/start` the bot in Telegram first.
+**Via Telegram:**
+- [ ] Send `/schedule` → lists upcoming uploads
+- [ ] Send `/queue` → shows upload job status
+- [ ] Send `/start_uploader` → starts upload worker
+- [ ] Send `/stop_uploader` → stops it
+- [ ] Send `/cancel <job_id>` → cancels stuck job
+- [ ] Send `/resume <job_id>` → resumes paused job
 
 ---
 
-## 10. Bulk Metadata Generation
+## 5. Analytics
 
-### Generate metadata for ALL items missing it (classified + scheduled)
-```bash
-python cm_api.py generate_metadata_all --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-Returns `generated` (count of items processed) and `total_needing` (count that needed it).
+**In app → Content Manager → 📊 Analytics tab**
 
----
+- [ ] Click 📡 **Scrape Analytics** → opens YouTube Studio browser, scrapes channel + video metrics
+- [ ] Channel cards appear showing: views, watch time, subscribers, CTR, impressions
+- [ ] Click a channel card → expands to show detailed metrics
+- [ ] Click 🧠 **Generate Insights** → AI analyzes all data and shows strategic recommendations
 
-## 11. Content Reassignment
-
-### Reassign a content item to a different channel/account
-```bash
-python cm_api.py reassign --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id <ID> --account-id <ACCT_ID>
-```
+**Via Telegram:**
+- [ ] Send `/insights` → returns AI-generated content strategy insights
 
 ---
 
-## 12. Telegram Bot (Full Remote Control)
+## 6. Services (Start/Stop)
 
-### Prerequisites
-1. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`
-2. Open Telegram, find your bot, send `/start`
+**In app → Content Manager → ⚡ Operations tab → Services grid**
 
-### Start the bot (long-lived polling process)
-```bash
-python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+| Service | Start | Stop | Check |
+|---------|-------|------|-------|
+| Upload Worker | ▶️ Start | ⏹ Stop | 🟢/🔴 indicator toggles |
+| Longform Batch Editor | ▶️ Start | ⏹ Stop | 🟢/🔴 indicator toggles |
+| Shorts Factory Batch | ▶️ Start | ⏹ Stop | 🟢/🔴 indicator toggles |
+| Telegram Bot | ▶️ Start | ⏹ Stop | 🟢/🔴 indicator toggles |
 
-### Available Telegram commands
-| Command | Description |
-|---------|-------------|
-| `/status` | Overview: content counts, accounts, queue |
-| `/accounts` | List all accounts with status |
-| `/queue` | Show pending upload jobs |
-| `/schedule` | Show upcoming scheduled uploads |
-| `/insights` | Generate AI content strategy insights |
-| `/run_cycle` | Full pipeline: scan → classify → metadata → schedule → jobs |
-| `/scan` | Scan workspace for new videos |
-| `/classify` | Classify all unclassified content |
-| `/metadata` | Generate titles/desc/tags for all items without metadata |
-| `/start_uploader` | Start the upload worker |
-| `/stop_uploader` | Stop the upload worker |
-| `/start_editor` | Start longform batch editor |
-| `/stop_editor` | Stop longform batch editor |
-| `/start_shorts` | Start shorts factory batch |
-| `/stop_shorts` | Stop shorts factory batch |
-| `/cancel <job_id>` | Cancel an upload job |
-| `/resume <job_id>` | Resume a paused upload job |
-| Free text message | Chat with AI content strategist |
-
-### Test sequence for Telegram bot
-1. Start bot: `python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"`
-2. Send `/status` — should show 12 content items, 2 accounts
-3. Send `/metadata` — should generate metadata for items missing it
-4. Send `/schedule` — should list upcoming scheduled uploads
-5. Send `/start_uploader` — should start the upload worker
-6. Send `/stop_uploader` — should stop it
-7. Send a free text like "What should I focus on?" — should get AI strategist response
+**Via Telegram (once bot is running):**
+- [ ] `/start_uploader` / `/stop_uploader`
+- [ ] `/start_editor` / `/stop_editor`
+- [ ] `/start_shorts` / `/stop_shorts`
 
 ---
 
-## 13. Operations Panel (UI)
+## 7. AI Strategist Chat
 
-### How to test in the app
-1. Open the Content Manager tab
-2. Click the **Operations** sub-tab (first tab, ⚡ icon)
-3. You should see 4 service cards:
-   - **Upload Worker** — start/stop the Playwright upload worker
-   - **Longform Batch Editor** — start/stop inbox watching + auto-edit
-   - **Shorts Factory Batch** — start/stop shorts inbox watching
-   - **Telegram Bot** — start/stop the remote control bot
-4. Each card shows a green 🟢 or red 🔴 status indicator
-5. Click Start/Stop and verify the indicator toggles
-6. Below the services, verify the Quick Actions bar:
-   - Run Full Cycle, Scan, Classify All, Auto Schedule, Generate All Metadata, Scrape Analytics, AI Insights
-   - Click each and verify no errors in console
+**In app → Content Manager → 🧠 Strategist tab**
 
----
+The chat box at bottom lets you talk to the AI strategist in natural language. It sees your full system state (inventory, analytics, schedule, accounts).
 
-## 14. Content Detail Panel (UI)
+### Basic chat
+- [ ] Type "What's my current status?" → response includes channel names, content counts, schedule info
+- [ ] Type "What topics perform best on each channel?" → response uses analytics data
 
-### How to test
-1. Go to **Inventory** sub-tab
-2. Click any content row — it should expand to show a detail panel
-3. Verify the detail panel shows:
-   - **Upload Metadata** section (left side):
-     - Title (Clickbait), Title (Balanced), Title (Descriptive/SEO)
-     - Description (scrollable)
-     - Tags (blue pills)
-     - Pinned Comment
-     - Category
-     - If no metadata: shows "Generate" button
-   - **Classification** section (right side):
-     - Topic, Energy, Virality scores
-     - Summary
-     - AI Tags (purple pills)
-     - Time-Sensitive badge (if applicable)
-   - **File Info** section:
-     - Path, Size, Duration, Source, Added date
-     - Error message (if any)
-4. Click the row again — panel should collapse
-5. Test the **Channel** dropdown in the row — change assignment and verify it updates
+### Action execution (Phase A)
+The strategist can take actions when you ask:
+
+- [ ] Type **"Scan for new content"** → response includes `--- Action Results ---` with ✅ scan result
+- [ ] Type **"Classify all unclassified content and auto-schedule everything"** → 2 actions execute (classify_all + auto_schedule), each with ✅/❌
+- [ ] Type **"Schedule the Trump video on [channel name]"** → agent finds content by name, emits schedule action
+- [ ] Type **"Upload [video name] right now"** → agent resolves to content_id, emits upload_now action
+- [ ] Type **"Upload the reaction video"** (ambiguous) → agent lists candidates and asks for clarification
+
+### Notifications & Memories
+- [ ] Click 🔔 bell button → notifications panel opens on right side
+- [ ] Click **Check Now** → triggers proactive check, new notifications appear
+- [ ] Click a notification → marks as read
+- [ ] Click 💾 button → memories panel shows what the strategist remembers
+
+**Via Telegram (same NL chat — Phase B):**
+
+Any free-text message goes through the strategist:
+- [ ] Send **"What's my status?"** → bot replies with rich context (not "Use /help")
+- [ ] Send **"Scan for new content"** → action executes, shows ✅ result
+- [ ] Send **"Classify everything and auto-schedule"** → both actions execute
+- [ ] Send `/help` → includes "💬 Natural Language" section with example commands
+- [ ] Long responses (>4000 chars) → split into multiple messages, no truncation
+
+### Source tracking
+- [ ] After chatting from both UI and Telegram, chat history in Strategist tab shows messages from both sources
+- [ ] UI messages tagged `panel`, Telegram messages tagged `telegram`
 
 ---
 
-## 15. Content Reassignment (UI)
+## 8. Proactive Proposals (Phase C)
 
-### How to test
-1. Go to **Inventory** sub-tab
-2. Each row has a **Channel** dropdown column
-3. Change the dropdown value — content should reassign to that account
-4. Verify by expanding the row or checking `list_content` CLI output
+The system proactively suggests actions with auto-execute timeouts.
+
+### Trigger proposals
+
+**In app → 🧠 Strategist tab:**
+- [ ] Click **Check Now** (🔔 button) → if content needs attention, proposals appear in notifications
+
+### Telegram proposal workflow
+
+- [ ] When a proposal fires, Telegram receives message with ⚡ **Proposal** header showing:
+  - Proposal ID, reasoning, proposed actions, auto-execute countdown
+  - Instructions: "approve \<id\>" / "reject \<id\>"
+- [ ] Send **`approve <id>`** → bot replies "⚡ Executing proposal..." → actions run → ✅/❌ results shown
+- [ ] Send **`reject <id>`** → bot replies "🚫 Proposal rejected."
+- [ ] Try approving an already-resolved proposal → "⚠️ Proposal already approved"
+
+### Auto-execute
+- [ ] Proposals that aren't approved/rejected within their timeout auto-execute on next proactive check
+- [ ] Auto-executed proposals show `resolved_by: "auto"` in the system
+
+### Context awareness
+- [ ] In Strategist chat, type "Are there any pending proposals?" → agent sees active proposals in its context and responds accordingly
 
 ---
 
-## Quick E2E Test Sequence
+## 9. God Mode Thumbnails (Phase E)
 
-Run these in order to test the full pipeline:
+Three-layer AI thumbnails: AI background + face cutout + bold text overlay.
 
-```bash
-# 1. Scan for new content
-python cm_api.py scan --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+### Setup
+- [ ] Populate `assets/face_bank/` with expression PNGs (see Prerequisites)
+- [ ] Optionally set `OPENAI_API_KEY` in `.env` for AI backgrounds
 
-# 2. Classify everything
-python cm_api.py classify_all --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+### Generate thumbnails via Strategist
 
-# 3. Generate metadata for ALL items
-python cm_api.py generate_metadata_all --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+**In app → 🧠 Strategist tab:**
+- [ ] Type **"Generate thumbnails for [video name]"** → agent executes `generate_thumbnail` action
+- [ ] Response shows ✅ with variant info (3 variants generated)
+- [ ] Check `thumbnails/<content_id>/` folder for 3 JPEGs (1280×720 each)
 
-# 4. Schedule all
-python cm_api.py auto_schedule --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+**Via Telegram:**
+- [ ] Send **"Generate thumbnails for the [video name]"** → same result via Telegram
 
-# 5. Start uploader
-python upload_api.py run_worker --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+### Select a thumbnail
 
-# 6. Monitor jobs
-python upload_api.py list_jobs --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+**In app → 🧠 Strategist tab:**
+- [ ] Type **"Select thumbnail variant 2 for [video name]"** → agent executes `select_thumbnail` with `variant_index: 1`
 
-# 7. After uploads, scrape analytics
-python cm_api.py scrape_analytics --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+**Via Telegram:**
+- [ ] Send **"Select thumbnail 1 for [video name]"** → selects variant
 
-# 8. Get strategic insights
-python cm_api.py get_insights --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+### Metadata includes thumbnail fields
+- [ ] After generating metadata (via Run Full Cycle or Generate All Metadata), expand a content item in Inventory
+- [ ] Metadata should include: `thumbnail_visual_prompt`, `thumbnail_expression`, `thumbnail_text`
 
-# 9. Test Telegram
-python cm_api.py test_telegram --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+### Visual quality checks
+Open the generated JPEGs in `thumbnails/<content_id>/`:
+- [ ] Background fills entire 1280×720 canvas (no black bars)
+- [ ] If face bank populated: face cutout on right side, ~65% height
+- [ ] Bold text overlay in upper-left, high contrast, readable at small sizes
+- [ ] Colors saturated and contrast-boosted
+- [ ] Without `OPENAI_API_KEY`: falls back to video keyframe as background — still valid composites
 
-# 10. Start Telegram bot for remote control
-python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
+---
 
-### UI E2E Checklist
-1. [ ] Open app → Content Manager tab loads with stats bar
-2. [ ] Operations tab → all 4 services show status indicators
-3. [ ] Operations tab → Start/Stop each service toggles correctly
-4. [ ] Operations tab → Quick Actions (Scan, Classify, etc.) execute
-5. [ ] Inventory tab → 12 items listed with status, type, topic, virality
-6. [ ] Inventory tab → Click row → detail panel expands with metadata
-7. [ ] Inventory tab → Detail panel shows 3 title variants, description, tags
-8. [ ] Inventory tab → Channel dropdown reassigns content
-9. [ ] Schedule tab → shows upcoming scheduled uploads
-10. [ ] Upload Queue tab → shows worker status and job list
-11. [ ] Analytics tab → shows insights after scrape
-12. [ ] Accounts tab → add/delete/connect/update accounts work
-13. [ ] Strategist tab → chat with AI, notifications, memories load
+## Full E2E Walkthrough
+
+This is the complete happy-path test using only UI + Telegram.
+
+### Part 1: Setup (UI)
+1. [ ] Open app → Content Manager tab loads
+2. [ ] Go to **📺 Accounts** → add 2 accounts, set daily caps
+3. [ ] Connect each account (one-time CLI: `python upload_api.py connect_account ...`)
+
+### Part 2: Pipeline (UI)
+4. [ ] Go to **⚡ Operations** → click 🔄 **Run Full Cycle**
+5. [ ] Go to **📦 Inventory** → verify items scanned, classified, have metadata, scheduled
+6. [ ] Click a row → verify detail panel shows titles, description, tags, classification
+7. [ ] Change a channel assignment via dropdown → verify it updates
+
+### Part 3: Upload (UI)
+8. [ ] Go to **⚡ Operations** → Start **Upload Worker** (▶️)
+9. [ ] Go to **📤 Upload Queue** → watch jobs process
+10. [ ] Stop worker when done (⏹)
+
+### Part 4: Analytics (UI)
+11. [ ] Go to **📊 Analytics** → click 📡 **Scrape Analytics**
+12. [ ] Verify channel cards show metrics
+13. [ ] Click 🧠 **Generate Insights** → AI recommendations appear
+
+### Part 5: Strategist (UI)
+14. [ ] Go to **🧠 Strategist** → type "How's my channel doing?" → rich response
+15. [ ] Type "Scan for new content" → ✅ action result
+16. [ ] Click 🔔 **Check Now** → notifications/proposals appear
+
+### Part 6: Telegram
+17. [ ] Go to **⚡ Operations** → Start **Telegram Bot** (▶️)
+18. [ ] In Telegram: `/status` → overview of content, accounts, queue
+19. [ ] In Telegram: "What should I upload next?" → AI strategist response
+20. [ ] In Telegram: "Generate thumbnails for [video]" → ✅ thumbnails created
+21. [ ] In Telegram: `/run_cycle` → full pipeline runs
+22. [ ] If proposal received: `approve <id>` → actions execute
+
+### Part 7: Thumbnails (UI + Telegram)
+23. [ ] In Strategist: "Generate thumbnails for [video name]" → 3 variants created
+24. [ ] Check `thumbnails/` folder → JPEGs are 1280×720, look good
+25. [ ] In Strategist: "Select thumbnail 1 for [video name]" → selected
 
 ---
 
@@ -391,321 +293,6 @@ python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\Con
 | Telegram "Chat not found" | Open Telegram, find your bot, tap `/start` |
 | Jobs stuck on `ui_changed` | Cancel job, reconnect account, retry |
 | `playwright install chromium` needed | `python -m playwright install chromium` |
-
----
-
-# New Features Testing (Phases A–E)
-
-## Phase A: Agent Context + Action System
-
-### A1. Rich Agent Context (context.py)
-
-The agent now sees ALL DB metrics: per-channel analytics, topic performance, pending content with IDs, and memories.
-
-**Test: Verify context builds without errors**
-```bash
-python -c "from core.content_manager.db import CMDatabase; from core.content_manager.context import build_agent_context; db = CMDatabase('C:/Users/Yeyian PC/Videos/ContentBot/lre.db'); print(build_agent_context(db))"
-```
-- [ ] Output shows `=== OPERATION SNAPSHOT ===` with pipeline counts
-- [ ] Output shows `=== CHANNEL: <name> [<id>] ===` for each account
-- [ ] Each channel profile shows: status, cap, today's usage, remaining slots
-- [ ] If analytics scraped: shows 28d metrics (views, CTR, impressions, audience)
-- [ ] If videos uploaded: shows topic performance and recent uploads
-- [ ] If 2+ accounts with analytics: shows `=== TOPIC × CHANNEL MATRIX ===`
-- [ ] Shows `=== PENDING CONTENT ===` with content IDs and classification details
-- [ ] Shows `=== MEMORIES ===` if any memories stored
-
-### A2. Action Execution via Chat
-
-The strategist can now execute system actions when you give NL commands.
-
-**Test: Ask the strategist to take action**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Scan for new content"
-```
-- [ ] Response includes `--- Action Results ---`
-- [ ] Shows `✅ scan: scan completed` (or similar)
-- [ ] `actions_executed` field in JSON output contains the action result
-
-**Test: Schedule content by description**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Schedule the next unscheduled video for upload on <channel name>"
-```
-- [ ] Agent finds content from PENDING CONTENT list using IDs
-- [ ] Emits `schedule` action with correct content_id and account_id
-- [ ] Action result shows success or descriptive error
-
-**Test: Multiple actions in one message**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Classify all unclassified content and then auto-schedule everything"
-```
-- [ ] Agent emits 2 actions: `classify_all` + `auto_schedule`
-- [ ] Both appear in `--- Action Results ---`
-- [ ] Each shows ✅ or ❌ independently
-
-**Test: Upload now command**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Upload <video name> right now"
-```
-- [ ] Agent resolves video name to content_id from context
-- [ ] Emits `upload_now` action
-- [ ] If content has no account assigned: shows descriptive error
-- [ ] If content already uploading: shows "already has an active upload job"
-
-**Test: Ambiguous content reference**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Upload the reaction video"
-```
-- [ ] If multiple matches: agent lists candidates and asks for clarification
-- [ ] Does NOT guess or emit actions for wrong content
-
-### A3. Chat History Source Tracking
-
-**Test: Verify source field stored**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Hello"
-python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-- [ ] Messages in history include `source: "panel"` field
-
-### A4. Error Handling
-
-**Test: Malformed action (if LLM emits bad JSON)**
-The system handles this gracefully — no crash, logs a warning.
-```bash
-python test_phase_a.py
-```
-- [ ] All 8 smoke tests pass
-- [ ] "Malformed JSON handled gracefully" test passes
-
-**Test: Partial action failure**
-If one action in a multi-action block fails, earlier successful actions are NOT rolled back:
-- [ ] Agent reports per-action status (✅ for succeeded, ❌ for failed)
-- [ ] Agent explains the failure conversationally
-
-### A5. Strategist Panel (UI)
-
-1. [ ] Open app → Content Manager → Strategist tab
-2. [ ] Send "What's my current status?" — response includes rich channel data
-3. [ ] Send "Scan for new content" — response includes action results with ✅
-4. [ ] Send "What topics perform best on each channel?" — response uses topic×channel matrix
-5. [ ] Chat history loads correctly with all messages
-
----
-
-## Phase B: Telegram → Strategist Bridge
-
-Free-text Telegram messages now route through the Content Strategist for NL understanding and action execution. Messages are tagged `source="telegram"` in chat history.
-
-### B1. NL Chat via Telegram
-
-**Prerequisite:** Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, start bot:
-```bash
-python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-
-**Test: Free-text routes to strategist**
-1. Send any message like "What's my status?" to the bot
-2. - [ ] Bot replies "🧠 Thinking..." then sends strategist response
-3. - [ ] Response includes rich context data (channel names, content counts)
-4. - [ ] NOT "Use /help to see available commands"
-
-**Test: Action execution from Telegram**
-1. Send "Scan for new content" to the bot
-2. - [ ] Bot executes scan action
-3. - [ ] Response includes `--- Action Results ---` with ✅ scan result
-
-**Test: Multi-action from Telegram**
-1. Send "Classify everything and auto-schedule"
-2. - [ ] Both `classify_all` and `auto_schedule` actions execute
-3. - [ ] Each action shows individual ✅/❌ result
-
-### B2. Source Tracking
-
-**Test: Telegram messages tagged correctly**
-```bash
-# After sending messages via Telegram, check history:
-python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-- [ ] Telegram messages show `source: "telegram"`
-- [ ] Panel messages show `source: "panel"`
-- [ ] Both appear in the same unified chat history
-
-### B3. Intervention Replies Still Work
-
-**Test: CAPTCHA/2FA codes not intercepted by strategist**
-1. If a pending CAPTCHA reply is set (upload job needs intervention)
-2. Send a code like "123456" to the bot
-3. - [ ] Code is handled by intervention logic, NOT sent to strategist
-4. - [ ] Job status updates to "queued"
-
-### B4. Help Command Updated
-
-**Test: /help shows NL chat info**
-1. Send `/help` to the bot
-2. - [ ] Help text includes "� Natural Language" section
-3. - [ ] Shows example NL commands ("Upload the Trump video now on Main")
-
-### B5. Long Responses
-
-**Test: Responses >4000 chars split correctly**
-1. Send a complex question that generates a long response
-2. - [ ] Response arrives as multiple messages if >4000 chars
-3. - [ ] No truncation or data loss
-
----
-
-## Phase C: Proactive Proposals with Auto-Execute
-
-The proactive system now generates **proposals** (actions with auto-execute timeout) in addition to notifications. Proposals are stored in `cm_proposals` table and shown in agent context.
-
-### C1. Proposal Generation
-
-**Test: Run proactive check**
-```bash
-python cm_api.py proactive_check --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
-```
-- [ ] Returns JSON with `notifications`, `proposals`, and `auto_executed` keys
-- [ ] If content needs scheduling: LLM may generate a proposal with `schedule` action
-- [ ] If time-sensitive content detected: proposal has short `auto_execute_minutes` (15min)
-
-### C2. Proposal State in Context
-
-**Test: Active proposals show in agent context**
-```bash
-python -c "from core.content_manager.db import CMDatabase; from core.content_manager.memory import StrategyMemory; from core.content_manager.context import build_agent_context; db = CMDatabase('C:/Users/Yeyian PC/Videos/ContentBot/lre.db'); mem = StrategyMemory(db); mem.create_proposal('Test proposal', [{'action': 'scan'}], 30); print(build_agent_context(db, memory=mem))"
-```
-- [ ] Output includes `=== ACTIVE PROPOSALS ===` section
-- [ ] Proposal shows ID, reasoning, actions, auto-execute time
-
-### C3. Telegram Proposal Approval
-
-**Prerequisite:** Start bot and have a pending proposal.
-
-**Test: Approve a proposal**
-1. Send `approve <proposal_id>` to the bot
-2. - [ ] Bot replies "⚡ Executing proposal..."
-3. - [ ] Actions execute and results are shown (✅/❌)
-4. - [ ] Proposal status changes to "approved"
-
-**Test: Reject a proposal**
-1. Send `reject <proposal_id>` to the bot
-2. - [ ] Bot replies "🚫 Proposal rejected."
-3. - [ ] Proposal status changes to "rejected"
-
-**Test: Already-resolved proposal**
-1. Try to approve an already-approved proposal
-2. - [ ] Bot replies "⚠️ Proposal already approved"
-
-### C4. Auto-Execute
-
-**Test: Proposals auto-execute after timeout**
-1. Create a proposal with `auto_execute_minutes=1` (1 minute for testing)
-2. Wait 1+ minute, then run proactive check again
-3. - [ ] `auto_executed` list contains the expired proposal
-4. - [ ] Proposal status is "executed", resolved_by is "auto"
-5. - [ ] Actions were actually executed
-
-### C5. Telegram Proposal Notification
-
-**Test: Proposals sent to Telegram (when bot is running + proactive check fires)**
-- [ ] Telegram receives message with ⚡ Proposal header
-- [ ] Shows proposal ID, reasoning, actions, auto-execute countdown
-- [ ] Shows reply instructions: "approve <id>" / "reject <id>"
-
----
-
-## Phase E: God Mode Thumbnails
-
-Three-layer AI thumbnail pipeline: AI background + face cutout + bold typography. Metadata prompts now include `thumbnail_visual_prompt`, `thumbnail_expression`, `thumbnail_text`. New DB columns: `thumbnail_prompt`, `thumbnail_path`, `thumbnail_status`, `thumbnail_options`.
-
-### E1. Metadata Includes Thumbnail Fields
-
-**Test: Generate metadata and check for thumbnail fields**
-```bash
-python cm_api.py generate_metadata --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>"
-```
-- [ ] Output JSON includes `thumbnail_visual_prompt` (scene description, no faces/text)
-- [ ] Output JSON includes `thumbnail_expression` (one of: shocked, laughing, disgusted, angry, crying, scared, excited, confused)
-- [ ] Output JSON includes `thumbnail_text` (1-4 words, ALL CAPS, max 25 chars)
-
-### E2. Face Bank
-
-**Test: List available expressions**
-```bash
-python -c "from core.content_manager.thumbnail_generator import list_available_expressions; print(list_available_expressions('C:/Users/Yeyian PC/Videos/ContentBot'))"
-```
-- [ ] Lists any PNGs found in `assets/face_bank/` directory
-- [ ] Returns empty list if no PNGs present (expected before populating face bank)
-
-**Setup: Populate face bank**
-Place transparent-background PNG cutouts in `assets/face_bank/`:
-- `shocked.png`, `laughing.png`, `disgusted.png`, `angry.png`, `crying.png`, `scared.png`, `excited.png`, `confused.png`
-- Each should be a head/shoulders cutout with transparent background
-
-### E3. Keyframe Extraction (Fallback)
-
-**Test: Extract a keyframe from a video**
-```bash
-python -c "from core.content_manager.thumbnail_generator import extract_keyframe; data = extract_keyframe('C:/Users/Yeyian PC/Videos/ContentBot/edited/some_video.mp4'); print(f'Got {len(data)} bytes' if data else 'Failed')"
-```
-- [ ] Returns JPEG bytes (>1000 bytes)
-- [ ] Extracts frame at ~33% of video duration
-
-### E4. AI Background Generation
-
-**Prerequisite:** Set `OPENAI_API_KEY` in `.env` for DALL-E 3 access.
-
-**Test: Generate an AI background**
-```bash
-python -c "from core.content_manager.thumbnail_generator import generate_ai_background; bg = generate_ai_background('Explosive fiery basketball court, dramatic neon lighting'); print(f'Got {len(bg)} bytes' if bg else 'No API key or failed')"
-```
-- [ ] Returns PNG image bytes if API key is set
-- [ ] Falls back gracefully (returns None) if no API key
-
-### E5. Full Thumbnail Generation Pipeline
-
-**Test: Generate thumbnail variants via CLI**
-```bash
-python cm_api.py generate_thumbnail --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>"
-```
-- [ ] Generates 3 variant JPEGs in `thumbnails/<content_id>/`
-- [ ] Each variant is 1280×720 JPEG
-- [ ] Variants use different color schemes
-- [ ] DB `thumbnail_status` updated to "generated"
-- [ ] DB `thumbnail_options` contains JSON array of variant info
-
-**Test: Falls back to keyframe if no OPENAI_API_KEY**
-- [ ] Without API key: uses video keyframe as background instead of AI generation
-- [ ] Still produces valid composite thumbnails
-
-### E6. Thumbnail Selection
-
-**Test: Select a thumbnail variant**
-```bash
-python cm_api.py select_thumbnail --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --content-id "<id>" --variant-index 0
-```
-- [ ] DB `thumbnail_path` set to selected variant's path
-- [ ] DB `thumbnail_status` updated to "selected"
-
-### E7. Strategist Integration
-
-**Test: Generate thumbnails via NL chat**
-```bash
-python cm_api.py chat --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot" --message "Generate thumbnails for the Trump video"
-```
-- [ ] Strategist emits `generate_thumbnail` action block
-- [ ] Action executes and shows ✅ result
-- [ ] Response mentions generated variants
-
-**Test: Select thumbnail via NL chat**
-- Send "Select thumbnail variant 2 for the Trump video"
-- [ ] Strategist emits `select_thumbnail` action with `variant_index: 1`
-
-### E8. Compositing Quality
-
-Visual checks on generated thumbnails:
-- [ ] Background fills entire 1280×720 canvas (no black bars)
-- [ ] Face cutout positioned on right side, properly scaled (~65% height)
-- [ ] Text is bold, high-contrast, readable at small sizes
-- [ ] Colors are saturated and contrast-boosted (polish pass applied)
+| Strategist says "I don't have context" | Run a scan first so the DB has content |
+| Thumbnails fail with no face | Populate `assets/face_bank/` with expression PNGs |
+| AI background returns None | Set `OPENAI_API_KEY` in `.env` — falls back to keyframe without it |
