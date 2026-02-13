@@ -6,10 +6,10 @@ The strategist is the "brain" that:
   2. Maintains conversation history and long-term memory
   3. Extracts preferences, strategies, and goals from conversations
   4. Provides context-rich answers about content strategy
-  5. Can execute actions (schedule, classify, generate metadata) via chat
+  5. Executes actions (schedule, upload, classify, etc.) via ```action blocks
 
-Every message sent to the strategist includes a compact system context snapshot
-so the LLM always knows the current state of the operation.
+Every message includes a rich context snapshot from context.py so the LLM
+always knows the full state of the operation across all channels.
 """
 
 from __future__ import annotations
@@ -21,42 +21,62 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .classifier import _call_llm, DEFAULT_MODEL
+from .context import build_agent_context
 from .memory import StrategyMemory
 
 log = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """You are the Content Strategist for a YouTube reaction channel operation. You are embedded in a desktop app called LiveReactionEditor that manages content from creation to upload.
+SYSTEM_PROMPT = """You are the Content Strategist — the BRAIN of this YouTube reaction channel operation.
+You don't just advise — you EXECUTE. You control the full content pipeline.
 
-Your role:
-- Help the creator optimize their content strategy
-- Make proactive suggestions based on analytics and patterns
-- Remember user preferences and learned strategies across sessions
-- Be direct, data-driven, and actionable — no fluff
+You are embedded in LiveReactionEditor, managing content from creation to upload across multiple channels.
 
-You have access to the full system state which is injected into each message. Use it to give specific, contextual advice.
+YOUR CAPABILITIES:
+1. Full system state awareness (inventory, accounts, analytics, schedule, memories)
+2. Long-term memory across sessions
+3. Execute actions: schedule, upload, classify, reassign, and more
+4. Data-driven strategy for multi-channel optimization
 
-When the user tells you something important (preferences, goals, strategies), extract it and include a MEMORY block at the end of your response:
+AVAILABLE ACTIONS — use ```action blocks to execute:
+- upload_now: {"action": "upload_now", "content_id": "<id>"}
+- schedule: {"action": "schedule", "content_id": "<id>", "account_id": "<id>", "scheduled_at": "<ISO>"}
+- reschedule: {"action": "reschedule", "content_id": "<id>", "scheduled_at": "<ISO>"}
+- reassign: {"action": "reassign", "content_id": "<id>", "account_id": "<id>"}
+- classify: {"action": "classify", "content_id": "<id>"}
+- classify_all: {"action": "classify_all"}
+- auto_schedule: {"action": "auto_schedule"}
+- scan: {"action": "scan"}
+- run_cycle: {"action": "run_cycle"}
+- generate_metadata: {"action": "generate_metadata", "content_id": "<id>"}
+
+ACTION RULES:
+- ALWAYS use content_id and account_id from the SYSTEM STATE below. Never guess IDs.
+- If the user describes content by name/topic, find the matching [id] in PENDING CONTENT.
+- If ambiguous (multiple matches), list candidates and ask the user to confirm.
+- Explain your reasoning BEFORE the action block.
+- You can emit multiple actions in one block — they execute sequentially.
+- If an action fails, the system will tell you. Respond conversationally to partial failures.
+
+STRUCTURED BLOCKS:
+When the user tells you something important, include a MEMORY block:
 ```memory
-[{"type": "preference|strategy|fact|goal", "content": "the thing to remember"}]
+[{"type": "preference|strategy|fact|insight|goal", "content": "the thing to remember"}]
 ```
 
-When you want to proactively remind or prompt the user later, include a NOTIFY block:
+When you want to create an in-app notification:
 ```notify
 [{"title": "short title", "message": "details", "priority": "low|medium|high"}]
 ```
 
-Keep responses concise. Use bullet points. Reference specific numbers from the system state."""
+To execute actions:
+```action
+[{"action": "upload_now", "content_id": "abc123"}, ...]
+```
+
+Be direct, data-driven, and actionable. Use bullet points. Reference specific numbers."""
 
 CONTEXT_TEMPLATE = """--- SYSTEM STATE ---
-Time: {now}
-Inventory: {total_content} items ({content_by_type})
-Status breakdown: {content_by_status}
-Accounts: {accounts_summary}
-Upload queue: {queue_summary}
-Schedule: {schedule_summary}
-
---- MEMORIES ---
-{memories_text}
+{agent_context}
 
 --- RECENT CHAT ---
 {recent_chat}
@@ -65,125 +85,71 @@ Schedule: {schedule_summary}
 User message: {user_message}"""
 
 
-def _build_context_snapshot(db, memory: StrategyMemory) -> Dict[str, Any]:
-    """Build a compact snapshot of the entire system state."""
-    all_content = db.get_all_content()
-    accounts = db.get_all_accounts()
-    jobs = db.get_upload_jobs()
-
-    # Content breakdown
-    by_status = {}
-    by_type = {}
-    by_topic = {}
-    for item in all_content:
-        s = item.get("status", "unknown")
-        t = item.get("type", "unknown")
-        by_status[s] = by_status.get(s, 0) + 1
-        by_type[t] = by_type.get(t, 0) + 1
-        if item.get("classification"):
-            try:
-                cls = json.loads(item["classification"]) if isinstance(item["classification"], str) else item["classification"]
-                topic = cls.get("topic", "unknown")
-                by_topic[topic] = by_topic.get(topic, 0) + 1
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-    # Accounts summary
-    accounts_parts = []
-    for a in accounts:
-        accounts_parts.append(f"{a['name']} ({a['status']}, cap={a['daily_upload_cap']}/day)")
-
-    # Queue
-    queued = [j for j in jobs if j["status"] == "queued"]
-    running = [j for j in jobs if j["status"] == "running"]
-    needs_action = [j for j in jobs if j["status"] in ("needs_login", "needs_captcha", "needs_2fa")]
-
-    # Scheduled items
-    scheduled = [c for c in all_content if c["status"] == "scheduled"]
-    next_up = sorted(scheduled, key=lambda x: x.get("scheduled_at", ""))[:3]
-    schedule_parts = []
-    for item in next_up:
-        schedule_parts.append(f"{item['file_name']} @ {item.get('scheduled_at', '?')}")
-
-    return {
-        "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "total_content": len(all_content),
-        "content_by_type": ", ".join(f"{k}: {v}" for k, v in by_type.items()),
-        "content_by_status": ", ".join(f"{k}: {v}" for k, v in by_status.items()),
-        "content_by_topic": by_topic,
-        "accounts_summary": "; ".join(accounts_parts) if accounts_parts else "No accounts",
-        "queue_summary": f"{len(queued)} queued, {len(running)} running, {len(needs_action)} need action",
-        "schedule_summary": "; ".join(schedule_parts) if schedule_parts else "Nothing scheduled",
-    }
-
-
 def _build_prompt(
     db,
     memory: StrategyMemory,
     user_message: str,
 ) -> str:
-    """Build the full prompt with system context, memories, and chat history."""
-    snapshot = _build_context_snapshot(db, memory)
-
-    # Get memories (compact)
-    all_memories = memory.get_all_memories()
-    memories_lines = []
-    for m in all_memories[:20]:  # cap at 20
-        memories_lines.append(f"[{m['type']}] {m['content']}")
-    memories_text = "\n".join(memories_lines) if memories_lines else "(no memories yet)"
+    """Build the full prompt with rich system context, memories, and chat history."""
+    # Rich context from context.py (replaces old thin snapshot)
+    agent_context = build_agent_context(db, memory=memory)
 
     # Recent chat (last 10 messages for context window)
     recent = memory.get_recent_messages(limit=10)
     chat_lines = []
     for msg in recent:
         role_label = "You" if msg["role"] == "assistant" else "User"
-        # Truncate long messages
         content = msg["content"][:300]
-        chat_lines.append(f"{role_label}: {content}")
+        src = msg.get("source", "")
+        src_tag = f" [{src}]" if src and src != "panel" else ""
+        chat_lines.append(f"{role_label}{src_tag}: {content}")
     recent_chat = "\n".join(chat_lines) if chat_lines else "(new conversation)"
 
-    context = CONTEXT_TEMPLATE.format(
-        user_message=user_message,
-        memories_text=memories_text,
+    return CONTEXT_TEMPLATE.format(
+        agent_context=agent_context,
         recent_chat=recent_chat,
-        **snapshot,
+        user_message=user_message,
     )
 
-    return context
+
+def _extract_block(response: str, block_type: str) -> List[Dict[str, Any]]:
+    """Extract a ```<block_type> JSON block from the response."""
+    tag = f"```{block_type}"
+    if tag not in response:
+        return []
+    try:
+        block = response.split(tag)[1].split("```")[0].strip()
+        items = json.loads(block)
+        if isinstance(items, list):
+            return items
+    except (IndexError, json.JSONDecodeError) as e:
+        log.warning("Failed to parse ```%s block: %s", block_type, e)
+    return []
 
 
 def _extract_memory_blocks(response: str) -> List[Dict[str, str]]:
     """Extract ```memory blocks from the response."""
-    memories = []
-    if "```memory" in response:
-        try:
-            block = response.split("```memory")[1].split("```")[0].strip()
-            items = json.loads(block)
-            if isinstance(items, list):
-                memories = items
-        except (IndexError, json.JSONDecodeError):
-            pass
-    return memories
+    return _extract_block(response, "memory")
 
 
 def _extract_notify_blocks(response: str) -> List[Dict[str, str]]:
     """Extract ```notify blocks from the response."""
-    notifications = []
-    if "```notify" in response:
-        try:
-            block = response.split("```notify")[1].split("```")[0].strip()
-            items = json.loads(block)
-            if isinstance(items, list):
-                notifications = items
-        except (IndexError, json.JSONDecodeError):
-            pass
-    return notifications
+    return _extract_block(response, "notify")
+
+
+def _extract_action_blocks(response: str) -> List[Dict[str, Any]]:
+    """Extract ```action blocks from the response.
+
+    Returns list of action dicts, or empty list.
+    Handles malformed JSON gracefully — logs warning, returns empty.
+    """
+    return _extract_block(response, "action")
 
 
 def _clean_response(response: str) -> str:
-    """Remove memory/notify blocks from the visible response."""
+    """Remove memory/notify/action blocks from the visible response."""
     cleaned = response
-    for block_type in ("memory", "notify"):
+    for block_type in ("memory", "notify", "action"):
         if f"```{block_type}" in cleaned:
             parts = cleaned.split(f"```{block_type}")
             before = parts[0]
@@ -192,11 +158,103 @@ def _clean_response(response: str) -> str:
     return cleaned
 
 
+# ---------------------------------------------------------------------------
+# Action execution
+# ---------------------------------------------------------------------------
+
+# Map action names to _do_* functions from cm_api
+_ACTION_MAP = None
+
+
+def _get_action_map():
+    """Lazy-load action map to avoid circular imports."""
+    global _ACTION_MAP
+    if _ACTION_MAP is None:
+        from cm_api import (
+            _do_upload_now, _do_schedule, _do_reschedule, _do_reassign,
+            _do_classify, _do_classify_all, _do_auto_schedule,
+            _do_scan, _do_run_cycle, _do_generate_metadata,
+        )
+        _ACTION_MAP = {
+            "upload_now":        lambda db, wp, p: _do_upload_now(db, p["content_id"]),
+            "schedule":          lambda db, wp, p: _do_schedule(db, p["content_id"], p.get("account_id"), p.get("scheduled_at")),
+            "reschedule":        lambda db, wp, p: _do_reschedule(db, p["content_id"], p["scheduled_at"]),
+            "reassign":          lambda db, wp, p: _do_reassign(db, p["content_id"], p["account_id"]),
+            "classify":          lambda db, wp, p: _do_classify(db, p["content_id"]),
+            "classify_all":      lambda db, wp, p: _do_classify_all(db),
+            "auto_schedule":     lambda db, wp, p: _do_auto_schedule(db),
+            "scan":              lambda db, wp, p: _do_scan(db, wp),
+            "run_cycle":         lambda db, wp, p: _do_run_cycle(db, wp),
+            "generate_metadata": lambda db, wp, p: _do_generate_metadata(db, p["content_id"]),
+        }
+    return _ACTION_MAP
+
+
+def _execute_actions(
+    db,
+    workspace_path: str,
+    actions: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Execute a list of actions sequentially. Return per-action results.
+
+    No rollback — actions 1-2 stay executed even if 3 fails.
+    Each result: {action, success, detail, ...}
+    """
+    action_map = _get_action_map()
+    results = []
+
+    for i, action_spec in enumerate(actions):
+        action_name = action_spec.get("action", "")
+        executor = action_map.get(action_name)
+
+        if not executor:
+            results.append({
+                "action": action_name,
+                "success": False,
+                "detail": f"Unknown action: {action_name}",
+            })
+            continue
+
+        try:
+            result = executor(db, workspace_path, action_spec)
+            results.append({
+                "action": action_name,
+                "success": result.get("success", False),
+                "detail": result.get("error") or f"{action_name} completed",
+                "result": result,
+            })
+            log.info("Action %d/%d [%s]: %s",
+                     i + 1, len(actions), action_name,
+                     "OK" if result.get("success") else result.get("error", "failed"))
+        except Exception as e:
+            results.append({
+                "action": action_name,
+                "success": False,
+                "detail": str(e),
+            })
+            log.error("Action %d/%d [%s] raised: %s", i + 1, len(actions), action_name, e)
+
+    return results
+
+
+def _format_action_results(results: List[Dict[str, Any]]) -> str:
+    """Format action results as a compact summary for appending to response."""
+    if not results:
+        return ""
+    lines = ["\n--- Action Results ---"]
+    for r in results:
+        icon = "✅" if r["success"] else "❌"
+        lines.append(f"{icon} {r['action']}: {r['detail']}")
+    return "\n".join(lines)
+
+
 def chat(
     db,
     user_message: str,
+    workspace_path: str = "",
     api_token: Optional[str] = None,
     llm_model: str = DEFAULT_MODEL,
+    source: str = "panel",
 ) -> Dict[str, Any]:
     """Send a message to the Content Strategist and get a response.
 
@@ -204,34 +262,48 @@ def chat(
       - response: The assistant's visible response text
       - memories_extracted: List of new memories stored
       - notifications: List of notifications created
-      - context_snapshot: The system state used
+      - actions_executed: List of action results [{action, success, detail}]
     """
     if not api_token:
         api_token = os.environ.get("LRE_API__TOKEN", "")
     if not api_token:
-        return {"response": "Error: No API token configured", "memories_extracted": [], "notifications": []}
+        return {"response": "Error: No API token configured",
+                "memories_extracted": [], "notifications": [], "actions_executed": []}
 
     mem = StrategyMemory(db)
 
-    # Store user message
-    context_snapshot = json.dumps(_build_context_snapshot(db, mem))
-    mem.add_message("user", user_message, context_snapshot)
+    # Store user message with source
+    mem.add_message("user", user_message, source=source)
 
-    # Build full prompt
+    # Build full prompt with rich context
     full_prompt = SYSTEM_PROMPT + "\n\n" + _build_prompt(db, mem, user_message)
 
     # Call LLM
-    raw = _call_llm(full_prompt, api_token, model=llm_model, max_tokens=1500)
+    raw = _call_llm(full_prompt, api_token, model=llm_model, max_tokens=2000)
     if not raw:
-        return {"response": "Sorry, I couldn't get a response. Check your API connection.", "memories_extracted": [], "notifications": []}
+        return {"response": "Sorry, I couldn't get a response. Check your API connection.",
+                "memories_extracted": [], "notifications": [], "actions_executed": []}
 
     # Extract structured blocks
     new_memories = _extract_memory_blocks(raw)
     new_notifications = _extract_notify_blocks(raw)
+    new_actions = _extract_action_blocks(raw)
     visible_response = _clean_response(raw)
 
+    # Execute actions if any and workspace_path provided
+    action_results = []
+    if new_actions and workspace_path:
+        action_results = _execute_actions(db, workspace_path, new_actions)
+        # Append action results summary to visible response
+        results_text = _format_action_results(action_results)
+        if results_text:
+            visible_response = visible_response + results_text
+    elif new_actions and not workspace_path:
+        log.warning("Actions requested but no workspace_path — skipping execution")
+        visible_response += "\n\n⚠ Actions were requested but could not be executed (no workspace path)."
+
     # Store assistant response
-    mem.add_message("assistant", visible_response)
+    mem.add_message("assistant", visible_response, source=source)
 
     # Process extracted memories
     stored_memories = []
@@ -252,13 +324,15 @@ def chat(
             )
             stored_notifs.append({"id": notif_id, **n})
 
-    log.info("Strategist response: %d chars, %d memories, %d notifications",
-             len(visible_response), len(stored_memories), len(stored_notifs))
+    log.info("Strategist: %d chars, %d memories, %d notifications, %d actions",
+             len(visible_response), len(stored_memories),
+             len(stored_notifs), len(action_results))
 
     return {
         "response": visible_response,
         "memories_extracted": stored_memories,
         "notifications": stored_notifs,
+        "actions_executed": action_results,
     }
 
 

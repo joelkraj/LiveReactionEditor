@@ -668,6 +668,65 @@ class CMDatabase:
             ).fetchone()
         return row["cnt"] if row else 0
 
+    def get_video_analytics_by_account(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Get per-video analytics grouped by account_id.
+
+        Joins cm_analytics with cm_content to get performance data
+        per account, used for building topic×channel performance matrix.
+
+        Returns:
+            {account_id: [{content_id, file_name, topic, type, views, ctr,
+                           avg_percentage_viewed, uploaded_at, ...}]}
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT
+                       a.content_id,
+                       a.views,
+                       a.watch_time_hours,
+                       a.avg_view_duration_seconds,
+                       a.avg_percentage_viewed,
+                       a.ctr,
+                       a.likes,
+                       a.comments,
+                       a.subscribers_gained,
+                       a.scraped_at,
+                       c.file_name,
+                       c.type,
+                       c.classification,
+                       c.account_id,
+                       c.uploaded_at
+                   FROM cm_analytics a
+                   INNER JOIN cm_content c ON a.content_id = c.id
+                   WHERE c.account_id IS NOT NULL
+                   ORDER BY c.account_id, a.scraped_at DESC"""
+            ).fetchall()
+
+        result: Dict[str, List[Dict[str, Any]]] = {}
+        seen: set = set()  # dedupe: keep latest analytics per content_id
+        for row in rows:
+            d = dict(row)
+            account_id = d.pop("account_id")
+            content_id = d["content_id"]
+            key = f"{account_id}:{content_id}"
+            if key in seen:
+                continue
+            seen.add(key)
+
+            # Parse topic from classification JSON
+            topic = "other"
+            if d.get("classification"):
+                try:
+                    cls = json.loads(d["classification"])
+                    topic = cls.get("topic", "other")
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            d["topic"] = topic
+            del d["classification"]
+
+            result.setdefault(account_id, []).append(d)
+        return result
+
     def count_uploads_today(self, account_id: str, content_type: str) -> int:
         """Count how many items of given type are scheduled/uploaded today for an account."""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")

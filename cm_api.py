@@ -52,22 +52,183 @@ def _get_db(workspace_path: str):
 
 
 # ---------------------------------------------------------------------------
-# Commands
+# Core logic (_do_* functions) — return result dicts, no stdout.
+# Used by both cmd_* wrappers (CLI) and strategist action executor.
+# ---------------------------------------------------------------------------
+
+def _do_scan(db, workspace_path: str) -> dict:
+    from core.content_manager.scanner import scan_directories
+    new_count = scan_directories(db, workspace_path)
+    return {
+        "success": True, "command": "scan",
+        "new_items": new_count, "total_items": len(db.get_all_content()),
+    }
+
+
+def _do_classify(db, content_id: str) -> dict:
+    from core.content_manager.classifier import classify_content
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if item["status"] not in ("scanned", "classified"):
+        return {"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scanned'"}
+
+    result = classify_content(
+        video_path=item["file_path"],
+        content_type=item["type"],
+        duration=item.get("duration_seconds", 0) or 0,
+    )
+    if not result:
+        db.update_content(content_id, error_message="Classification failed")
+        return {"success": False, "error": "Classification failed (check logs)"}
+
+    result.pop("_frames", None)
+    result.pop("_audio_clips", None)
+    transcript = result.pop("transcript", "")
+    db.update_content(
+        content_id, status="classified",
+        transcript=transcript, classification=json.dumps(result),
+    )
+    return {"success": True, "command": "classify", "content_id": content_id, "classification": result}
+
+
+def _do_classify_all(db) -> dict:
+    from core.content_manager.classifier import classify_content
+    items = db.get_unclassified_content()
+    if not items:
+        return {"success": True, "command": "classify_all", "classified": 0, "total": 0}
+
+    classified = 0
+    failed = 0
+    for item in items:
+        result = classify_content(
+            video_path=item["file_path"],
+            content_type=item["type"],
+            duration=item.get("duration_seconds", 0) or 0,
+        )
+        if result:
+            result.pop("_frames", None)
+            result.pop("_audio_clips", None)
+            transcript = result.pop("transcript", "")
+            db.update_content(
+                item["id"], status="classified",
+                transcript=transcript, classification=json.dumps(result),
+            )
+            classified += 1
+        else:
+            db.update_content(item["id"], error_message="Classification failed")
+            failed += 1
+
+    return {"success": True, "command": "classify_all", "classified": classified, "failed": failed, "total": len(items)}
+
+
+def _do_generate_metadata(db, content_id: str) -> dict:
+    from core.content_manager.metadata import generate_metadata, rename_content_file
+    from core.content_manager.classifier import _extract_frames, _extract_audio_base64
+
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if not item.get("classification"):
+        return {"success": False, "error": f"Content {content_id} not classified yet"}
+
+    classification = json.loads(item["classification"])
+    transcript = item.get("transcript", "")
+    frames = _extract_frames(item["file_path"], count=5, width=768)
+    audio_clips = []
+    if item["type"] == "short":
+        audio_clips = _extract_audio_base64(item["file_path"])
+
+    metadata = generate_metadata(
+        content_type=item["type"],
+        duration=item.get("duration_seconds", 0) or 0,
+        classification=classification, transcript=transcript,
+        frames=frames if frames else None,
+        audio_clips=audio_clips if audio_clips else None,
+    )
+    if not metadata:
+        return {"success": False, "error": "Metadata generation failed (check logs)"}
+
+    db.update_content(content_id, metadata=json.dumps(metadata))
+    renamed = None
+    new_path = rename_content_file(item["file_path"], metadata)
+    if new_path:
+        db.update_content(content_id, file_path=new_path, file_name=Path(new_path).name)
+        renamed = Path(new_path).name
+
+    return {"success": True, "command": "generate_metadata", "content_id": content_id, "metadata": metadata, "renamed_to": renamed}
+
+
+def _do_schedule(db, content_id: str, account_id: str = None, scheduled_at: str = None) -> dict:
+    from core.content_manager.scheduler import schedule_content
+    result = schedule_content(db, content_id, account_id, scheduled_at)
+    if not result:
+        return {"success": False, "error": f"Failed to schedule content {content_id}"}
+    return {"success": True, "command": "schedule", "content_id": content_id, "result": result}
+
+
+def _do_reschedule(db, content_id: str, scheduled_at: str) -> dict:
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if item["status"] not in ("scheduled",):
+        return {"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scheduled'"}
+    db.update_content(content_id, scheduled_at=scheduled_at)
+    return {"success": True, "command": "reschedule", "content_id": content_id, "scheduled_at": scheduled_at}
+
+
+def _do_upload_now(db, content_id: str) -> dict:
+    from datetime import datetime, timezone
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    if item["status"] not in ("scheduled", "classified"):
+        return {"success": False, "error": f"Content {content_id} status is '{item['status']}', cannot upload"}
+    if not item.get("account_id"):
+        return {"success": False, "error": f"Content {content_id} has no account assigned"}
+
+    existing_jobs = db.get_upload_jobs()
+    for j in existing_jobs:
+        if j["content_id"] == content_id and j["status"] not in ("failed", "done"):
+            return {"success": False, "error": f"Content {content_id} already has an active upload job"}
+
+    now = datetime.now(timezone.utc).isoformat()
+    db.update_content(content_id, scheduled_at=now, status="uploading")
+    job_id = db.create_upload_job(content_id, item["account_id"])
+    return {"success": True, "command": "upload_now", "content_id": content_id, "job_id": job_id}
+
+
+def _do_reassign(db, content_id: str, account_id: str) -> dict:
+    item = db.get_content(content_id)
+    if not item:
+        return {"success": False, "error": f"Content {content_id} not found"}
+    account = db.get_account(account_id)
+    if not account:
+        return {"success": False, "error": f"Account {account_id} not found"}
+    db.update_content(content_id, account_id=account_id)
+    return {"success": True, "command": "reassign", "content_id": content_id, "account_id": account_id}
+
+
+def _do_auto_schedule(db) -> dict:
+    from core.content_manager.scheduler import auto_schedule_all
+    result = auto_schedule_all(db)
+    return {"success": True, "command": "auto_schedule", **result}
+
+
+def _do_run_cycle(db, workspace_path: str) -> dict:
+    from core.content_manager.run_cycle import run_full_cycle
+    result = run_full_cycle(db, workspace_path)
+    return {"success": True, "command": "run_cycle", **result}
+
+
+# ---------------------------------------------------------------------------
+# CLI Commands (cmd_* wrappers — delegate to _do_*, then _emit)
 # ---------------------------------------------------------------------------
 
 def cmd_scan(workspace_path: str):
     """Scan edited/ and exported/ for new content."""
-    from core.content_manager.scanner import scan_directories
-
     db = _get_db(workspace_path)
-    new_count = scan_directories(db, workspace_path)
-
-    _emit({
-        "success": True,
-        "command": "scan",
-        "new_items": new_count,
-        "total_items": len(db.get_all_content()),
-    })
+    _emit(_do_scan(db, workspace_path))
 
 
 def cmd_list_content(workspace_path: str, status: str = None,
@@ -275,22 +436,7 @@ def cmd_test_telegram(workspace_path: str):
 def cmd_reassign(workspace_path: str, content_id: str, account_id: str):
     """Reassign a content item to a different account."""
     db = _get_db(workspace_path)
-    item = db.get_content(content_id)
-    if not item:
-        _emit({"success": False, "error": f"Content {content_id} not found"})
-        return
-    account = db.get_account(account_id)
-    if not account:
-        _emit({"success": False, "error": f"Account {account_id} not found"})
-        return
-
-    db.update_content(content_id, account_id=account_id)
-    _emit({
-        "success": True,
-        "command": "reassign",
-        "content_id": content_id,
-        "account_id": account_id,
-    })
+    _emit(_do_reassign(db, content_id, account_id))
 
 
 def cmd_generate_metadata_all(workspace_path: str):
@@ -391,262 +537,51 @@ def cmd_update_account(workspace_path: str, account_id: str, name: str = None, c
 
 def cmd_classify(workspace_path: str, content_id: str):
     """Classify a single content item with AI."""
-    from core.content_manager.classifier import classify_content
-
     db = _get_db(workspace_path)
-    item = db.get_content(content_id)
-    if not item:
-        _emit({"success": False, "error": f"Content {content_id} not found"})
-        return
-
-    if item["status"] not in ("scanned", "classified"):
-        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scanned'"})
-        return
-
-    result = classify_content(
-        video_path=item["file_path"],
-        content_type=item["type"],
-        duration=item.get("duration_seconds", 0) or 0,
-    )
-
-    if not result:
-        db.update_content(content_id, error_message="Classification failed")
-        _emit({"success": False, "error": "Classification failed (check logs)"})
-        return
-
-    # Strip large media blobs before storing
-    result.pop("_frames", None)
-    result.pop("_audio_clips", None)
-    transcript = result.pop("transcript", "")
-    db.update_content(
-        content_id,
-        status="classified",
-        transcript=transcript,
-        classification=json.dumps(result),
-    )
-
-    _emit({
-        "success": True,
-        "command": "classify",
-        "content_id": content_id,
-        "classification": result,
-    })
+    _emit(_do_classify(db, content_id))
 
 
 def cmd_classify_all(workspace_path: str):
     """Classify all unclassified content."""
-    from core.content_manager.classifier import classify_content
-
     db = _get_db(workspace_path)
-    items = db.get_unclassified_content()
-
-    if not items:
-        _emit({"success": True, "command": "classify_all", "classified": 0, "total": 0})
-        return
-
-    classified = 0
-    failed = 0
-
-    for item in items:
-        log.info("Classifying %s (%s)...", item["file_name"], item["id"])
-
-        result = classify_content(
-            video_path=item["file_path"],
-            content_type=item["type"],
-            duration=item.get("duration_seconds", 0) or 0,
-        )
-
-        if result:
-            # Strip large media blobs before storing
-            result.pop("_frames", None)
-            result.pop("_audio_clips", None)
-            transcript = result.pop("transcript", "")
-            db.update_content(
-                item["id"],
-                status="classified",
-                transcript=transcript,
-                classification=json.dumps(result),
-            )
-            classified += 1
-            # Emit progress
-            _emit({
-                "type": "cm_classify_progress",
-                "content_id": item["id"],
-                "file_name": item["file_name"],
-                "classification": result,
-                "progress": classified,
-                "total": len(items),
-            })
-        else:
-            db.update_content(item["id"], error_message="Classification failed")
-            failed += 1
-
-    _emit({
-        "success": True,
-        "command": "classify_all",
-        "classified": classified,
-        "failed": failed,
-        "total": len(items),
-    })
+    _emit(_do_classify_all(db))
 
 
 def cmd_generate_metadata(workspace_path: str, content_id: str):
     """Generate upload metadata for a classified content item."""
-    from core.content_manager.metadata import generate_metadata, rename_content_file
-    from core.content_manager.classifier import _extract_frames, _extract_audio_base64
-
     db = _get_db(workspace_path)
-    item = db.get_content(content_id)
-    if not item:
-        _emit({"success": False, "error": f"Content {content_id} not found"})
-        return
-
-    if not item.get("classification"):
-        _emit({"success": False, "error": f"Content {content_id} not classified yet"})
-        return
-
-    classification = json.loads(item["classification"])
-    transcript = item.get("transcript", "")
-
-    # Extract multimodal context for better metadata
-    frames = _extract_frames(item["file_path"], count=5, width=768)
-    audio_clips = []
-    if item["type"] == "short":
-        audio_clips = _extract_audio_base64(item["file_path"])
-
-    metadata = generate_metadata(
-        content_type=item["type"],
-        duration=item.get("duration_seconds", 0) or 0,
-        classification=classification,
-        transcript=transcript,
-        frames=frames if frames else None,
-        audio_clips=audio_clips if audio_clips else None,
-    )
-
-    if not metadata:
-        _emit({"success": False, "error": "Metadata generation failed (check logs)"})
-        return
-
-    db.update_content(content_id, metadata=json.dumps(metadata))
-
-    # Rename file to match metadata title
-    new_path = rename_content_file(item["file_path"], metadata)
-    renamed = None
-    if new_path:
-        from pathlib import Path
-        db.update_content(content_id, file_path=new_path, file_name=Path(new_path).name)
-        renamed = Path(new_path).name
-
-    _emit({
-        "success": True,
-        "command": "generate_metadata",
-        "content_id": content_id,
-        "metadata": metadata,
-        "renamed_to": renamed,
-    })
+    _emit(_do_generate_metadata(db, content_id))
 
 
 def cmd_schedule(workspace_path: str, content_id: str,
                 account_id: str = None, scheduled_at: str = None):
     """Schedule a single content item."""
-    from core.content_manager.scheduler import schedule_content
-
     db = _get_db(workspace_path)
-    result = schedule_content(db, content_id, account_id, scheduled_at)
-
-    if not result:
-        _emit({"success": False, "error": f"Failed to schedule content {content_id}"})
-        return
-
-    _emit({
-        "success": True,
-        "command": "schedule",
-        "content_id": content_id,
-        "result": result,
-    })
+    _emit(_do_schedule(db, content_id, account_id, scheduled_at))
 
 
 def cmd_reschedule(workspace_path: str, content_id: str, scheduled_at: str):
     """Change the scheduled time for a content item."""
     db = _get_db(workspace_path)
-    item = db.get_content(content_id)
-    if not item:
-        _emit({"success": False, "error": f"Content {content_id} not found"})
-        return
-    if item["status"] not in ("scheduled",):
-        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scheduled'"})
-        return
-
-    db.update_content(content_id, scheduled_at=scheduled_at)
-    _emit({
-        "success": True,
-        "command": "reschedule",
-        "content_id": content_id,
-        "scheduled_at": scheduled_at,
-    })
+    _emit(_do_reschedule(db, content_id, scheduled_at))
 
 
 def cmd_upload_now(workspace_path: str, content_id: str):
     """Force-create an upload job for a content item immediately, bypassing schedule time."""
     db = _get_db(workspace_path)
-    item = db.get_content(content_id)
-    if not item:
-        _emit({"success": False, "error": f"Content {content_id} not found"})
-        return
-    if item["status"] not in ("scheduled", "classified"):
-        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', cannot upload"})
-        return
-    if not item.get("account_id"):
-        _emit({"success": False, "error": f"Content {content_id} has no account assigned"})
-        return
-
-    # Check for existing active job
-    existing_jobs = db.get_upload_jobs()
-    for j in existing_jobs:
-        if j["content_id"] == content_id and j["status"] not in ("failed", "done"):
-            _emit({"success": False, "error": f"Content {content_id} already has an active upload job"})
-            return
-
-    # Set scheduled_at to now and create the upload job
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc).isoformat()
-    db.update_content(content_id, scheduled_at=now, status="uploading")
-    job_id = db.create_upload_job(content_id, item["account_id"])
-
-    _emit({
-        "success": True,
-        "command": "upload_now",
-        "content_id": content_id,
-        "job_id": job_id,
-    })
+    _emit(_do_upload_now(db, content_id))
 
 
 def cmd_auto_schedule(workspace_path: str):
     """Auto-schedule all unscheduled classified content."""
-    from core.content_manager.scheduler import auto_schedule_all
-
     db = _get_db(workspace_path)
-    result = auto_schedule_all(db)
-
-    _emit({
-        "success": True,
-        "command": "auto_schedule",
-        **result,
-    })
+    _emit(_do_auto_schedule(db))
 
 
 def cmd_run_cycle(workspace_path: str):
     """Run the full CM cycle: scan → classify → metadata → schedule → jobs."""
-    from core.content_manager.run_cycle import run_full_cycle
-
     db = _get_db(workspace_path)
-    result = run_full_cycle(db, workspace_path)
-
-    _emit({
-        "success": True,
-        "command": "run_cycle",
-        **result,
-    })
+    _emit(_do_run_cycle(db, workspace_path))
 
 
 def cmd_scrape_analytics(workspace_path: str):
@@ -740,7 +675,7 @@ def cmd_chat(workspace_path: str, message: str):
     from core.content_manager.strategist import chat
 
     db = _get_db(workspace_path)
-    result = chat(db, message)
+    result = chat(db, message, workspace_path=workspace_path, source="panel")
 
     _emit({
         "success": True,
@@ -748,6 +683,7 @@ def cmd_chat(workspace_path: str, message: str):
         "response": result["response"],
         "memories_extracted": result.get("memories_extracted", []),
         "notifications": result.get("notifications", []),
+        "actions_executed": result.get("actions_executed", []),
     })
 
 

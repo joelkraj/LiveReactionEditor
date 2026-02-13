@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS cm_chat_history (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     context_snapshot TEXT,
+    source TEXT DEFAULT 'panel',
     created_at TEXT NOT NULL
 );
 
@@ -72,21 +73,27 @@ class StrategyMemory:
         """Create memory tables if they don't exist."""
         with self.db._connect() as conn:
             conn.executescript(_MEMORY_SCHEMA)
+            # Migration: add source column to cm_chat_history if missing
+            cursor = conn.execute("PRAGMA table_info(cm_chat_history)")
+            columns = [row[1] for row in cursor.fetchall()]
+            if "source" not in columns:
+                conn.execute("ALTER TABLE cm_chat_history ADD COLUMN source TEXT DEFAULT 'panel'")
 
     # -------------------------------------------------------------------
     # Chat history
     # -------------------------------------------------------------------
 
     def add_message(self, role: str, content: str,
-                    context_snapshot: Optional[str] = None) -> str:
+                    context_snapshot: Optional[str] = None,
+                    source: str = "panel") -> str:
         """Add a message to chat history. Returns message ID."""
         msg_id = str(uuid.uuid4())[:8]
         now = datetime.now(timezone.utc).isoformat()
         with self.db._connect() as conn:
             conn.execute(
-                "INSERT INTO cm_chat_history (id, role, content, context_snapshot, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (msg_id, role, content, context_snapshot, now),
+                "INSERT INTO cm_chat_history (id, role, content, context_snapshot, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (msg_id, role, content, context_snapshot, source, now),
             )
         return msg_id
 
@@ -216,3 +223,12 @@ class StrategyMemory:
         """Mark all notifications as read."""
         with self.db._connect() as conn:
             conn.execute("UPDATE cm_notifications SET read = 1")
+
+    def get_memories(self, limit: int = 30) -> List[Dict[str, Any]]:
+        """Get memories for context injection (alias for get_all_memories with limit)."""
+        with self.db._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_memory ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
