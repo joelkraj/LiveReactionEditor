@@ -197,25 +197,37 @@ def _auto_select_account(
     item: Dict[str, Any],
     classification: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """Pick the best account for this content based on topic match and capacity."""
+    """Pick the best account for this content based on topic match, capacity,
+    load balance, and channel analytics.
+
+    Scoring factors (higher = better fit):
+      1. Topic match (must pass or account is excluded)
+      2. Channel analytics affinity — channels whose top_topics overlap the
+         content's topic get a bonus
+      3. Load balance — accounts with fewer total assigned items score higher
+      4. Daily capacity — accounts with more remaining daily slots score higher
+    """
     accounts = db.get_all_accounts()
     if not accounts:
         return None
 
     content_type = item.get("type", "short")
-    candidates: List[Tuple[Dict[str, Any], int]] = []
+    content_topic = classification.get("topic", "other").lower()
+
+    # Gather scored candidates: (account, score)
+    candidates: List[Tuple[Dict[str, Any], float]] = []
 
     for account in accounts:
         rules = db.get_schedule_rules(account["id"])
         if not rules:
             continue
 
-        # Check topic match
+        # Check topic match (hard filter)
         allowed_topics = rules.get("topics", [])
         if not _match_topics(classification, allowed_topics):
             continue
 
-        # Check capacity
+        # Check daily capacity (hard filter)
         if content_type == "longform":
             cap = rules.get("max_longs_per_day", 2)
         else:
@@ -223,15 +235,48 @@ def _auto_select_account(
 
         current = db.count_uploads_today(account["id"], content_type)
         remaining = cap - current
+        if remaining <= 0:
+            continue
 
-        if remaining > 0:
-            candidates.append((account, remaining))
+        # --- Scoring ---
+        score = 0.0
+
+        # (a) Daily capacity: more remaining slots = better
+        score += remaining * 10
+
+        # (b) Load balance: fewer total assigned items = better
+        total_assigned = db.count_assigned_content(account["id"])
+        score -= total_assigned * 5
+
+        # (c) Channel analytics affinity: if channel's top_topics match content
+        try:
+            ch_analytics = db.get_channel_analytics(account["id"])
+            if ch_analytics and ch_analytics.get("top_topics"):
+                top_topics = ch_analytics["top_topics"]
+                if isinstance(top_topics, str):
+                    import json as _json
+                    top_topics = _json.loads(top_topics)
+                if isinstance(top_topics, list):
+                    channel_topics = [t.lower() for t in top_topics]
+                    if content_topic in channel_topics:
+                        score += 20  # strong affinity bonus
+        except Exception:
+            pass
+
+        candidates.append((account, score))
 
     if not candidates:
         return None
 
-    # Sort by most remaining capacity (spread load)
+    # Sort by highest score
     candidates.sort(key=lambda x: x[1], reverse=True)
+
+    log.debug(
+        "Account selection for '%s' (topic=%s): %s",
+        item.get("file_name", "?"), content_topic,
+        [(c[0]["name"], c[1]) for c in candidates],
+    )
+
     return candidates[0][0]
 
 

@@ -63,6 +63,7 @@ export interface CMAccount {
   channel_url: string;
   status: string;
   daily_upload_cap: number;
+  description_append?: string;
   last_login_at: string | null;
   created_at: string;
   schedule_rules?: CMScheduleRules | null;
@@ -82,6 +83,34 @@ export interface CMUploadJob {
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
+}
+
+export interface CMChannelAnalytics {
+  account_id: string;
+  account_name: string;
+  channel_url: string;
+  subscribers: number;
+  total_views: number;
+  views_28d: number;
+  watch_time_hours_28d: number;
+  subscribers_28d: number;
+  avg_view_duration_seconds: number;
+  avg_percentage_viewed_28d: number;
+  engaged_views_28d: number;
+  videos_added_28d: number;
+  impressions_28d: number;
+  ctr_28d: number;
+  stayed_to_watch_28d: number;
+  unique_viewers_28d: number;
+  avg_views_per_viewer_28d: number;
+  new_viewers_28d: number;
+  returning_viewers_28d: number;
+  casual_viewers_28d: number;
+  regular_viewers_28d: number;
+  top_topics: string[];
+  audience_demographics: Record<string, any>;
+  scraped_at: string | null;
+  content_scheduled: number;
 }
 
 export interface CMInsight {
@@ -132,7 +161,7 @@ export interface CMStats {
 }
 
 // Sub-view within the Content Manager tab
-export type CMSubView = 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist';
+export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist';
 
 // ---------------------------------------------------------------------------
 // Store
@@ -144,6 +173,7 @@ interface ContentManagerState {
   accounts: CMAccount[];
   uploadJobs: CMUploadJob[];
   insights: CMInsight[];
+  channelAnalytics: CMChannelAnalytics[];
   stats: CMStats | null;
 
   // Strategist
@@ -157,6 +187,9 @@ interface ContentManagerState {
   isLoading: boolean;
   error: string | null;
   workerRunning: boolean;
+  batchEditorRunning: boolean;
+  sfBatchRunning: boolean;
+  telegramBotRunning: boolean;
 
   // Actions
   setSubView: (view: CMSubView) => void;
@@ -167,6 +200,7 @@ interface ContentManagerState {
   loadAll: (workspacePath: string) => Promise<void>;
 
   scanContent: (workspacePath: string) => Promise<number>;
+  deleteContent: (workspacePath: string, contentId: string) => Promise<void>;
   classifyContent: (workspacePath: string, contentId: string) => Promise<void>;
   classifyAll: (workspacePath: string) => Promise<void>;
   generateMetadata: (workspacePath: string, contentId: string) => Promise<void>;
@@ -182,11 +216,26 @@ interface ContentManagerState {
   testTelegram: (workspacePath: string) => Promise<boolean>;
 
   startUploadWorker: (workspacePath: string) => Promise<void>;
-  stopUploadWorker: () => void;
+  stopUploadWorker: () => Promise<void>;
   resumeJob: (workspacePath: string, jobId: string) => Promise<void>;
   cancelJob: (workspacePath: string, jobId: string) => Promise<void>;
 
   getInsights: (workspacePath: string) => Promise<void>;
+  scrapeAnalytics: (workspacePath: string) => Promise<void>;
+  loadChannelAnalytics: (workspacePath: string) => Promise<void>;
+  reassignContent: (workspacePath: string, contentId: string, accountId: string) => Promise<void>;
+  generateMetadataAll: (workspacePath: string) => Promise<void>;
+  rescheduleContent: (workspacePath: string, contentId: string, scheduledAt: string) => Promise<void>;
+  uploadNow: (workspacePath: string, contentId: string) => Promise<void>;
+
+  // Operations
+  startBatchEditor: (workspacePath: string) => Promise<void>;
+  stopBatchEditor: () => Promise<void>;
+  startSFBatch: (workspacePath: string) => Promise<void>;
+  stopSFBatch: () => Promise<void>;
+  startTelegramBot: (workspacePath: string) => Promise<void>;
+  stopTelegramBot: () => Promise<void>;
+  checkAllServiceStatus: () => Promise<void>;
 
   // Strategist
   sendChat: (workspacePath: string, message: string) => Promise<string>;
@@ -231,6 +280,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   accounts: [],
   uploadJobs: [],
   insights: [],
+  channelAnalytics: [],
   stats: null,
   chatMessages: [],
   memories: [],
@@ -240,6 +290,9 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   isLoading: false,
   error: null,
   workerRunning: false,
+  batchEditorRunning: false,
+  sfBatchRunning: false,
+  telegramBotRunning: false,
 
   setSubView: (view) => set({ activeSubView: view }),
 
@@ -309,6 +362,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       set({ isLoading: false });
     }
     return 0;
+  },
+
+  deleteContent: async (workspacePath, contentId) => {
+    try {
+      await callCMApi(workspacePath, 'delete_content', { 'content-id': contentId });
+      await get().loadContent(workspacePath);
+      await get().loadUploadJobs(workspacePath);
+    } catch {}
   },
 
   classifyContent: async (workspacePath, contentId) => {
@@ -418,16 +479,21 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   },
 
   startUploadWorker: async (workspacePath) => {
-    set({ workerRunning: true });
     try {
-      await callCMApi(workspacePath, 'run_worker');
-    } catch {} finally {
-      set({ workerRunning: false });
+      await invoke('cm_upload_start', { workspacePath });
+      set({ workerRunning: true });
+    } catch (e) {
+      console.error('Start upload worker failed:', e);
     }
   },
 
-  stopUploadWorker: () => {
-    set({ workerRunning: false });
+  stopUploadWorker: async () => {
+    try {
+      await invoke('cm_upload_stop');
+      set({ workerRunning: false });
+    } catch (e) {
+      console.error('Stop upload worker failed:', e);
+    }
   },
 
   resumeJob: async (workspacePath, jobId) => {
@@ -450,6 +516,123 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ insights: result.insights || [] });
       }
+    } catch {}
+  },
+
+  scrapeAnalytics: async (workspacePath) => {
+    try {
+      await callCMApi(workspacePath, 'scrape_analytics');
+      await get().loadChannelAnalytics(workspacePath);
+    } catch {}
+  },
+
+  loadChannelAnalytics: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'get_channel_analytics');
+      if (result.success) {
+        set({ channelAnalytics: result.channel_analytics || [] });
+      }
+    } catch {}
+  },
+
+  reassignContent: async (workspacePath, contentId, accountId) => {
+    try {
+      await callCMApi(workspacePath, 'reassign', { 'content-id': contentId, 'account-id': accountId });
+      await get().loadContent(workspacePath);
+    } catch {}
+  },
+
+  generateMetadataAll: async (workspacePath) => {
+    try {
+      await callCMApi(workspacePath, 'generate_metadata_all');
+      await get().loadContent(workspacePath);
+    } catch {}
+  },
+
+  rescheduleContent: async (workspacePath, contentId, scheduledAt) => {
+    try {
+      await callCMApi(workspacePath, 'reschedule', { 'content-id': contentId, 'scheduled-at': scheduledAt });
+      await get().loadContent(workspacePath);
+    } catch {}
+  },
+
+  uploadNow: async (workspacePath, contentId) => {
+    try {
+      await callCMApi(workspacePath, 'upload_now', { 'content-id': contentId });
+      await get().loadContent(workspacePath);
+      await get().loadUploadJobs(workspacePath);
+    } catch {}
+  },
+
+  // Operations — service control
+  startBatchEditor: async (workspacePath) => {
+    try {
+      await invoke('batch_start_watching', { workspacePath });
+      set({ batchEditorRunning: true });
+    } catch (e) {
+      console.error('Start batch editor failed:', e);
+    }
+  },
+
+  stopBatchEditor: async () => {
+    try {
+      await invoke('batch_stop_watching');
+      set({ batchEditorRunning: false });
+    } catch (e) {
+      console.error('Stop batch editor failed:', e);
+    }
+  },
+
+  startSFBatch: async (workspacePath) => {
+    try {
+      await invoke('sf_batch_start', { workspacePath });
+      set({ sfBatchRunning: true });
+    } catch (e) {
+      console.error('Start SF batch failed:', e);
+    }
+  },
+
+  stopSFBatch: async () => {
+    try {
+      await invoke('sf_batch_stop');
+      set({ sfBatchRunning: false });
+    } catch (e) {
+      console.error('Stop SF batch failed:', e);
+    }
+  },
+
+  startTelegramBot: async (workspacePath) => {
+    try {
+      await invoke('telegram_bot_start', { workspacePath });
+      set({ telegramBotRunning: true });
+    } catch (e) {
+      console.error('Start Telegram bot failed:', e);
+    }
+  },
+
+  stopTelegramBot: async () => {
+    try {
+      await invoke('telegram_bot_stop');
+      set({ telegramBotRunning: false });
+    } catch (e) {
+      console.error('Stop Telegram bot failed:', e);
+    }
+  },
+
+  checkAllServiceStatus: async () => {
+    try {
+      const [worker, editor, sfBatch, tgBot] = await Promise.all([
+        invoke<boolean>('cm_upload_is_running'),
+        invoke<boolean>('batch_is_running'),
+        invoke<boolean>('sf_batch_is_running'),
+        invoke<boolean>('telegram_bot_is_running'),
+      ]);
+      set({
+        workerRunning: worker,
+        batchEditorRunning: editor,
+        sfBatchRunning: sfBatch,
+        telegramBotRunning: tgBot,
+      });
     } catch {}
   },
 

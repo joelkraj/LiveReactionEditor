@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS cm_accounts (
     channel_url TEXT,
     status TEXT DEFAULT 'disconnected',
     daily_upload_cap INTEGER DEFAULT 4,
+    description_append TEXT,
     last_login_at TEXT,
     created_at TEXT NOT NULL
 );
@@ -83,6 +84,33 @@ CREATE TABLE IF NOT EXISTS cm_analytics (
     FOREIGN KEY (content_id) REFERENCES cm_content(id)
 );
 
+CREATE TABLE IF NOT EXISTS cm_channel_analytics (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    subscribers INTEGER DEFAULT 0,
+    total_views INTEGER DEFAULT 0,
+    views_28d INTEGER DEFAULT 0,
+    watch_time_hours_28d REAL DEFAULT 0,
+    subscribers_28d INTEGER DEFAULT 0,
+    avg_view_duration_seconds REAL DEFAULT 0,
+    avg_percentage_viewed_28d REAL DEFAULT 0,
+    engaged_views_28d INTEGER DEFAULT 0,
+    videos_added_28d INTEGER DEFAULT 0,
+    impressions_28d INTEGER DEFAULT 0,
+    ctr_28d REAL DEFAULT 0,
+    stayed_to_watch_28d REAL DEFAULT 0,
+    unique_viewers_28d INTEGER DEFAULT 0,
+    avg_views_per_viewer_28d REAL DEFAULT 0,
+    new_viewers_28d INTEGER DEFAULT 0,
+    returning_viewers_28d INTEGER DEFAULT 0,
+    casual_viewers_28d INTEGER DEFAULT 0,
+    regular_viewers_28d INTEGER DEFAULT 0,
+    top_topics TEXT,
+    audience_demographics TEXT,
+    scraped_at TEXT,
+    FOREIGN KEY (account_id) REFERENCES cm_accounts(id)
+);
+
 CREATE TABLE IF NOT EXISTS cm_schedule_rules (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL UNIQUE,
@@ -108,6 +136,31 @@ class CMDatabase:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Migration: add description_append column if it doesn't exist
+            cursor = conn.execute("PRAGMA table_info(cm_accounts)")
+            columns = [row[1] for row in cursor.fetchall()]
+            if "description_append" not in columns:
+                conn.execute("ALTER TABLE cm_accounts ADD COLUMN description_append TEXT")
+            # Migration: add advanced metric columns to cm_channel_analytics
+            cursor = conn.execute("PRAGMA table_info(cm_channel_analytics)")
+            ca_columns = [row[1] for row in cursor.fetchall()]
+            new_cols = {
+                "avg_percentage_viewed_28d": "REAL DEFAULT 0",
+                "engaged_views_28d": "INTEGER DEFAULT 0",
+                "videos_added_28d": "INTEGER DEFAULT 0",
+                "impressions_28d": "INTEGER DEFAULT 0",
+                "ctr_28d": "REAL DEFAULT 0",
+                "stayed_to_watch_28d": "REAL DEFAULT 0",
+                "unique_viewers_28d": "INTEGER DEFAULT 0",
+                "avg_views_per_viewer_28d": "REAL DEFAULT 0",
+                "new_viewers_28d": "INTEGER DEFAULT 0",
+                "returning_viewers_28d": "INTEGER DEFAULT 0",
+                "casual_viewers_28d": "INTEGER DEFAULT 0",
+                "regular_viewers_28d": "INTEGER DEFAULT 0",
+            }
+            for col, typedef in new_cols.items():
+                if col not in ca_columns:
+                    conn.execute(f"ALTER TABLE cm_channel_analytics ADD COLUMN {col} {typedef}")
         log.info("Content Manager database ready at %s", self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
@@ -173,7 +226,7 @@ class CMDatabase:
         """Update account fields."""
         allowed = {
             "name", "platform", "profile_path", "channel_url",
-            "status", "daily_upload_cap", "last_login_at",
+            "status", "daily_upload_cap", "last_login_at", "description_append",
         }
         fields, values = [], []
         for k, v in kwargs.items():
@@ -267,6 +320,7 @@ class CMDatabase:
             "status", "transcript", "classification", "metadata",
             "account_id", "scheduled_at", "uploaded_at",
             "youtube_video_id", "error_message",
+            "file_path", "file_name",
         }
         fields, values = [], []
         for k, v in kwargs.items():
@@ -431,6 +485,130 @@ class CMDatabase:
         return [dict(r) for r in rows]
 
     # -------------------------------------------------------------------
+    # Channel Analytics
+    # -------------------------------------------------------------------
+
+    def upsert_channel_analytics(self, account_id: str, **metrics) -> str:
+        """Insert or update channel-level analytics for an account."""
+        now = datetime.now(timezone.utc).isoformat()
+        # Check if entry exists
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM cm_channel_analytics WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if existing:
+                allowed = {
+                    "subscribers", "total_views", "views_28d",
+                    "watch_time_hours_28d", "subscribers_28d",
+                    "avg_view_duration_seconds", "avg_percentage_viewed_28d",
+                    "engaged_views_28d", "videos_added_28d",
+                    "impressions_28d", "ctr_28d", "stayed_to_watch_28d",
+                    "unique_viewers_28d", "avg_views_per_viewer_28d",
+                    "new_viewers_28d", "returning_viewers_28d",
+                    "casual_viewers_28d", "regular_viewers_28d",
+                    "top_topics", "audience_demographics",
+                }
+                fields, values = ["scraped_at = ?"], [now]
+                for k, v in metrics.items():
+                    if k in allowed:
+                        if isinstance(v, (list, dict)):
+                            v = json.dumps(v)
+                        fields.append(f"{k} = ?")
+                        values.append(v)
+                values.append(account_id)
+                conn.execute(
+                    f"UPDATE cm_channel_analytics SET {', '.join(fields)} WHERE account_id = ?",
+                    values,
+                )
+                return existing["id"]
+            else:
+                analytics_id = str(uuid.uuid4())[:8]
+                top_topics = metrics.get("top_topics", [])
+                if isinstance(top_topics, list):
+                    top_topics = json.dumps(top_topics)
+                demographics = metrics.get("audience_demographics", {})
+                if isinstance(demographics, dict):
+                    demographics = json.dumps(demographics)
+                conn.execute(
+                    """INSERT INTO cm_channel_analytics
+                       (id, account_id, subscribers, total_views, views_28d,
+                        watch_time_hours_28d, subscribers_28d,
+                        avg_view_duration_seconds, avg_percentage_viewed_28d,
+                        engaged_views_28d, videos_added_28d,
+                        impressions_28d, ctr_28d, stayed_to_watch_28d,
+                        unique_viewers_28d, avg_views_per_viewer_28d,
+                        new_viewers_28d, returning_viewers_28d,
+                        casual_viewers_28d, regular_viewers_28d,
+                        top_topics, audience_demographics, scraped_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        analytics_id, account_id,
+                        metrics.get("subscribers", 0),
+                        metrics.get("total_views", 0),
+                        metrics.get("views_28d", 0),
+                        metrics.get("watch_time_hours_28d", 0),
+                        metrics.get("subscribers_28d", 0),
+                        metrics.get("avg_view_duration_seconds", 0),
+                        metrics.get("avg_percentage_viewed_28d", 0),
+                        metrics.get("engaged_views_28d", 0),
+                        metrics.get("videos_added_28d", 0),
+                        metrics.get("impressions_28d", 0),
+                        metrics.get("ctr_28d", 0),
+                        metrics.get("stayed_to_watch_28d", 0),
+                        metrics.get("unique_viewers_28d", 0),
+                        metrics.get("avg_views_per_viewer_28d", 0),
+                        metrics.get("new_viewers_28d", 0),
+                        metrics.get("returning_viewers_28d", 0),
+                        metrics.get("casual_viewers_28d", 0),
+                        metrics.get("regular_viewers_28d", 0),
+                        top_topics, demographics, now,
+                    ),
+                )
+                return analytics_id
+
+    def get_channel_analytics(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Get the latest channel analytics for an account."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_channel_analytics WHERE account_id = ? ORDER BY scraped_at DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        for key in ("top_topics", "audience_demographics"):
+            if d.get(key):
+                try:
+                    d[key] = json.loads(d[key])
+                except (json.JSONDecodeError, TypeError):
+                    d[key] = []
+        return d
+
+    def get_all_channel_analytics(self) -> List[Dict[str, Any]]:
+        """Get the latest channel analytics for all accounts."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT ca.* FROM cm_channel_analytics ca
+                   INNER JOIN (
+                       SELECT account_id, MAX(scraped_at) as max_scraped
+                       FROM cm_channel_analytics GROUP BY account_id
+                   ) latest ON ca.account_id = latest.account_id
+                   AND ca.scraped_at = latest.max_scraped"""
+            ).fetchall()
+        results = []
+        for row in rows:
+            d = dict(row)
+            for key in ("top_topics", "audience_demographics"):
+                if d.get(key):
+                    try:
+                        d[key] = json.loads(d[key])
+                    except (json.JSONDecodeError, TypeError):
+                        d[key] = []
+            results.append(d)
+        return results
+
+    # -------------------------------------------------------------------
     # Schedule Rules
     # -------------------------------------------------------------------
 
@@ -479,6 +657,16 @@ class CMDatabase:
     # -------------------------------------------------------------------
     # Scheduling helpers
     # -------------------------------------------------------------------
+
+    def count_assigned_content(self, account_id: str) -> int:
+        """Count total content assigned to an account (scheduled + uploading + uploaded)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT COUNT(*) as cnt FROM cm_content
+                   WHERE account_id = ? AND status IN ('scheduled', 'uploading', 'uploaded')""",
+                (account_id,),
+            ).fetchone()
+        return row["cnt"] if row else 0
 
     def count_uploads_today(self, account_id: str, content_type: str) -> int:
         """Count how many items of given type are scheduled/uploaded today for an account."""

@@ -18,6 +18,9 @@ struct SFBatchProcess(Mutex<Option<Child>>);
 /// Holds the Content Manager upload worker Python process
 struct CMUploadProcess(Mutex<Option<Child>>);
 
+/// Holds the Telegram bot Python process
+struct TelegramBotProcess(Mutex<Option<Child>>);
+
 /// Get the project root directory (parent of lre-app)
 fn get_project_root() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -1318,6 +1321,80 @@ fn cm_upload_is_running(cm_upload_state: State<'_, CMUploadProcess>) -> bool {
     guard.is_some()
 }
 
+// ---------------------------------------------------------------------------
+// Telegram Bot commands
+// ---------------------------------------------------------------------------
+
+/// Start the Telegram bot (long-lived polling process)
+#[tauri::command]
+fn telegram_bot_start(
+    app: tauri::AppHandle,
+    tg_state: State<'_, TelegramBotProcess>,
+    workspace_path: String,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut guard = tg_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Telegram bot already running".into());
+    }
+
+    let mut child = Command::new("python")
+        .args(["telegram_bot_api.py", "start", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start Telegram bot: {}", e))?;
+
+    let stdout = child.stdout.take();
+    let app_clone = app.clone();
+    if let Some(stdout) = stdout {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_clone.emit("telegram_bot_event", &event);
+                }
+            }
+        });
+    }
+
+    let stderr = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                eprintln!("[telegram_bot] {}", line);
+            }
+        }
+    });
+
+    *guard = Some(child);
+    Ok("Telegram bot started".into())
+}
+
+/// Stop the Telegram bot
+#[tauri::command]
+fn telegram_bot_stop(tg_state: State<'_, TelegramBotProcess>) -> Result<String, String> {
+    let mut guard = tg_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill Telegram bot: {}", e))?;
+        Ok("Telegram bot stopped".into())
+    } else {
+        Ok("No Telegram bot was running".into())
+    }
+}
+
+/// Check if Telegram bot is running
+#[tauri::command]
+fn telegram_bot_is_running(tg_state: State<'_, TelegramBotProcess>) -> bool {
+    let guard = tg_state.0.lock().unwrap();
+    guard.is_some()
+}
+
 /// Generic upload command dispatcher — calls upload_api.py for one-shot commands
 #[tauri::command]
 async fn cm_upload_command(
@@ -1378,6 +1455,7 @@ pub fn run() {
         .manage(HotkeyProcess(Mutex::new(None)))
         .manage(SFBatchProcess(Mutex::new(None)))
         .manage(CMUploadProcess(Mutex::new(None)))
+        .manage(TelegramBotProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             start_live_chat,
             stop_live_chat,
@@ -1421,6 +1499,9 @@ pub fn run() {
             cm_upload_stop,
             cm_upload_is_running,
             cm_upload_command,
+            telegram_bot_start,
+            telegram_bot_stop,
+            telegram_bot_is_running,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

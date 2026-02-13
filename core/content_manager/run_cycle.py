@@ -109,6 +109,10 @@ def run_full_cycle(
     return results
 
 
+# Cache for multimodal media between classify → metadata steps
+_media_cache: Dict[str, Dict[str, Any]] = {}
+
+
 def _classify_all(db: CMDatabase) -> int:
     """Classify all unclassified content. Returns count classified."""
     from .classifier import classify_content
@@ -126,6 +130,11 @@ def _classify_all(db: CMDatabase) -> int:
                 duration=item.get("duration_seconds", 0) or 0,
             )
             if result:
+                # Cache frames/audio for metadata generation step
+                _media_cache[item["id"]] = {
+                    "_frames": result.pop("_frames", []),
+                    "_audio_clips": result.pop("_audio_clips", []),
+                }
                 transcript = result.pop("transcript", "")
                 db.update_content(
                     item["id"],
@@ -146,7 +155,8 @@ def _classify_all(db: CMDatabase) -> int:
 
 def _generate_all_metadata(db: CMDatabase) -> int:
     """Generate metadata for all classified items without metadata. Returns count."""
-    from .metadata import generate_metadata
+    from pathlib import Path
+    from .metadata import generate_metadata, rename_content_file
 
     items = db.get_all_content(status="classified")
     if not items:
@@ -166,20 +176,31 @@ def _generate_all_metadata(db: CMDatabase) -> int:
             classification = json.loads(item["classification"])
             transcript = item.get("transcript", "")
 
+            # Reuse cached frames/audio from classification step
+            cached = _media_cache.pop(item["id"], {})
+
             metadata = generate_metadata(
                 content_type=item["type"],
                 duration=item.get("duration_seconds", 0) or 0,
                 classification=classification,
                 transcript=transcript,
+                frames=cached.get("_frames"),
+                audio_clips=cached.get("_audio_clips"),
             )
 
             if metadata:
                 db.update_content(item["id"], metadata=json.dumps(metadata))
                 count += 1
                 log.info("Metadata generated: %s", item["file_name"])
+                # Rename file to match metadata title
+                new_path = rename_content_file(item["file_path"], metadata)
+                if new_path:
+                    db.update_content(item["id"], file_path=new_path, file_name=Path(new_path).name)
         except Exception as e:
             log.error("Failed to generate metadata for %s: %s", item["file_name"], e)
 
+    # Clear any remaining cache entries
+    _media_cache.clear()
     return count
 
 

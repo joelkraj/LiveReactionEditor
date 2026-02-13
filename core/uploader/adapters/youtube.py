@@ -10,9 +10,11 @@ Each step is idempotent and can be resumed from the last successful step.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
@@ -341,15 +343,90 @@ async def _step_fill_description(page, description: str):
 
 
 async def _step_set_not_for_kids(page):
-    """Set the 'Not made for kids' radio button."""
+    """Set the 'Not made for kids' radio button and ensure it's selected."""
     try:
-        not_for_kids = page.locator('tp-yt-paper-radio-button[name="NOT_MADE_FOR_KIDS"]')
+        # Wait for the Made for kids section to appear
+        await page.wait_for_selector('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]', timeout=5000)
+        
+        # Click "Not made for kids" radio button
+        not_for_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]')
         if await not_for_kids.count() > 0:
+            # Click the radio button element (not the inner input)
             await not_for_kids.click()
             await random_delay(0.3, 0.8)
-            log.info("Set: Not made for kids")
+            
+            # Verify the radio button is actually selected by checking aria-checked
+            aria_checked = await not_for_kids.get_attribute("aria-checked")
+            if aria_checked != "true":
+                # Try clicking the label text directly
+                label = not_for_kids.locator('#radioLabel')
+                await label.click()
+                await random_delay(0.3, 0.8)
+                aria_checked = await not_for_kids.get_attribute("aria-checked")
+            
+            if aria_checked == "true":
+                log.info("Set: Not made for kids (radio button is selected)")
+            else:
+                log.warning("Could not verify Not made for kids selection (aria-checked: %s)", aria_checked)
+                
+            # Wait a moment for YouTube to register the selection
+            await random_delay(0.5, 1.0)
+        else:
+            log.warning("Could not find Not made for kids radio button")
+                
     except Exception as e:
         log.debug("Not-for-kids selector failed: %s", e)
+
+
+async def _step_wait_for_checks(page, max_wait_s: int = 600):
+    """Wait for YouTube content checks to complete (up to max_wait_s seconds).
+
+    The bottom bar shows 'Checking X% ... Y minutes left' while in progress,
+    then changes to 'Checks complete' or 'Complete' when done.
+    """
+    start = time.time()
+    poll_interval = 5  # seconds between polls
+
+    log.info("Waiting for YouTube content checks to complete (max %ds)...", max_wait_s)
+
+    while time.time() - start < max_wait_s:
+        # Check for "Complete" or "Checks complete" in the progress bar text
+        try:
+            progress_text = await page.locator('.progress-label, .checks-status, .left-actions').inner_text()
+            progress_lower = progress_text.lower()
+            if "complete" in progress_lower and "checking" not in progress_lower:
+                log.info("YouTube checks completed: %s", progress_text.strip())
+                return
+        except Exception:
+            pass
+
+        # Also try looking at the bottom bar that shows "Checking X%"
+        try:
+            bottom_bar = await page.locator('.upload-status, .progress-status-text').inner_text()
+            bar_lower = bottom_bar.lower()
+            if "complete" in bar_lower and "checking" not in bar_lower:
+                log.info("YouTube checks completed (bottom bar): %s", bottom_bar.strip())
+                return
+        except Exception:
+            pass
+
+        # Broad check: look for any element containing "Checking" text
+        try:
+            checking_el = page.locator('text=/Checking \\d+%/')
+            if await checking_el.count() == 0:
+                # No "Checking X%" text found — checks may be done
+                log.info("No 'Checking' progress indicator found — assuming checks complete")
+                return
+        except Exception:
+            pass
+
+        elapsed = int(time.time() - start)
+        if elapsed % 30 == 0 and elapsed > 0:
+            log.info("Still waiting for checks... (%ds elapsed)", elapsed)
+
+        await asyncio.sleep(poll_interval)
+
+    log.warning("YouTube checks did not complete within %ds — proceeding anyway", max_wait_s)
 
 
 async def _step_advance_to_visibility(page):
@@ -367,6 +444,10 @@ async def _step_advance_to_visibility(page):
             log.info("Advanced to: %s", step_name)
         except Exception as e:
             log.debug("Advance step failed: %s", e)
+
+        # After landing on the Checks step, wait for checks to finish
+        if step_name == "Checks":
+            await _step_wait_for_checks(page)
 
 
 async def _step_set_visibility(page, metadata: Dict[str, Any]):
@@ -416,7 +497,7 @@ async def _step_set_visibility(page, metadata: Dict[str, Any]):
 
 
 async def _step_submit(page):
-    """Click the Publish/Schedule button."""
+    """Click the Publish/Schedule button, handling the 'still checking' popup."""
     submit_selectors = [
         '#done-button',
         'ytcp-button#done-button',
@@ -433,11 +514,23 @@ async def _step_submit(page):
                 await btn.click()
                 log.info("Submit clicked")
                 await random_delay(2.0, 4.0)
+
+                # Handle "We're still checking your content" popup
+                try:
+                    publish_anyway = page.locator('text="Publish anyway"')
+                    if await publish_anyway.count() > 0:
+                        await publish_anyway.click()
+                        log.info("Clicked 'Publish anyway' on still-checking popup")
+                        await random_delay(2.0, 4.0)
+                except Exception:
+                    pass
+
                 return
         except Exception:
             continue
 
-    log.warning("Could not find submit button")
+    log.error("Could not find publish/submit button — video was NOT published")
+    raise RuntimeError("Could not find publish/submit button — video was NOT published")
 
 
 async def _step_confirm(page) -> str:
@@ -479,7 +572,9 @@ async def _step_confirm(page) -> str:
     except Exception:
         pass
 
-    log.info("Upload appears to have completed (no URL extracted)")
+    # If we got here, the upload likely succeeded but we couldn't extract the URL
+    # Take a screenshot for manual verification
+    log.warning("Upload may have completed but no URL was extracted — verify manually")
     return "uploaded_no_url"
 
 

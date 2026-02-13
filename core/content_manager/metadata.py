@@ -12,15 +12,21 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from .classifier import _call_llm, DEFAULT_MODEL
 
 log = logging.getLogger(__name__)
 
-METADATA_PROMPT = """You are a YouTube metadata expert for a reaction channel operation.
+METADATA_PROMPT_LONGFORM = """You are a YouTube metadata expert for a reaction channel operation.
 
-Generate upload-ready metadata for this video. Return ONLY valid JSON (no markdown, no code fences):
+You are given VIDEO FRAMES and a TRANSCRIPT from a long-form reaction video.
+Use the visual context from the frames AND the transcript to generate accurate metadata.
+READ any on-screen text visible in the frames (Reddit posts, tweets, headlines, etc.).
+
+Generate upload-ready metadata. Return ONLY valid JSON (no markdown, no code fences):
 
 {{
   "title_clickbait": "<attention-grabbing, curiosity-driven title, max 100 chars>",
@@ -32,15 +38,47 @@ Generate upload-ready metadata for this video. Return ONLY valid JSON (no markdo
   "category": "<YouTube category: Entertainment, Gaming, News & Politics, Education, Comedy, Sports, People & Blogs>"
 }}
 
-Content type: {content_type} ({duration:.0f} seconds)
+Content type: longform ({duration:.0f} seconds)
 Topic: {topic}
 Energy: {energy}/5
 Virality: {virality}/10
 AI Tags: {ai_tags}
 Summary: {summary}
+On-screen text: {on_screen_text}
 
 Transcript (first 2000 chars):
 {transcript}"""
+
+METADATA_PROMPT_SHORT = """You are a YouTube metadata expert for a SHORTS reaction channel.
+
+You are given VIDEO FRAMES and RAW AUDIO from a short-form reaction video.
+The audio is a mix of the creator's mic and the desktop audio they are reacting to.
+Use ALL available context: what you SEE in the frames, what you HEAR in the audio.
+READ any on-screen text (Reddit posts, tweets, memes, headlines, captions).
+
+IMPORTANT: You are REACTING to content, not creating it. Do not hallucinate details.
+
+Return ONLY valid JSON (no markdown, no code fences):
+
+{{
+  "title_clickbait": "<shock/curiosity title, max 60 chars>",
+  "title_descriptive": "<simple description of what's being reacted to, max 60 chars>",
+  "title_balanced": "<mix of both, max 60 chars>",
+  "description": "<1-2 sentence description of the reaction content. VERY brief - no hallucinated details.>",
+  "tags": ["tag1", "tag2", ...up to 20 relevant YouTube tags for shorts],
+  "pinned_comment": "<quick engaging question, max 100 chars>",
+  "category": "Entertainment"
+}}
+
+Content type: short ({duration:.0f} seconds)
+Topic: {topic}
+Energy: {energy}/5
+Virality: {virality}/10
+AI Tags: {ai_tags}
+Summary: {summary}
+On-screen text: {on_screen_text}
+
+REMEMBER: This is a REACTION video. Keep descriptions brief and accurate to what you see and hear."""
 
 
 def generate_metadata(
@@ -50,8 +88,10 @@ def generate_metadata(
     transcript: str,
     api_token: Optional[str] = None,
     llm_model: str = DEFAULT_MODEL,
+    frames: Optional[List[str]] = None,
+    audio_clips: Optional[List[Tuple[str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Generate YouTube upload metadata from classification + transcript.
+    """Generate YouTube upload metadata from classification + multimodal context.
 
     Args:
         content_type: 'longform' or 'short'
@@ -60,6 +100,8 @@ def generate_metadata(
         transcript: Full transcript text
         api_token: OpenRouter API key (falls back to env var)
         llm_model: LLM model to use
+        frames: Optional list of base64-encoded JPEG frames from classifier
+        audio_clips: Optional list of (base64_data, format) tuples for shorts
 
     Returns:
         Dict with title variants, description, tags, pinned_comment, category.
@@ -71,21 +113,33 @@ def generate_metadata(
         log.error("No OpenRouter API token configured")
         return None
 
-    # Build prompt
-    truncated_transcript = transcript[:2000] if transcript else ""
-    prompt = METADATA_PROMPT.format(
-        content_type=content_type,
+    on_screen_text = classification.get("on_screen_text", "")
+
+    # Build prompt - use different templates for shorts vs longform
+    if content_type == "short":
+        prompt_template = METADATA_PROMPT_SHORT
+    else:
+        prompt_template = METADATA_PROMPT_LONGFORM
+
+    truncated_transcript = (transcript or "")[:2000] if content_type != "short" else ""
+
+    prompt = prompt_template.format(
         duration=duration,
         topic=classification.get("topic", "unknown"),
         energy=classification.get("energy", 3),
         virality=classification.get("virality", 5),
         ai_tags=", ".join(classification.get("tags", [])),
         summary=classification.get("summary", "No summary available"),
+        on_screen_text=on_screen_text or "(none detected)",
         transcript=truncated_transcript,
     )
 
-    # Call LLM (higher token limit for description)
-    raw = _call_llm(prompt, api_token, model=llm_model, max_tokens=1000)
+    # Call LLM with multimodal content (reuse frames/audio from classification)
+    raw = _call_llm(
+        prompt, api_token, model=llm_model, max_tokens=1000,
+        images=frames if frames else None,
+        audio_clips=audio_clips if audio_clips else None,
+    )
     if not raw:
         return None
 
@@ -158,3 +212,72 @@ def pick_best_title(metadata: Dict[str, Any], strategy: str = "balanced") -> str
     """
     key = f"title_{strategy}"
     return metadata.get(key, metadata.get("title_balanced", "Untitled"))
+
+
+def sanitize_filename(title: str, max_length: int = 80) -> str:
+    """Convert a title string into a filesystem-safe filename.
+
+    - Strips emojis and special unicode
+    - Replaces illegal filename chars with nothing
+    - Collapses whitespace to single spaces, then trims
+    - Caps at max_length chars
+    """
+    # Remove emojis and non-ASCII symbols
+    clean = title.encode("ascii", "ignore").decode("ascii")
+    # Remove characters illegal in Windows/Mac/Linux filenames
+    clean = re.sub(r'[<>:"/\\|?*]', "", clean)
+    # Remove leading/trailing dots and spaces
+    clean = clean.strip(". ")
+    # Collapse multiple spaces
+    clean = re.sub(r"\s+", " ", clean).strip()
+    # Truncate
+    if len(clean) > max_length:
+        clean = clean[:max_length].rstrip(". ")
+    return clean or "Untitled"
+
+
+def rename_content_file(
+    file_path: str,
+    metadata: Dict[str, Any],
+    title_strategy: str = "balanced",
+) -> Optional[str]:
+    """Rename a content file to match its metadata title.
+
+    Args:
+        file_path: Current absolute path to the file.
+        metadata: Metadata dict with title variants.
+        title_strategy: Which title variant to use for the filename.
+
+    Returns:
+        New file path if renamed, None if skipped or failed.
+    """
+    src = Path(file_path)
+    if not src.exists():
+        log.warning("Cannot rename — file not found: %s", file_path)
+        return None
+
+    title = pick_best_title(metadata, title_strategy)
+    safe_name = sanitize_filename(title)
+    ext = src.suffix  # e.g. .mp4
+
+    new_name = f"{safe_name}{ext}"
+    new_path = src.parent / new_name
+
+    # Skip if already named correctly
+    if new_path == src:
+        return None
+
+    # Handle collision — append a short numeric suffix
+    counter = 1
+    while new_path.exists() and new_path != src:
+        new_name = f"{safe_name} ({counter}){ext}"
+        new_path = src.parent / new_name
+        counter += 1
+
+    try:
+        src.rename(new_path)
+        log.info("Renamed: %s -> %s", src.name, new_path.name)
+        return str(new_path)
+    except OSError as e:
+        log.error("Failed to rename %s -> %s: %s", src.name, new_path.name, e)
+        return None

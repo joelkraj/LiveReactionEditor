@@ -12,12 +12,15 @@ Uses the same OpenRouter endpoint and auth as the live chat system.
 
 from __future__ import annotations
 
+import base64
+import glob
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -28,9 +31,22 @@ DEFAULT_MODEL = "google/gemini-2.5-flash-lite"
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 MAX_TRANSCRIPT_CHARS = 3000  # truncate transcript sent to LLM
 
-CLASSIFICATION_PROMPT = """You are a content classifier for a YouTube reaction channel operation.
+# ---------------------------------------------------------------------------
+# Classification prompts — shorts use vision+audio, longform uses vision+transcript
+# ---------------------------------------------------------------------------
 
-Analyze this transcript from a reaction video and return ONLY valid JSON (no markdown, no code fences):
+CLASSIFICATION_PROMPT_SHORT = """You are a content classifier for a YouTube reaction channel.
+
+You are given VIDEO FRAMES and RAW AUDIO from a short-form reaction video.
+The audio is a mix of the creator's mic and the desktop audio they are reacting to.
+
+Analyze EVERYTHING:
+- READ any on-screen text: Reddit posts, tweets, memes, headlines, captions, Discord messages
+- LISTEN to the creator's tone, energy, laughter, shock
+- LISTEN to the background audio: music genre, sound effects, dialogue, viral clips
+- LOOK at what's on screen: gameplay, social media posts, news articles, videos
+
+Return ONLY valid JSON (no markdown, no code fences):
 
 {{
   "topic": "<one of: gaming, drama, sports, political, finance, comedy, cringe, wholesome, music, news, other>",
@@ -38,15 +54,45 @@ Analyze this transcript from a reaction video and return ONLY valid JSON (no mar
   "virality": <1-10 integer, based on hook strength, emotional peaks, shareability>,
   "tags": ["tag1", "tag2", ...up to 10 relevant tags],
   "time_sensitive": <true if about a current event that loses value, false otherwise>,
-  "summary": "<1-2 sentence summary of the content>"
+  "summary": "<1-2 sentence summary of what the creator is reacting to and their reaction>",
+  "on_screen_text": "<any important text visible on screen, e.g. Reddit title, tweet, headline. Empty string if none>"
 }}
 
-Content type: {content_type}
+Content type: short
+Duration: {duration:.0f} seconds"""
+
+CLASSIFICATION_PROMPT_LONGFORM = """You are a content classifier for a YouTube reaction channel.
+
+You are given VIDEO FRAMES and a TRANSCRIPT from a long-form reaction video.
+The transcript is from the creator's microphone.
+
+Analyze EVERYTHING:
+- READ any on-screen text visible in the frames: titles, comments, headlines
+- Analyze the TRANSCRIPT for topic, energy, key moments
+- LOOK at what's on screen: gameplay, videos, articles, social media
+
+Return ONLY valid JSON (no markdown, no code fences):
+
+{{
+  "topic": "<one of: gaming, drama, sports, political, finance, comedy, cringe, wholesome, music, news, other>",
+  "energy": <1-5 integer, 1=calm commentary, 5=screaming/explosive>,
+  "virality": <1-10 integer, based on hook strength, emotional peaks, shareability>,
+  "tags": ["tag1", "tag2", ...up to 10 relevant tags],
+  "time_sensitive": <true if about a current event that loses value, false otherwise>,
+  "summary": "<1-2 sentence summary of the content>",
+  "on_screen_text": "<any important text visible on screen. Empty string if none>"
+}}
+
+Content type: longform
 Duration: {duration:.0f} seconds
 
 Transcript (first {max_chars} chars):
 {transcript}"""
 
+
+# ---------------------------------------------------------------------------
+# Media extraction helpers
+# ---------------------------------------------------------------------------
 
 def _extract_full_audio(
     video_path: str,
@@ -70,6 +116,116 @@ def _extract_full_audio(
     except Exception as e:
         log.error("Audio extraction error: %s", e)
         return False
+
+
+def _extract_frames(
+    video_path: str,
+    count: int = 5,
+    width: int = 768,
+) -> List[str]:
+    """Extract evenly-spaced frames from a video as base64 JPEGs.
+
+    Uses smart selection: frame 0 is from the first 1-2 seconds (catches
+    title cards / Reddit post headers), remaining frames are evenly spaced.
+    Frames are resized to `width` px wide (keeping aspect ratio).
+
+    Returns list of base64-encoded JPEG strings.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="lre_frames_")
+    try:
+        # Probe duration
+        probe_cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "csv=p=0", video_path,
+        ]
+        probe = subprocess.run(probe_cmd, capture_output=True, timeout=30)
+        duration = float(probe.stdout.decode().strip() or "0")
+        if duration <= 0:
+            log.warning("Could not probe duration for frame extraction")
+            return []
+
+        # Build timestamp list: first frame early (1s), rest evenly spaced
+        timestamps = [min(1.0, duration * 0.05)]  # early frame for title cards
+        if count > 1:
+            step = duration / (count - 1)
+            for i in range(1, count):
+                timestamps.append(min(step * i, duration - 0.1))
+
+        # Extract each frame
+        frames_b64: List[str] = []
+        for idx, ts in enumerate(timestamps):
+            out_path = os.path.join(tmp_dir, f"frame_{idx:02d}.jpg")
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", f"{ts:.2f}",
+                "-i", video_path,
+                "-vframes", "1",
+                "-vf", f"scale={width}:-1",
+                "-q:v", "4",  # decent JPEG quality
+                out_path,
+            ]
+            result = subprocess.run(cmd, capture_output=True, timeout=30)
+            if result.returncode == 0 and os.path.exists(out_path):
+                with open(out_path, "rb") as f:
+                    frames_b64.append(base64.b64encode(f.read()).decode("ascii"))
+
+        log.info("Extracted %d frames from %s", len(frames_b64),
+                 os.path.basename(video_path))
+        return frames_b64
+
+    except Exception as e:
+        log.error("Frame extraction failed: %s", e)
+        return []
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _extract_audio_base64(
+    video_path: str,
+    track: int = 0,
+) -> List[Tuple[str, str]]:
+    """Extract the mixed audio track as base64-encoded WAV for OpenRouter input_audio.
+
+    Exported videos from the editor and Shorts Factory have a single mixed
+    audio track (mic + desktop already merged). We send that single track
+    to Gemini — it can distinguish creator voice from desktop audio in
+    a mixed track without needing separate tracks.
+
+    Args:
+        video_path: Path to the video file.
+        track: Audio track index (default 0 = the mixed track).
+
+    Returns:
+        List with one (base64_data, format) tuple, or empty list on failure.
+    """
+    tmp_path = tempfile.mktemp(suffix="_audio.wav")
+    try:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-map", f"0:a:{track}",
+            "-ac", "1", "-ar", "16000",
+            "-t", "90",  # cap at 90s for safety
+            "-f", "wav", tmp_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        if result.returncode == 0 and os.path.exists(tmp_path):
+            with open(tmp_path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            log.info("Extracted audio (%d KB base64)", len(b64) // 1024)
+            return [(b64, "wav")]
+        else:
+            log.warning("Audio extraction failed for %s", os.path.basename(video_path))
+            return []
+    except Exception as e:
+        log.warning("Audio extraction error: %s", e)
+        return []
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def transcribe_content(
@@ -126,8 +282,19 @@ def _call_llm(
     api_token: str,
     model: str = DEFAULT_MODEL,
     max_tokens: int = 500,
+    images: Optional[List[str]] = None,
+    audio_clips: Optional[List[Tuple[str, str]]] = None,
 ) -> Optional[str]:
-    """Make a synchronous OpenRouter API call. Returns the response text."""
+    """Make a synchronous OpenRouter API call. Returns the response text.
+
+    Args:
+        prompt: Text prompt.
+        api_token: OpenRouter API key.
+        model: Model identifier.
+        max_tokens: Max output tokens.
+        images: Optional list of base64-encoded JPEG strings.
+        audio_clips: Optional list of (base64_data, format) tuples for audio.
+    """
     headers = {
         "Authorization": f"Bearer {api_token}",
         "Content-Type": "application/json",
@@ -135,15 +302,47 @@ def _call_llm(
         "X-Title": "LiveReactionEditor-ContentManager",
     }
 
+    # Build multimodal content array if media is provided
+    if images or audio_clips:
+        content_parts: List[Dict[str, Any]] = []
+
+        # Add images first (frames)
+        for img_b64 in (images or []):
+            content_parts.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{img_b64}",
+                },
+            })
+
+        # Add audio clips
+        for audio_b64, audio_fmt in (audio_clips or []):
+            content_parts.append({
+                "type": "input_audio",
+                "input_audio": {
+                    "data": audio_b64,
+                    "format": audio_fmt,
+                },
+            })
+
+        # Add text prompt last
+        content_parts.append({"type": "text", "text": prompt})
+
+        messages = [{"role": "user", "content": content_parts}]
+        log.info("Multimodal LLM call: %d images, %d audio clips",
+                 len(images or []), len(audio_clips or []))
+    else:
+        messages = [{"role": "user", "content": prompt}]
+
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.3,
     }
 
     try:
-        with httpx.Client(timeout=60.0) as client:
+        with httpx.Client(timeout=120.0) as client:
             resp = client.post(
                 f"{OPENROUTER_BASE}/chat/completions",
                 headers=headers,
@@ -159,7 +358,11 @@ def _call_llm(
 
             text = choices[0].get("message", {}).get("content", "")
             model_used = data.get("model", model)
-            log.info("LLM response (%s): %d chars", model_used, len(text))
+            usage = data.get("usage", {})
+            log.info("LLM response (%s): %d chars, tokens: %s in / %s out",
+                     model_used, len(text),
+                     usage.get("prompt_tokens", "?"),
+                     usage.get("completion_tokens", "?"))
             return text
 
     except httpx.HTTPStatusError as e:
@@ -203,6 +406,9 @@ def _parse_classification(raw_text: str) -> Optional[Dict[str, Any]]:
         data["tags"] = []
     data["tags"] = data["tags"][:10]  # cap at 10
 
+    # Ensure on_screen_text is a string
+    data["on_screen_text"] = str(data.get("on_screen_text", ""))
+
     return data
 
 
@@ -215,10 +421,14 @@ def classify_content(
     api_token: Optional[str] = None,
     llm_model: str = DEFAULT_MODEL,
 ) -> Optional[Dict[str, Any]]:
-    """Full classification pipeline: transcribe → LLM classify.
+    """Hybrid multimodal classification pipeline.
+
+    Shorts (≤90s): raw audio (mic + desktop) + video frames → LLM
+    Longform (>90s): Whisper transcript + video frames → LLM
 
     Returns dict with keys: topic, energy, virality, tags, time_sensitive,
-    summary, transcript. Returns None on failure.
+    summary, on_screen_text, transcript, _frames, _audio_clips.
+    Returns None on failure.
     """
     # Resolve API token
     if not api_token:
@@ -227,24 +437,45 @@ def classify_content(
         log.error("No OpenRouter API token configured")
         return None
 
-    # Step 1: Transcribe
-    transcript = transcribe_content(video_path, mic_track, whisper_model)
-    if not transcript:
-        log.warning("No transcript — skipping classification for %s",
-                     os.path.basename(video_path))
-        return None
+    fname = os.path.basename(video_path)
+    is_short = content_type == "short"
 
-    # Step 2: Build prompt
-    truncated = transcript[:MAX_TRANSCRIPT_CHARS]
-    prompt = CLASSIFICATION_PROMPT.format(
-        content_type=content_type,
-        duration=duration,
-        max_chars=MAX_TRANSCRIPT_CHARS,
-        transcript=truncated,
+    # Step 1: Extract video frames (both paths)
+    log.info("Extracting frames from %s", fname)
+    frames = _extract_frames(video_path, count=5, width=768)
+
+    # Step 2: Branch by content type
+    transcript = None
+    audio_clips: List[Tuple[str, str]] = []
+
+    if is_short:
+        # Shorts: extract mixed audio track (skip Whisper)
+        log.info("Short detected — extracting raw audio for %s", fname)
+        audio_clips = _extract_audio_base64(video_path)
+        if not audio_clips and not frames:
+            log.warning("No audio or frames extracted — skipping %s", fname)
+            return None
+        prompt = CLASSIFICATION_PROMPT_SHORT.format(duration=duration)
+    else:
+        # Longform: transcribe with Whisper (skip raw audio)
+        log.info("Longform detected — transcribing %s", fname)
+        transcript = transcribe_content(video_path, mic_track, whisper_model)
+        if not transcript and not frames:
+            log.warning("No transcript or frames — skipping %s", fname)
+            return None
+        truncated = (transcript or "")[:MAX_TRANSCRIPT_CHARS]
+        prompt = CLASSIFICATION_PROMPT_LONGFORM.format(
+            duration=duration,
+            max_chars=MAX_TRANSCRIPT_CHARS,
+            transcript=truncated,
+        )
+
+    # Step 3: Call LLM with multimodal content
+    raw = _call_llm(
+        prompt, api_token, model=llm_model,
+        images=frames if frames else None,
+        audio_clips=audio_clips if audio_clips else None,
     )
-
-    # Step 3: Call LLM
-    raw = _call_llm(prompt, api_token, model=llm_model)
     if not raw:
         return None
 
@@ -253,13 +484,16 @@ def classify_content(
     if not classification:
         return None
 
-    # Attach transcript for storage
-    classification["transcript"] = transcript
+    # Attach extras for downstream use (metadata generation)
+    classification["transcript"] = transcript or ""
+    classification["_frames"] = frames  # reused by metadata generator
+    classification["_audio_clips"] = audio_clips  # reused by metadata generator
 
-    log.info("Classified %s: topic=%s energy=%d virality=%d",
-             os.path.basename(video_path),
+    log.info("Classified %s: topic=%s energy=%d virality=%d on_screen_text=%s",
+             fname,
              classification["topic"],
              classification["energy"],
-             classification["virality"])
+             classification["virality"],
+             (classification.get("on_screen_text") or "")[:60])
 
     return classification

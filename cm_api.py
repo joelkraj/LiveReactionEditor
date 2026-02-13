@@ -104,15 +104,46 @@ def cmd_get_content(workspace_path: str, content_id: str):
     })
 
 
-def cmd_delete_content(workspace_path: str, content_id: str):
-    """Delete a content item from inventory."""
+def cmd_delete_content(workspace_path: str, content_id: str, delete_file: bool = True):
+    """Delete a content item from inventory, optionally removing the file from disk."""
+    from pathlib import Path
+
     db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+
+    file_deleted = False
+    file_path = item.get("file_path", "")
+
+    # Cancel any related upload jobs
+    jobs = db.get_upload_jobs()
+    cancelled_jobs = 0
+    for j in jobs:
+        if j["content_id"] == content_id and j["status"] not in ("done", "failed"):
+            db.update_upload_job(j["id"], status="failed", error_message="Content deleted")
+            cancelled_jobs += 1
+
+    # Delete file from disk if requested
+    if delete_file and file_path:
+        p = Path(file_path)
+        if p.exists():
+            try:
+                p.unlink()
+                file_deleted = True
+            except OSError as e:
+                log.warning("Could not delete file %s: %s", file_path, e)
+
+    # Remove from DB
     db.delete_content(content_id)
 
     _emit({
         "success": True,
         "command": "delete_content",
         "deleted": content_id,
+        "file_deleted": file_deleted,
+        "cancelled_jobs": cancelled_jobs,
     })
 
 
@@ -241,6 +272,82 @@ def cmd_test_telegram(workspace_path: str):
         _emit({"success": False, "error": str(e)})
 
 
+def cmd_reassign(workspace_path: str, content_id: str, account_id: str):
+    """Reassign a content item to a different account."""
+    db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+    account = db.get_account(account_id)
+    if not account:
+        _emit({"success": False, "error": f"Account {account_id} not found"})
+        return
+
+    db.update_content(content_id, account_id=account_id)
+    _emit({
+        "success": True,
+        "command": "reassign",
+        "content_id": content_id,
+        "account_id": account_id,
+    })
+
+
+def cmd_generate_metadata_all(workspace_path: str):
+    """Generate metadata for all classified/scheduled items that lack it."""
+    from core.content_manager.metadata import generate_metadata, rename_content_file
+    from core.content_manager.classifier import _extract_frames, _extract_audio_base64
+    from pathlib import Path
+
+    db = _get_db(workspace_path)
+    # Get all content, then filter to items that need metadata
+    all_items = db.get_all_content()
+    items = [i for i in all_items if i["status"] in ("classified", "scheduled") and not i.get("metadata")]
+    generated = 0
+    renamed_count = 0
+    errors = []
+    for item in items:
+        if not item.get("classification"):
+            continue
+        try:
+            classification = json.loads(item["classification"]) if isinstance(item["classification"], str) else item["classification"]
+            transcript = item.get("transcript", "") or ""
+
+            # Extract multimodal context
+            frames = _extract_frames(item["file_path"], count=5, width=768)
+            audio_clips = []
+            if item["type"] == "short":
+                audio_clips = _extract_audio_base64(item["file_path"])
+
+            metadata = generate_metadata(
+                content_type=item["type"],
+                duration=item.get("duration_seconds", 0) or 0,
+                classification=classification,
+                transcript=transcript,
+                api_token=os.environ.get("LRE_API__TOKEN", ""),
+                frames=frames if frames else None,
+                audio_clips=audio_clips if audio_clips else None,
+            )
+            if metadata:
+                db.update_content(item["id"], metadata=json.dumps(metadata))
+                generated += 1
+                # Rename file to match metadata title
+                new_path = rename_content_file(item["file_path"], metadata)
+                if new_path:
+                    db.update_content(item["id"], file_path=new_path, file_name=Path(new_path).name)
+                    renamed_count += 1
+        except Exception as e:
+            errors.append(f"{item['id']}: {e}")
+    _emit({
+        "success": True,
+        "command": "generate_metadata_all",
+        "generated": generated,
+        "renamed": renamed_count,
+        "total_needing": len(items),
+        "errors": errors,
+    })
+
+
 def cmd_delete_account(workspace_path: str, account_id: str):
     """Delete an account."""
     db = _get_db(workspace_path)
@@ -249,7 +356,36 @@ def cmd_delete_account(workspace_path: str, account_id: str):
     _emit({
         "success": True,
         "command": "delete_account",
-        "deleted": account_id,
+        "account_id": account_id,
+    })
+
+
+def cmd_update_account(workspace_path: str, account_id: str, name: str = None, channel_url: str = None, daily_upload_cap: int = None, description_append: str = None):
+    """Update account details."""
+    db = _get_db(workspace_path)
+    account = db.get_account(account_id)
+    if not account:
+        _emit({"success": False, "error": f"Account {account_id} not found"})
+        return
+
+    # Update fields
+    updates = {}
+    if name is not None:
+        updates["name"] = name
+    if channel_url is not None:
+        updates["channel_url"] = channel_url
+    if daily_upload_cap is not None:
+        updates["daily_upload_cap"] = daily_upload_cap
+    if description_append is not None:
+        updates["description_append"] = description_append
+
+    db.update_account(account_id, **updates)
+
+    _emit({
+        "success": True,
+        "command": "update_account",
+        "account_id": account_id,
+        "updates": updates,
     })
 
 
@@ -278,7 +414,9 @@ def cmd_classify(workspace_path: str, content_id: str):
         _emit({"success": False, "error": "Classification failed (check logs)"})
         return
 
-    # Store transcript + classification
+    # Strip large media blobs before storing
+    result.pop("_frames", None)
+    result.pop("_audio_clips", None)
     transcript = result.pop("transcript", "")
     db.update_content(
         content_id,
@@ -319,6 +457,9 @@ def cmd_classify_all(workspace_path: str):
         )
 
         if result:
+            # Strip large media blobs before storing
+            result.pop("_frames", None)
+            result.pop("_audio_clips", None)
             transcript = result.pop("transcript", "")
             db.update_content(
                 item["id"],
@@ -351,7 +492,8 @@ def cmd_classify_all(workspace_path: str):
 
 def cmd_generate_metadata(workspace_path: str, content_id: str):
     """Generate upload metadata for a classified content item."""
-    from core.content_manager.metadata import generate_metadata
+    from core.content_manager.metadata import generate_metadata, rename_content_file
+    from core.content_manager.classifier import _extract_frames, _extract_audio_base64
 
     db = _get_db(workspace_path)
     item = db.get_content(content_id)
@@ -366,11 +508,19 @@ def cmd_generate_metadata(workspace_path: str, content_id: str):
     classification = json.loads(item["classification"])
     transcript = item.get("transcript", "")
 
+    # Extract multimodal context for better metadata
+    frames = _extract_frames(item["file_path"], count=5, width=768)
+    audio_clips = []
+    if item["type"] == "short":
+        audio_clips = _extract_audio_base64(item["file_path"])
+
     metadata = generate_metadata(
         content_type=item["type"],
         duration=item.get("duration_seconds", 0) or 0,
         classification=classification,
         transcript=transcript,
+        frames=frames if frames else None,
+        audio_clips=audio_clips if audio_clips else None,
     )
 
     if not metadata:
@@ -379,11 +529,20 @@ def cmd_generate_metadata(workspace_path: str, content_id: str):
 
     db.update_content(content_id, metadata=json.dumps(metadata))
 
+    # Rename file to match metadata title
+    new_path = rename_content_file(item["file_path"], metadata)
+    renamed = None
+    if new_path:
+        from pathlib import Path
+        db.update_content(content_id, file_path=new_path, file_name=Path(new_path).name)
+        renamed = Path(new_path).name
+
     _emit({
         "success": True,
         "command": "generate_metadata",
         "content_id": content_id,
         "metadata": metadata,
+        "renamed_to": renamed,
     })
 
 
@@ -403,8 +562,62 @@ def cmd_schedule(workspace_path: str, content_id: str,
         "success": True,
         "command": "schedule",
         "content_id": content_id,
-        "account_id": result.get("account_id"),
-        "scheduled_at": result.get("scheduled_at"),
+        "result": result,
+    })
+
+
+def cmd_reschedule(workspace_path: str, content_id: str, scheduled_at: str):
+    """Change the scheduled time for a content item."""
+    db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+    if item["status"] not in ("scheduled",):
+        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scheduled'"})
+        return
+
+    db.update_content(content_id, scheduled_at=scheduled_at)
+    _emit({
+        "success": True,
+        "command": "reschedule",
+        "content_id": content_id,
+        "scheduled_at": scheduled_at,
+    })
+
+
+def cmd_upload_now(workspace_path: str, content_id: str):
+    """Force-create an upload job for a content item immediately, bypassing schedule time."""
+    db = _get_db(workspace_path)
+    item = db.get_content(content_id)
+    if not item:
+        _emit({"success": False, "error": f"Content {content_id} not found"})
+        return
+    if item["status"] not in ("scheduled", "classified"):
+        _emit({"success": False, "error": f"Content {content_id} status is '{item['status']}', cannot upload"})
+        return
+    if not item.get("account_id"):
+        _emit({"success": False, "error": f"Content {content_id} has no account assigned"})
+        return
+
+    # Check for existing active job
+    existing_jobs = db.get_upload_jobs()
+    for j in existing_jobs:
+        if j["content_id"] == content_id and j["status"] not in ("failed", "done"):
+            _emit({"success": False, "error": f"Content {content_id} already has an active upload job"})
+            return
+
+    # Set scheduled_at to now and create the upload job
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    db.update_content(content_id, scheduled_at=now, status="uploading")
+    job_id = db.create_upload_job(content_id, item["account_id"])
+
+    _emit({
+        "success": True,
+        "command": "upload_now",
+        "content_id": content_id,
+        "job_id": job_id,
     })
 
 
@@ -448,6 +661,62 @@ def cmd_scrape_analytics(workspace_path: str):
         "success": True,
         "command": "scrape_analytics",
         **result,
+    })
+
+
+def cmd_get_channel_analytics(workspace_path: str):
+    """Get channel-level analytics for all connected accounts."""
+    db = _get_db(workspace_path)
+    analytics = db.get_all_channel_analytics()
+    accounts = db.get_all_accounts()
+
+    # Enrich with account names and content counts
+    account_map = {a["id"]: a for a in accounts}
+    enriched = []
+    for ca in analytics:
+        acc = account_map.get(ca.get("account_id"), {})
+        ca["account_name"] = acc.get("name", "Unknown")
+        ca["channel_url"] = acc.get("channel_url", "")
+        ca["content_scheduled"] = db.count_assigned_content(ca["account_id"])
+        enriched.append(ca)
+
+    # For accounts with no analytics yet, include them with zeros
+    analytics_account_ids = {ca["account_id"] for ca in analytics}
+    for acc in accounts:
+        if acc["id"] not in analytics_account_ids:
+            enriched.append({
+                "account_id": acc["id"],
+                "account_name": acc["name"],
+                "channel_url": acc.get("channel_url", ""),
+                "subscribers": 0,
+                "total_views": 0,
+                "views_28d": 0,
+                "watch_time_hours_28d": 0,
+                "subscribers_28d": 0,
+                "avg_view_duration_seconds": 0,
+                "avg_percentage_viewed_28d": 0,
+                "engaged_views_28d": 0,
+                "videos_added_28d": 0,
+                "impressions_28d": 0,
+                "ctr_28d": 0,
+                "stayed_to_watch_28d": 0,
+                "unique_viewers_28d": 0,
+                "avg_views_per_viewer_28d": 0,
+                "new_viewers_28d": 0,
+                "returning_viewers_28d": 0,
+                "casual_viewers_28d": 0,
+                "regular_viewers_28d": 0,
+                "top_topics": [],
+                "audience_demographics": {},
+                "scraped_at": None,
+                "content_scheduled": db.count_assigned_content(acc["id"]),
+            })
+
+    _emit({
+        "success": True,
+        "command": "get_channel_analytics",
+        "count": len(enriched),
+        "channel_analytics": enriched,
     })
 
 
@@ -562,8 +831,17 @@ def cmd_proactive_check(workspace_path: str):
     _emit({
         "success": True,
         "command": "proactive_check",
-        "count": len(notifications),
-        "notifications": notifications,
+    })
+
+
+def cmd_list_jobs(workspace_path: str):
+    """List all upload jobs."""
+    db = _get_db(workspace_path)
+    jobs = db.get_upload_jobs()
+    _emit({
+        "success": True,
+        "command": "list_jobs",
+        "jobs": jobs,
     })
 
 
@@ -602,6 +880,35 @@ def cmd_stats(workspace_path: str):
     })
 
 
+def cmd_rename_all(workspace_path: str):
+    """Rename all content files that have metadata to match their titles."""
+    from core.content_manager.metadata import rename_content_file
+    from pathlib import Path
+
+    db = _get_db(workspace_path)
+    all_items = db.get_all_content()
+    renamed = 0
+    errors = []
+    for item in all_items:
+        if not item.get("metadata"):
+            continue
+        try:
+            metadata = json.loads(item["metadata"])
+            new_path = rename_content_file(item["file_path"], metadata)
+            if new_path:
+                db.update_content(item["id"], file_path=new_path, file_name=Path(new_path).name)
+                renamed += 1
+        except Exception as e:
+            errors.append(f"{item['id']}: {e}")
+    _emit({
+        "success": True,
+        "command": "rename_all",
+        "renamed": renamed,
+        "total": len([i for i in all_items if i.get("metadata")]),
+        "errors": errors,
+    })
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -615,11 +922,12 @@ def main():
             "list_accounts", "add_account", "delete_account", "stats",
             "classify", "classify_all", "generate_metadata",
             "schedule", "auto_schedule", "run_cycle",
-            "scrape_analytics", "get_insights",
+            "scrape_analytics", "get_channel_analytics", "get_insights",
             "chat", "chat_history", "get_memories", "get_notifications",
             "mark_read", "proactive_check",
             "update_account", "get_schedule_rules", "update_schedule_rules",
-            "test_telegram",
+            "test_telegram", "reassign", "generate_metadata_all", "rename_all",
+            "reschedule", "upload_now", "list_jobs",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -640,6 +948,7 @@ def main():
     parser.add_argument("--unread-only", action="store_true", default=True, help="Only unread notifications")
     parser.add_argument("--max-longs-per-day", type=int, help="Max longform uploads per day")
     parser.add_argument("--max-shorts-per-day", type=int, help="Max shorts uploads per day")
+    parser.add_argument("--description-append", help="Custom description footer text")
     parser.add_argument("--jitter-minutes", type=int, help="Schedule jitter in minutes")
 
     args = parser.parse_args()
@@ -722,6 +1031,9 @@ def main():
     elif args.command == "scrape_analytics":
         cmd_scrape_analytics(args.workspace_path)
 
+    elif args.command == "get_channel_analytics":
+        cmd_get_channel_analytics(args.workspace_path)
+
     elif args.command == "get_insights":
         cmd_get_insights(args.workspace_path)
 
@@ -758,6 +1070,7 @@ def main():
             name=args.name,
             channel_url=args.channel_url,
             daily_upload_cap=args.daily_cap if hasattr(args, 'daily_cap') else None,
+            description_append=getattr(args, 'description_append', None),
         )
 
     elif args.command == "get_schedule_rules":
@@ -779,6 +1092,33 @@ def main():
 
     elif args.command == "test_telegram":
         cmd_test_telegram(args.workspace_path)
+
+    elif args.command == "reassign":
+        if not args.content_id or not args.account_id:
+            _emit({"success": False, "error": "Missing --content-id or --account-id"})
+            return
+        cmd_reassign(args.workspace_path, args.content_id, args.account_id)
+
+    elif args.command == "generate_metadata_all":
+        cmd_generate_metadata_all(args.workspace_path)
+
+    elif args.command == "rename_all":
+        cmd_rename_all(args.workspace_path)
+
+    elif args.command == "reschedule":
+        if not args.content_id or not args.scheduled_at:
+            _emit({"success": False, "error": "Missing --content-id or --scheduled-at"})
+            return
+        cmd_reschedule(args.workspace_path, args.content_id, args.scheduled_at)
+
+    elif args.command == "upload_now":
+        if not args.content_id:
+            _emit({"success": False, "error": "Missing --content-id"})
+            return
+        cmd_upload_now(args.workspace_path, args.content_id)
+
+    elif args.command == "list_jobs":
+        cmd_list_jobs(args.workspace_path)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)

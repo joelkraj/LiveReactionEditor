@@ -35,6 +35,17 @@ class UploadWorker:
         self.is_running = False
         self._current_job_id: Optional[str] = None
 
+        # Telegram notifications
+        self._telegram = None
+        try:
+            from ..notifications.telegram_bot import TelegramNotifier
+            t = TelegramNotifier()
+            if t.is_configured:
+                self._telegram = t
+                log.info("Telegram notifications enabled for upload worker")
+        except Exception:
+            pass
+
     def _emit(self, event_type: str, **kwargs):
         """Emit an event for UI/Telegram consumption."""
         event = {"type": event_type, **kwargs}
@@ -99,6 +110,14 @@ class UploadWorker:
             except (json.JSONDecodeError, TypeError):
                 pass
 
+        # Append custom description text from account settings
+        if account.get("description_append"):
+            base_desc = metadata.get("description", "")
+            append_text = account["description_append"].strip()
+            if base_desc and not base_desc.endswith("\n"):
+                base_desc += "\n\n"
+            metadata["description"] = base_desc + append_text
+
         # Select a title (use balanced by default)
         if "title" not in metadata:
             metadata["title"] = metadata.get("title_balanced",
@@ -142,6 +161,17 @@ class UploadWorker:
             self._emit("job_completed", job_id=job_id, video_url=video_url)
             log.info("Upload job %s completed: %s", job_id, video_url)
 
+            # Telegram: upload success
+            if self._telegram:
+                try:
+                    asyncio.ensure_future(self._telegram.alert_upload_success(
+                        file_name=content.get("file_name", "Unknown"),
+                        account_name=account.get("name", "Unknown"),
+                        video_url=video_url,
+                    ))
+                except Exception:
+                    pass
+
         except _NeedsInterventionError as e:
             # Pause for human help
             self.db.update_upload_job(
@@ -160,6 +190,30 @@ class UploadWorker:
                 account_name=account.get("name", "Unknown"),
             )
             log.warning("Job %s needs intervention: %s", job_id, e.reason)
+
+            # Telegram: intervention needed
+            if self._telegram:
+                try:
+                    alert_fn = {
+                        "needs_login": self._telegram.alert_needs_login,
+                        "needs_captcha": self._telegram.alert_needs_captcha,
+                        "needs_2fa": self._telegram.alert_needs_2fa,
+                    }.get(e.reason)
+                    if alert_fn:
+                        asyncio.ensure_future(alert_fn(
+                            account_name=account.get("name", "Unknown"),
+                            screenshot_path=e.screenshot,
+                            job_id=job_id,
+                        ))
+                    else:
+                        asyncio.ensure_future(self._telegram.send_message(
+                            f"⚠️ <b>Upload Needs Help</b>\n"
+                            f"📺 {account.get('name', 'Unknown')}\n"
+                            f"Reason: {e.reason}\n"
+                            f"Job: {job_id}"
+                        ))
+                except Exception:
+                    pass
 
         except Exception as e:
             # Retry or fail
@@ -187,6 +241,18 @@ class UploadWorker:
                 log.error("Job %s failed permanently: %s", job_id, e)
                 self._emit("job_failed", job_id=job_id, error=str(e))
 
+                # Telegram: permanent failure
+                if self._telegram:
+                    try:
+                        asyncio.ensure_future(self._telegram.alert_upload_failed(
+                            file_name=content.get("file_name", "Unknown"),
+                            account_name=account.get("name", "Unknown"),
+                            error=str(e),
+                            job_id=job_id,
+                        ))
+                    except Exception:
+                        pass
+
         finally:
             self._current_job_id = None
 
@@ -213,7 +279,7 @@ class UploadWorker:
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
-                headless=True,
+                headless=False,
                 viewport={"width": 1280, "height": 800},
                 user_agent=CHROME_USER_AGENT,
                 args=[
