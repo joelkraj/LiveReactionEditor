@@ -15,6 +15,9 @@ struct HotkeyProcess(Mutex<Option<Child>>);
 /// Holds the Shorts Factory batch automation Python process
 struct SFBatchProcess(Mutex<Option<Child>>);
 
+/// Holds the Content Manager upload worker Python process
+struct CMUploadProcess(Mutex<Option<Child>>);
+
 /// Get the project root directory (parent of lre-app)
 fn get_project_root() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -1138,6 +1141,231 @@ async fn sf_batch_delete_job(workspace_path: String, job_id: String) -> Result<s
     parse_python_result(&stdout)
 }
 
+// ---------------------------------------------------------------------------
+// Content Manager commands
+// ---------------------------------------------------------------------------
+
+/// Generic Content Manager command dispatcher — calls cm_api.py
+/// Supports both short-lived (scan, list, classify) and streaming (classify_all, run_cycle)
+#[tauri::command]
+async fn cm_command(
+    app: tauri::AppHandle,
+    workspace_path: String,
+    command: String,
+    args: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut cmd_args = vec![
+        "cm_api.py".to_string(),
+        command.clone(),
+        "--workspace-path".to_string(),
+        workspace_path.clone(),
+    ];
+
+    // Parse extra args from JSON object {"content-id": "abc", "name": "foo"}
+    if let Some(args_str) = args {
+        if let Ok(args_map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&args_str) {
+            for (key, value) in args_map {
+                let val_str = match &value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string().trim_matches('"').to_string(),
+                };
+                if !val_str.is_empty() {
+                    cmd_args.push(format!("--{}", key));
+                    cmd_args.push(val_str);
+                }
+            }
+        }
+    }
+
+    let args_refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
+
+    let mut child = Command::new("python")
+        .args(&args_refs)
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start CM command '{}': {}", command, e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let app_clone = app.clone();
+
+    // Stream stdout — emit progress events, collect final result
+    let stdout_handle = std::thread::spawn(move || -> String {
+        let mut all_output = String::new();
+        if let Some(stdout) = stdout_pipe {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                // Emit progress events to frontend
+                if line.contains("\"type\"") || line.contains("\"progress\"") {
+                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let _ = app_clone.emit("cm_event", &event);
+                    }
+                }
+                all_output.push_str(&line);
+                all_output.push('\n');
+            }
+        }
+        all_output
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut all_stderr = String::new();
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                all_stderr.push_str(&line);
+                all_stderr.push('\n');
+            }
+        }
+        all_stderr
+    });
+
+    let status = child.wait()
+        .map_err(|e| format!("CM command '{}' failed: {}", command, e))?;
+
+    let all_stdout = stdout_handle.join()
+        .map_err(|_| "Failed to join stdout reader".to_string())?;
+    let all_stderr = stderr_handle.join()
+        .map_err(|_| "Failed to join stderr reader".to_string())?;
+
+    if !all_stderr.is_empty() {
+        eprintln!("[cm_command:{}] Python stderr:\n{}", command, all_stderr);
+    }
+
+    if all_stdout.trim().is_empty() {
+        return Err(format!("CM command '{}' produced no output. Exit code: {:?}", command, status.code()));
+    }
+
+    let result = parse_python_result(&all_stdout)?;
+    Ok(result)
+}
+
+/// Start the upload worker (long-lived process)
+#[tauri::command]
+fn cm_upload_start(
+    app: tauri::AppHandle,
+    cm_upload_state: State<'_, CMUploadProcess>,
+    workspace_path: String,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut guard = cm_upload_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Upload worker already running".into());
+    }
+
+    let mut child = Command::new("python")
+        .args(["upload_api.py", "run_worker", "--workspace-path", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start upload worker: {}", e))?;
+
+    // Stream stdout events
+    let stdout = child.stdout.take();
+    let app_clone = app.clone();
+    if let Some(stdout) = stdout {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let _ = app_clone.emit("cm_upload_event", &event);
+                }
+            }
+        });
+    }
+
+    // Drain stderr
+    let stderr = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                eprintln!("[upload_worker] {}", line);
+            }
+        }
+    });
+
+    *guard = Some(child);
+    Ok("Upload worker started".into())
+}
+
+/// Stop the upload worker
+#[tauri::command]
+fn cm_upload_stop(cm_upload_state: State<'_, CMUploadProcess>) -> Result<String, String> {
+    let mut guard = cm_upload_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill upload worker: {}", e))?;
+        Ok("Upload worker stopped".into())
+    } else {
+        Ok("No upload worker was running".into())
+    }
+}
+
+/// Check if upload worker is running
+#[tauri::command]
+fn cm_upload_is_running(cm_upload_state: State<'_, CMUploadProcess>) -> bool {
+    let guard = cm_upload_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+/// Generic upload command dispatcher — calls upload_api.py for one-shot commands
+#[tauri::command]
+async fn cm_upload_command(
+    workspace_path: String,
+    command: String,
+    args: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut cmd_args = vec![
+        "upload_api.py".to_string(),
+        command.clone(),
+        "--workspace-path".to_string(),
+        workspace_path,
+    ];
+
+    if let Some(args_str) = args {
+        if let Ok(args_map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&args_str) {
+            for (key, value) in args_map {
+                let val_str = match &value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string().trim_matches('"').to_string(),
+                };
+                if !val_str.is_empty() {
+                    cmd_args.push(format!("--{}", key));
+                    cmd_args.push(val_str);
+                }
+            }
+        }
+    }
+
+    let args_refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
+
+    let output = Command::new("python")
+        .args(&args_refs)
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .output()
+        .map_err(|e| format!("Failed to run upload command '{}': {}", command, e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !stderr.is_empty() {
+        eprintln!("[cm_upload:{}] stderr: {}", command, stderr);
+    }
+
+    parse_python_result(&stdout)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1149,6 +1377,7 @@ pub fn run() {
         .manage(BatchProcess(Mutex::new(None)))
         .manage(HotkeyProcess(Mutex::new(None)))
         .manage(SFBatchProcess(Mutex::new(None)))
+        .manage(CMUploadProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             start_live_chat,
             stop_live_chat,
@@ -1187,6 +1416,11 @@ pub fn run() {
             sf_batch_get_jobs,
             sf_batch_delete_job,
             show_in_folder,
+            cm_command,
+            cm_upload_start,
+            cm_upload_stop,
+            cm_upload_is_running,
+            cm_upload_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

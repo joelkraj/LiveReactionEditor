@@ -160,30 +160,19 @@ function parseContentItem(raw: any): CMContent {
   return item as CMContent;
 }
 
-// Helper to call cm_api.py via Tauri
+// Call cm_api.py via Tauri's cm_command
 async function callCMApi(workspacePath: string, command: string, args: Record<string, string> = {}): Promise<any> {
-  const result = await invoke<string>('cm_command', {
-    workspacePath,
-    command,
-    args: JSON.stringify(args),
-  });
-  return JSON.parse(result);
-}
-
-// Fallback: direct Python call (if Tauri command not yet wired)
-async function callCMApiDirect(workspacePath: string, command: string, args: Record<string, string> = {}): Promise<any> {
-  // Build CLI args
-  const cliArgs = [command, '--workspace-path', workspacePath];
-  for (const [key, value] of Object.entries(args)) {
-    if (value) cliArgs.push(`--${key}`, value);
-  }
-
   try {
-    return await callCMApi(workspacePath, command, args);
-  } catch {
-    // If Tauri command doesn't exist yet, return empty success
-    console.warn(`CM command '${command}' not yet wired in Tauri`);
-    return { success: false, error: 'Tauri command not wired yet' };
+    // Tauri returns serde_json::Value directly (no need for JSON.parse)
+    const result = await invoke<any>('cm_command', {
+      workspacePath,
+      command,
+      args: Object.keys(args).length > 0 ? JSON.stringify(args) : null,
+    });
+    return result;
+  } catch (e: any) {
+    console.error(`CM command '${command}' failed:`, e);
+    return { success: false, error: String(e) };
   }
 }
 
@@ -204,7 +193,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   loadContent: async (workspacePath, filters) => {
     set({ isLoading: true, error: null });
     try {
-      const result = await callCMApiDirect(workspacePath, 'list_content', filters || {});
+      const result = await callCMApi(workspacePath, 'list_content', filters || {});
       if (result.success) {
         const items = (result.items || []).map(parseContentItem);
         set({ content: items });
@@ -218,7 +207,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   loadAccounts: async (workspacePath) => {
     try {
-      const result = await callCMApiDirect(workspacePath, 'list_accounts');
+      const result = await callCMApi(workspacePath, 'list_accounts');
       if (result.success) {
         set({ accounts: result.accounts || [] });
       }
@@ -229,7 +218,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   loadUploadJobs: async (workspacePath) => {
     try {
-      const result = await callCMApiDirect(workspacePath, 'list_jobs');
+      const result = await callCMApi(workspacePath, 'list_jobs');
       if (result.success) {
         set({ uploadJobs: result.jobs || [] });
       }
@@ -238,7 +227,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   loadStats: async (workspacePath) => {
     try {
-      const result = await callCMApiDirect(workspacePath, 'stats');
+      const result = await callCMApi(workspacePath, 'stats');
       if (result.success) {
         set({ stats: result as CMStats });
       }
@@ -257,7 +246,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   scanContent: async (workspacePath) => {
     set({ isLoading: true });
     try {
-      const result = await callCMApiDirect(workspacePath, 'scan');
+      const result = await callCMApi(workspacePath, 'scan');
       if (result.success) {
         await get().loadContent(workspacePath);
         await get().loadStats(workspacePath);
@@ -271,7 +260,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   classifyContent: async (workspacePath, contentId) => {
     try {
-      await callCMApiDirect(workspacePath, 'classify', { 'content-id': contentId });
+      await callCMApi(workspacePath, 'classify', { 'content-id': contentId });
       await get().loadContent(workspacePath);
     } catch {}
   },
@@ -279,7 +268,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   classifyAll: async (workspacePath) => {
     set({ isLoading: true });
     try {
-      await callCMApiDirect(workspacePath, 'classify_all');
+      await callCMApi(workspacePath, 'classify_all');
       await get().loadContent(workspacePath);
     } catch {} finally {
       set({ isLoading: false });
@@ -288,7 +277,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   generateMetadata: async (workspacePath, contentId) => {
     try {
-      await callCMApiDirect(workspacePath, 'generate_metadata', { 'content-id': contentId });
+      await callCMApi(workspacePath, 'generate_metadata', { 'content-id': contentId });
       await get().loadContent(workspacePath);
     } catch {}
   },
@@ -297,7 +286,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       const args: Record<string, string> = { 'content-id': contentId };
       if (accountId) args['account-id'] = accountId;
-      await callCMApiDirect(workspacePath, 'schedule', args);
+      await callCMApi(workspacePath, 'schedule', args);
       await get().loadContent(workspacePath);
     } catch {}
   },
@@ -305,7 +294,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   autoSchedule: async (workspacePath) => {
     set({ isLoading: true });
     try {
-      await callCMApiDirect(workspacePath, 'auto_schedule');
+      await callCMApi(workspacePath, 'auto_schedule');
       await get().loadContent(workspacePath);
     } catch {} finally {
       set({ isLoading: false });
@@ -315,7 +304,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   runCycle: async (workspacePath) => {
     set({ isLoading: true });
     try {
-      await callCMApiDirect(workspacePath, 'run_cycle');
+      await callCMApi(workspacePath, 'run_cycle');
       await get().loadAll(workspacePath);
     } catch {} finally {
       set({ isLoading: false });
@@ -326,21 +315,21 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       const args: Record<string, string> = { name };
       if (channelUrl) args['channel-url'] = channelUrl;
-      await callCMApiDirect(workspacePath, 'add_account', args);
+      await callCMApi(workspacePath, 'add_account', args);
       await get().loadAccounts(workspacePath);
     } catch {}
   },
 
   deleteAccount: async (workspacePath, accountId) => {
     try {
-      await callCMApiDirect(workspacePath, 'delete_account', { 'account-id': accountId });
+      await callCMApi(workspacePath, 'delete_account', { 'account-id': accountId });
       await get().loadAccounts(workspacePath);
     } catch {}
   },
 
   connectAccount: async (workspacePath, accountId) => {
     try {
-      await callCMApiDirect(workspacePath, 'connect_account', { 'account-id': accountId });
+      await callCMApi(workspacePath, 'connect_account', { 'account-id': accountId });
       await get().loadAccounts(workspacePath);
     } catch {}
   },
@@ -348,7 +337,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   startUploadWorker: async (workspacePath) => {
     set({ workerRunning: true });
     try {
-      await callCMApiDirect(workspacePath, 'run_worker');
+      await callCMApi(workspacePath, 'run_worker');
     } catch {} finally {
       set({ workerRunning: false });
     }
@@ -360,21 +349,21 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   resumeJob: async (workspacePath, jobId) => {
     try {
-      await callCMApiDirect(workspacePath, 'resume_job', { 'job-id': jobId });
+      await callCMApi(workspacePath, 'resume_job', { 'job-id': jobId });
       await get().loadUploadJobs(workspacePath);
     } catch {}
   },
 
   cancelJob: async (workspacePath, jobId) => {
     try {
-      await callCMApiDirect(workspacePath, 'cancel_job', { 'job-id': jobId });
+      await callCMApi(workspacePath, 'cancel_job', { 'job-id': jobId });
       await get().loadUploadJobs(workspacePath);
     } catch {}
   },
 
   getInsights: async (workspacePath) => {
     try {
-      const result = await callCMApiDirect(workspacePath, 'get_insights');
+      const result = await callCMApi(workspacePath, 'get_insights');
       if (result.success) {
         set({ insights: result.insights || [] });
       }
