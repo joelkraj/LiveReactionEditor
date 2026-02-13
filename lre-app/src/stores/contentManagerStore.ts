@@ -90,6 +90,36 @@ export interface CMInsight {
   action: string;
 }
 
+export interface CMChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  context_snapshot: string | null;
+  created_at: string;
+}
+
+export interface CMMemory {
+  id: string;
+  type: 'preference' | 'strategy' | 'fact' | 'insight' | 'goal';
+  content: string;
+  source: string;
+  confidence: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CMNotification {
+  id: string;
+  source: string;
+  title: string;
+  message: string;
+  priority: string;
+  read: number;
+  action_type: string | null;
+  action_data: string | null;
+  created_at: string;
+}
+
 export interface CMStats {
   total_content: number;
   total_accounts: number;
@@ -100,7 +130,7 @@ export interface CMStats {
 }
 
 // Sub-view within the Content Manager tab
-export type CMSubView = 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts';
+export type CMSubView = 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist';
 
 // ---------------------------------------------------------------------------
 // Store
@@ -113,6 +143,12 @@ interface ContentManagerState {
   uploadJobs: CMUploadJob[];
   insights: CMInsight[];
   stats: CMStats | null;
+
+  // Strategist
+  chatMessages: CMChatMessage[];
+  memories: CMMemory[];
+  notifications: CMNotification[];
+  chatLoading: boolean;
 
   // UI state
   activeSubView: CMSubView;
@@ -146,6 +182,14 @@ interface ContentManagerState {
   cancelJob: (workspacePath: string, jobId: string) => Promise<void>;
 
   getInsights: (workspacePath: string) => Promise<void>;
+
+  // Strategist
+  sendChat: (workspacePath: string, message: string) => Promise<string>;
+  loadChatHistory: (workspacePath: string) => Promise<void>;
+  loadMemories: (workspacePath: string) => Promise<void>;
+  loadNotifications: (workspacePath: string) => Promise<void>;
+  markNotificationRead: (workspacePath: string, notifId: string) => Promise<void>;
+  proactiveCheck: (workspacePath: string) => Promise<void>;
 }
 
 // Helper to parse JSON fields in content items
@@ -183,6 +227,10 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   uploadJobs: [],
   insights: [],
   stats: null,
+  chatMessages: [],
+  memories: [],
+  notifications: [],
+  chatLoading: false,
   activeSubView: 'inventory',
   isLoading: false,
   error: null,
@@ -366,6 +414,89 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       const result = await callCMApi(workspacePath, 'get_insights');
       if (result.success) {
         set({ insights: result.insights || [] });
+      }
+    } catch {}
+  },
+
+  // Strategist
+  sendChat: async (workspacePath, message) => {
+    // Optimistically add user message
+    const userMsg: CMChatMessage = {
+      id: `tmp-${Date.now()}`,
+      role: 'user',
+      content: message,
+      context_snapshot: null,
+      created_at: new Date().toISOString(),
+    };
+    set((s) => ({ chatMessages: [...s.chatMessages, userMsg], chatLoading: true }));
+
+    try {
+      const result = await callCMApi(workspacePath, 'chat', { message });
+      if (result.success && result.response) {
+        const assistantMsg: CMChatMessage = {
+          id: `tmp-${Date.now()}-a`,
+          role: 'assistant',
+          content: result.response,
+          context_snapshot: null,
+          created_at: new Date().toISOString(),
+        };
+        set((s) => ({ chatMessages: [...s.chatMessages, assistantMsg], chatLoading: false }));
+
+        // If notifications were generated, refresh them
+        if (result.notifications?.length > 0) {
+          await get().loadNotifications(workspacePath);
+        }
+        return result.response;
+      }
+    } catch {} finally {
+      set({ chatLoading: false });
+    }
+    return '';
+  },
+
+  loadChatHistory: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'chat_history', { limit: '50' });
+      if (result.success) {
+        set({ chatMessages: result.messages || [] });
+      }
+    } catch {}
+  },
+
+  loadMemories: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'get_memories');
+      if (result.success) {
+        set({ memories: result.memories || [] });
+      }
+    } catch {}
+  },
+
+  loadNotifications: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'get_notifications');
+      if (result.success) {
+        set({ notifications: result.notifications || [] });
+      }
+    } catch {}
+  },
+
+  markNotificationRead: async (workspacePath, notifId) => {
+    try {
+      await callCMApi(workspacePath, 'mark_read', { 'notification-id': notifId });
+      set((s) => ({
+        notifications: s.notifications.map((n) =>
+          n.id === notifId ? { ...n, read: 1 } : n
+        ),
+      }));
+    } catch {}
+  },
+
+  proactiveCheck: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'proactive_check');
+      if (result.success && result.count > 0) {
+        await get().loadNotifications(workspacePath);
       }
     } catch {}
   },

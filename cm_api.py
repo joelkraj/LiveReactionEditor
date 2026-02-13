@@ -379,6 +379,107 @@ def cmd_get_insights(workspace_path: str):
     })
 
 
+def cmd_chat(workspace_path: str, message: str):
+    """Send a message to the Content Strategist."""
+    from core.content_manager.strategist import chat
+
+    db = _get_db(workspace_path)
+    result = chat(db, message)
+
+    _emit({
+        "success": True,
+        "command": "chat",
+        "response": result["response"],
+        "memories_extracted": result.get("memories_extracted", []),
+        "notifications": result.get("notifications", []),
+    })
+
+
+def cmd_chat_history(workspace_path: str, limit: int = 50):
+    """Get recent chat history."""
+    from core.content_manager.strategist import get_chat_history
+
+    db = _get_db(workspace_path)
+    messages = get_chat_history(db, limit)
+
+    _emit({
+        "success": True,
+        "command": "chat_history",
+        "count": len(messages),
+        "messages": messages,
+    })
+
+
+def cmd_get_memories(workspace_path: str, memory_type: str = None):
+    """Get all stored strategist memories."""
+    from core.content_manager.strategist import get_memories
+
+    db = _get_db(workspace_path)
+    memories = get_memories(db, memory_type)
+
+    _emit({
+        "success": True,
+        "command": "get_memories",
+        "count": len(memories),
+        "memories": memories,
+    })
+
+
+def cmd_get_notifications(workspace_path: str, unread_only: bool = True):
+    """Get notifications."""
+    from core.content_manager.strategist import get_notifications
+
+    db = _get_db(workspace_path)
+    notifications = get_notifications(db, unread_only)
+
+    _emit({
+        "success": True,
+        "command": "get_notifications",
+        "count": len(notifications),
+        "notifications": notifications,
+    })
+
+
+def cmd_mark_notification_read(workspace_path: str, notification_id: str):
+    """Mark a notification as read."""
+    from core.content_manager.memory import StrategyMemory
+
+    db = _get_db(workspace_path)
+    mem = StrategyMemory(db)
+    if notification_id == "all":
+        mem.mark_all_read()
+    else:
+        mem.mark_notification_read(notification_id)
+
+    _emit({"success": True, "command": "mark_read", "id": notification_id})
+
+
+def cmd_proactive_check(workspace_path: str):
+    """Run a proactive strategist check."""
+    from core.content_manager.proactive import check_and_notify
+
+    db = _get_db(workspace_path)
+
+    # Optionally connect Telegram
+    telegram = None
+    try:
+        from core.notifications.telegram_bot import TelegramNotifier
+        t = TelegramNotifier()
+        if t.is_configured:
+            telegram = t
+    except Exception:
+        pass
+
+    notifications = check_and_notify(db, workspace_path, telegram_notifier=telegram)
+
+    _emit({
+        "success": True,
+        "command": "proactive_check",
+        "count": len(notifications),
+        "notifications": notifications,
+    })
+
+
 def cmd_stats(workspace_path: str):
     """Get inventory statistics."""
     db = _get_db(workspace_path)
@@ -428,6 +529,8 @@ def main():
             "classify", "classify_all", "generate_metadata",
             "schedule", "auto_schedule", "run_cycle",
             "scrape_analytics", "get_insights",
+            "chat", "chat_history", "get_memories", "get_notifications",
+            "mark_read", "proactive_check",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -441,6 +544,11 @@ def main():
     parser.add_argument("--status", help="Filter by status")
     parser.add_argument("--type", dest="content_type", help="Filter by type (longform/short)")
     parser.add_argument("--source", help="Filter by source (editor/shorts_factory)")
+    parser.add_argument("--message", help="Chat message for strategist")
+    parser.add_argument("--limit", type=int, default=50, help="Limit for history queries")
+    parser.add_argument("--memory-type", help="Filter memories by type")
+    parser.add_argument("--notification-id", help="Notification ID")
+    parser.add_argument("--unread-only", action="store_true", default=True, help="Only unread notifications")
 
     args = parser.parse_args()
 
@@ -524,6 +632,30 @@ def main():
 
     elif args.command == "get_insights":
         cmd_get_insights(args.workspace_path)
+
+    elif args.command == "chat":
+        if not args.message:
+            _emit({"success": False, "error": "Missing --message"})
+            return
+        cmd_chat(args.workspace_path, args.message)
+
+    elif args.command == "chat_history":
+        cmd_chat_history(args.workspace_path, limit=args.limit)
+
+    elif args.command == "get_memories":
+        cmd_get_memories(args.workspace_path, memory_type=args.memory_type)
+
+    elif args.command == "get_notifications":
+        cmd_get_notifications(args.workspace_path, unread_only=args.unread_only)
+
+    elif args.command == "mark_read":
+        if not args.notification_id:
+            _emit({"success": False, "error": "Missing --notification-id"})
+            return
+        cmd_mark_notification_read(args.workspace_path, args.notification_id)
+
+    elif args.command == "proactive_check":
+        cmd_proactive_check(args.workspace_path)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
