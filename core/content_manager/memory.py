@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
@@ -56,6 +56,17 @@ CREATE TABLE IF NOT EXISTS cm_notifications (
     read INTEGER DEFAULT 0,
     action_type TEXT,
     action_data TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cm_proposals (
+    id TEXT PRIMARY KEY,
+    reasoning TEXT NOT NULL,
+    actions TEXT NOT NULL,
+    status TEXT DEFAULT 'pending',
+    auto_execute_at TEXT,
+    resolved_at TEXT,
+    resolved_by TEXT,
     created_at TEXT NOT NULL
 );
 """
@@ -232,3 +243,82 @@ class StrategyMemory:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # -------------------------------------------------------------------
+    # Proposals
+    # -------------------------------------------------------------------
+
+    def create_proposal(
+        self, reasoning: str, actions: List[Dict],
+        auto_execute_minutes: int = 30,
+    ) -> str:
+        """Create a proactive action proposal. Returns proposal ID."""
+        proposal_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc)
+        auto_at = (now + timedelta(minutes=auto_execute_minutes)).isoformat()
+        with self.db._connect() as conn:
+            conn.execute(
+                "INSERT INTO cm_proposals (id, reasoning, actions, status, auto_execute_at, created_at) "
+                "VALUES (?, ?, ?, 'pending', ?, ?)",
+                (proposal_id, reasoning, json.dumps(actions), auto_at, now.isoformat()),
+            )
+        log.info("Created proposal %s (auto-execute in %dm)", proposal_id, auto_execute_minutes)
+        return proposal_id
+
+    def get_pending_proposals(self) -> List[Dict[str, Any]]:
+        """Get all pending proposals."""
+        with self.db._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_proposals WHERE status = 'pending' ORDER BY created_at DESC",
+            ).fetchall()
+        results = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["actions"] = json.loads(d["actions"])
+            except (json.JSONDecodeError, TypeError):
+                d["actions"] = []
+            results.append(d)
+        return results
+
+    def get_proposal(self, proposal_id: str) -> Optional[Dict[str, Any]]:
+        """Get a single proposal by ID."""
+        with self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_proposals WHERE id = ?", (proposal_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["actions"] = json.loads(d["actions"])
+        except (json.JSONDecodeError, TypeError):
+            d["actions"] = []
+        return d
+
+    def resolve_proposal(self, proposal_id: str, status: str, resolved_by: str = "user"):
+        """Resolve a proposal: approved, rejected, executed, expired."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db._connect() as conn:
+            conn.execute(
+                "UPDATE cm_proposals SET status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?",
+                (status, now, resolved_by, proposal_id),
+            )
+
+    def get_auto_execute_due(self) -> List[Dict[str, Any]]:
+        """Get pending proposals whose auto-execute time has passed."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_proposals WHERE status = 'pending' AND auto_execute_at <= ?",
+                (now,),
+            ).fetchall()
+        results = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["actions"] = json.loads(d["actions"])
+            except (json.JSONDecodeError, TypeError):
+                d["actions"] = []
+            results.append(d)
+        return results

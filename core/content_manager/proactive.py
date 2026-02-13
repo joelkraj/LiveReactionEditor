@@ -28,30 +28,40 @@ from .classifier import _call_llm, DEFAULT_MODEL
 log = logging.getLogger(__name__)
 
 PROACTIVE_PROMPT = """You are the Content Strategist for a YouTube reaction channel operation.
+You proactively identify opportunities and issues, then PROPOSE actions.
 
-Based on the current system state, generate 1-3 proactive notifications for the creator.
-Only generate notifications if there's something genuinely worth flagging. If everything looks fine, return an empty list.
+Based on the current system state, generate 0-3 items. Each can be:
+- A notification (inform the user)
+- A proposal (suggest an action with auto-execute timeout)
 
 Return ONLY valid JSON (no markdown, no code fences):
 [
   {{
-    "title": "<short attention-grabbing title, max 60 chars>",
-    "message": "<1-2 sentence actionable message>",
+    "type": "notification|proposal",
+    "title": "<short title, max 60 chars>",
+    "message": "<1-2 sentence explanation>",
     "priority": "<low|medium|high|urgent>",
-    "action_type": "<scan|classify|schedule|upload|login|review|none>",
-    "telegram": <true if important enough for a phone notification, false otherwise>
+    "telegram": true,
+    "actions": [{{"action": "upload_now", "content_id": "abc"}}],
+    "auto_execute_minutes": 30
   }}
 ]
 
-Current state:
+Rules:
+- Only generate items if genuinely useful. Empty list is fine.
+- For proposals: include the actions array with valid action specs.
+- Use content_id / account_id from the SYSTEM STATE.
+- auto_execute_minutes: how long to wait before executing without approval (15-60).
+- For notifications: omit actions array.
+- Flag time-sensitive content (news, drama, trending) as urgent with short auto-execute (15min).
+
+Available actions: upload_now, schedule, reschedule, reassign, classify, classify_all, auto_schedule, scan, run_cycle, generate_metadata
+
+--- SYSTEM STATE ---
 {state}
 
-Recent memories:
-{memories}
-
 Time since last scan: {hours_since_scan}h
-Time since last upload: {hours_since_upload}h
-Unread notifications: {unread_count}"""
+Time since last upload: {hours_since_upload}h"""
 
 
 def check_and_notify(
@@ -60,46 +70,59 @@ def check_and_notify(
     api_token: Optional[str] = None,
     llm_model: str = DEFAULT_MODEL,
     telegram_notifier=None,
-) -> List[Dict[str, Any]]:
-    """Check system state and generate proactive notifications.
+) -> Dict[str, Any]:
+    """Check system state: generate notifications and proposals, auto-execute due proposals.
 
-    Args:
-        db: CMDatabase instance
-        workspace_path: For context
-        api_token: OpenRouter API key
-        llm_model: LLM model to use
-        telegram_notifier: Optional TelegramNotifier for phone alerts
-
-    Returns list of generated notifications.
+    Returns dict with:
+      - notifications: List of generated notifications
+      - proposals: List of new proposals created
+      - auto_executed: List of proposals that were auto-executed
     """
     if not api_token:
         api_token = os.environ.get("LRE_API__TOKEN", "")
     if not api_token:
-        return []
+        return {"notifications": [], "proposals": [], "auto_executed": []}
 
     mem = StrategyMemory(db)
 
-    # Quick rule-based checks first (no LLM needed)
+    # --- Phase 1: Auto-execute due proposals ---
+    auto_executed = _auto_execute_due(db, mem, workspace_path)
+
+    # --- Phase 2: Rule-based checks ---
     rule_notifs = _rule_based_checks(db, mem)
 
-    # LLM-based proactive check
-    llm_notifs = _llm_proactive_check(db, mem, api_token, llm_model)
+    # --- Phase 3: LLM-based proactive check ---
+    llm_items = _llm_proactive_check(db, mem, workspace_path, api_token, llm_model)
 
-    all_notifs = rule_notifs + llm_notifs
+    # Separate into notifications and proposals
+    all_notifs = rule_notifs
+    new_proposals = []
 
-    # Store and dispatch
+    for item in llm_items:
+        if item.get("type") == "proposal" and item.get("actions"):
+            # Create proposal
+            proposal_id = mem.create_proposal(
+                reasoning=f"{item.get('title', '')}: {item.get('message', '')}",
+                actions=item["actions"],
+                auto_execute_minutes=item.get("auto_execute_minutes", 30),
+            )
+            item["proposal_id"] = proposal_id
+            new_proposals.append(item)
+        else:
+            all_notifs.append(item)
+
+    # Store notifications and dispatch
     import asyncio
     for notif in all_notifs:
         notif_id = mem.add_notification(
             source="proactive",
-            title=notif["title"],
-            message=notif["message"],
+            title=notif.get("title", "Alert"),
+            message=notif.get("message", ""),
             priority=notif.get("priority", "medium"),
             action_type=notif.get("action_type", ""),
         )
         notif["id"] = notif_id
 
-        # Send to Telegram if flagged
         if notif.get("telegram") and telegram_notifier:
             try:
                 asyncio.run(telegram_notifier.send_message(
@@ -108,10 +131,59 @@ def check_and_notify(
             except Exception as e:
                 log.debug("Telegram send failed: %s", e)
 
-    if all_notifs:
-        log.info("Generated %d proactive notifications", len(all_notifs))
+    # Send proposals to Telegram
+    for prop in new_proposals:
+        if prop.get("telegram") and telegram_notifier:
+            auto_min = prop.get("auto_execute_minutes", 30)
+            actions_desc = ", ".join(a.get("action", "?") for a in prop.get("actions", []))
+            try:
+                asyncio.run(telegram_notifier.send_message(
+                    f"⚡ <b>Proposal [{prop['proposal_id']}]</b>\n"
+                    f"{prop.get('title', '')}\n"
+                    f"{prop.get('message', '')}\n\n"
+                    f"Actions: {actions_desc}\n"
+                    f"⏰ Auto-execute in {auto_min}min\n\n"
+                    f"Reply:\n"
+                    f'• "approve {prop["proposal_id"]}" to execute now\n'
+                    f'• "reject {prop["proposal_id"]}" to cancel\n'
+                    f'• Or modify with natural language',
+                ))
+            except Exception as e:
+                log.debug("Telegram proposal send failed: %s", e)
 
-    return all_notifs
+    total = len(all_notifs) + len(new_proposals) + len(auto_executed)
+    if total:
+        log.info("Proactive: %d notifications, %d proposals, %d auto-executed",
+                 len(all_notifs), len(new_proposals), len(auto_executed))
+
+    return {
+        "notifications": all_notifs,
+        "proposals": new_proposals,
+        "auto_executed": auto_executed,
+    }
+
+
+def _auto_execute_due(db, mem: StrategyMemory, workspace_path: str) -> List[Dict[str, Any]]:
+    """Execute proposals whose auto-execute time has passed."""
+    due = mem.get_auto_execute_due()
+    results = []
+
+    for proposal in due:
+        try:
+            from .strategist import _execute_actions
+            action_results = _execute_actions(db, workspace_path, proposal["actions"])
+            mem.resolve_proposal(proposal["id"], "executed", resolved_by="auto")
+            results.append({
+                "proposal_id": proposal["id"],
+                "reasoning": proposal["reasoning"],
+                "action_results": action_results,
+            })
+            log.info("Auto-executed proposal %s: %s", proposal["id"], proposal["reasoning"][:60])
+        except Exception as e:
+            log.error("Auto-execute proposal %s failed: %s", proposal["id"], e)
+            mem.resolve_proposal(proposal["id"], "failed", resolved_by="auto")
+
+    return results
 
 
 def _rule_based_checks(db, mem: StrategyMemory) -> List[Dict[str, Any]]:
@@ -168,21 +240,17 @@ def _rule_based_checks(db, mem: StrategyMemory) -> List[Dict[str, Any]]:
 
 def _llm_proactive_check(
     db, mem: StrategyMemory,
+    workspace_path: str,
     api_token: str, llm_model: str,
 ) -> List[Dict[str, Any]]:
-    """LLM-powered proactive check for nuanced insights."""
+    """LLM-powered proactive check — generates notifications and proposals."""
     all_content = db.get_all_content()
     if not all_content:
         return []
 
-    # Build compact state
-    by_status = {}
-    for item in all_content:
-        s = item.get("status", "unknown")
-        by_status[s] = by_status.get(s, 0) + 1
-
-    accounts = db.get_all_accounts()
-    acc_info = [f"{a['name']} ({a['status']})" for a in accounts]
+    # Use rich context from context.py
+    from .context import build_agent_context
+    state = build_agent_context(db, memory=mem)
 
     # Time calculations
     now = datetime.now(timezone.utc)
@@ -204,26 +272,13 @@ def _llm_proactive_check(
     else:
         hours_since_upload = 999
 
-    memories = mem.get_all_memories()
-    mem_text = "\n".join(f"[{m['type']}] {m['content']}" for m in memories[:10])
-
-    unread = mem.get_unread_notifications()
-
-    state = json.dumps({
-        "total_content": len(all_content),
-        "by_status": by_status,
-        "accounts": acc_info,
-    }, indent=2)
-
     prompt = PROACTIVE_PROMPT.format(
         state=state,
-        memories=mem_text or "(none)",
         hours_since_scan=f"{hours_since_scan:.0f}",
         hours_since_upload=f"{hours_since_upload:.0f}",
-        unread_count=len(unread),
     )
 
-    raw = _call_llm(prompt, api_token, model=llm_model, max_tokens=500)
+    raw = _call_llm(prompt, api_token, model=llm_model, max_tokens=800)
     if not raw:
         return []
 

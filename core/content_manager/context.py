@@ -68,6 +68,12 @@ def build_agent_context(
         if pending:
             sections.append(pending)
 
+    # --- Active Proposals ---
+    if memory:
+        proposals_section = _build_proposals(memory)
+        if proposals_section:
+            sections.append(proposals_section)
+
     # --- Memories ---
     if memory:
         mem_section = _build_memories(memory)
@@ -314,6 +320,25 @@ def _build_pending_content(db) -> Optional[str]:
             except (json.JSONDecodeError, TypeError):
                 pass
         lines.append(f'[{item["id"]}] "{fname}" {ctype}{cls_str}')
+
+    return "\n".join(lines)
+
+
+def _build_proposals(memory) -> Optional[str]:
+    """Include active proposals in context."""
+    try:
+        proposals = memory.get_pending_proposals()
+    except Exception:
+        return None
+
+    if not proposals:
+        return None
+
+    lines = ["=== ACTIVE PROPOSALS ==="]
+    for p in proposals:
+        actions_desc = ", ".join(a.get("action", "?") for a in p.get("actions", []))
+        auto_at = p.get("auto_execute_at", "?")[:16] if p.get("auto_execute_at") else "?"
+        lines.append(f"[{p['id']}] {p['reasoning'][:80]} | Actions: {actions_desc} | Auto-exec: {auto_at}")
 
     return "\n".join(lines)
 

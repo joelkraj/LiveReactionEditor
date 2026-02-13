@@ -512,14 +512,17 @@ class CMTelegramBot:
     async def _handle_chat(self, update, context):
         """Route free-text messages through the Content Strategist.
 
-        Calls strategist.chat() directly (not via subprocess) so:
-          - Messages are tagged as source='telegram'
-          - Actions execute in-process with proper error reporting
-          - No subprocess overhead
+        Handles proposal approvals/rejections first, then routes to strategist.
         """
         if not self._auth(update): return
         text = update.message.text.strip()
         if not text:
+            return
+
+        # Check for proposal approve/reject
+        text_lower = text.lower()
+        if text_lower.startswith("approve ") or text_lower.startswith("reject "):
+            await self._handle_proposal_reply(update, text)
             return
 
         await update.message.reply_text("🧠 Thinking...")
@@ -550,6 +553,48 @@ class CMTelegramBot:
         except Exception as e:
             log.error("Strategist chat from Telegram failed: %s", e)
             await update.message.reply_text(f"⚠️ Strategist error: {str(e)[:200]}")
+
+    async def _handle_proposal_reply(self, update, text: str):
+        """Handle 'approve <id>' or 'reject <id>' proposal replies."""
+        parts = text.strip().split(None, 1)
+        if len(parts) < 2:
+            await update.message.reply_text("Usage: approve <proposal_id> or reject <proposal_id>")
+            return
+
+        action_word = parts[0].lower()
+        proposal_id = parts[1].strip()
+
+        try:
+            from core.content_manager.memory import StrategyMemory
+            db = self._get_db()
+            mem = StrategyMemory(db)
+            proposal = mem.get_proposal(proposal_id)
+
+            if not proposal:
+                await update.message.reply_text(f"❌ Proposal {proposal_id} not found")
+                return
+            if proposal["status"] != "pending":
+                await update.message.reply_text(f"⚠️ Proposal {proposal_id} already {proposal['status']}")
+                return
+
+            if action_word == "approve":
+                # Execute the proposal's actions
+                from core.content_manager.strategist import _execute_actions, _format_action_results
+                await update.message.reply_text(f"⚡ Executing proposal {proposal_id}...")
+                action_results = _execute_actions(db, self.workspace_path, proposal["actions"])
+                mem.resolve_proposal(proposal_id, "approved", resolved_by="telegram")
+
+                results_text = _format_action_results(action_results)
+                await update.message.reply_text(
+                    f"✅ Proposal {proposal_id} approved and executed.\n{results_text}"
+                )
+            elif action_word == "reject":
+                mem.resolve_proposal(proposal_id, "rejected", resolved_by="telegram")
+                await update.message.reply_text(f"🚫 Proposal {proposal_id} rejected.")
+
+        except Exception as e:
+            log.error("Proposal handling failed: %s", e)
+            await update.message.reply_text(f"⚠️ Error: {str(e)[:200]}")
 
 
 # ---------------------------------------------------------------------------

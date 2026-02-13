@@ -556,14 +556,62 @@ python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\Conten
 ---
 
 ## Phase C: Proactive Proposals with Auto-Execute
-*(Tests will be added when Phase C is implemented)*
 
-- [ ] Agent proactively proposes actions (e.g., "scheduling time-sensitive video for 4pm")
-- [ ] Proposals sent via Telegram with reasoning
-- [ ] User can approve/reject/modify proposals via reply
-- [ ] Auto-execute fires after timeout if no response
-- [ ] Proposal state visible in agent context on next call
-- [ ] Active proposals show in strategist panel
+The proactive system now generates **proposals** (actions with auto-execute timeout) in addition to notifications. Proposals are stored in `cm_proposals` table and shown in agent context.
+
+### C1. Proposal Generation
+
+**Test: Run proactive check**
+```bash
+python cm_api.py proactive_check --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+```
+- [ ] Returns JSON with `notifications`, `proposals`, and `auto_executed` keys
+- [ ] If content needs scheduling: LLM may generate a proposal with `schedule` action
+- [ ] If time-sensitive content detected: proposal has short `auto_execute_minutes` (15min)
+
+### C2. Proposal State in Context
+
+**Test: Active proposals show in agent context**
+```bash
+python -c "from core.content_manager.db import CMDatabase; from core.content_manager.memory import StrategyMemory; from core.content_manager.context import build_agent_context; db = CMDatabase('C:/Users/Yeyian PC/Videos/ContentBot/lre.db'); mem = StrategyMemory(db); mem.create_proposal('Test proposal', [{'action': 'scan'}], 30); print(build_agent_context(db, memory=mem))"
+```
+- [ ] Output includes `=== ACTIVE PROPOSALS ===` section
+- [ ] Proposal shows ID, reasoning, actions, auto-execute time
+
+### C3. Telegram Proposal Approval
+
+**Prerequisite:** Start bot and have a pending proposal.
+
+**Test: Approve a proposal**
+1. Send `approve <proposal_id>` to the bot
+2. - [ ] Bot replies "⚡ Executing proposal..."
+3. - [ ] Actions execute and results are shown (✅/❌)
+4. - [ ] Proposal status changes to "approved"
+
+**Test: Reject a proposal**
+1. Send `reject <proposal_id>` to the bot
+2. - [ ] Bot replies "🚫 Proposal rejected."
+3. - [ ] Proposal status changes to "rejected"
+
+**Test: Already-resolved proposal**
+1. Try to approve an already-approved proposal
+2. - [ ] Bot replies "⚠️ Proposal already approved"
+
+### C4. Auto-Execute
+
+**Test: Proposals auto-execute after timeout**
+1. Create a proposal with `auto_execute_minutes=1` (1 minute for testing)
+2. Wait 1+ minute, then run proactive check again
+3. - [ ] `auto_executed` list contains the expired proposal
+4. - [ ] Proposal status is "executed", resolved_by is "auto"
+5. - [ ] Actions were actually executed
+
+### C5. Telegram Proposal Notification
+
+**Test: Proposals sent to Telegram (when bot is running + proactive check fires)**
+- [ ] Telegram receives message with ⚡ Proposal header
+- [ ] Shows proposal ID, reasoning, actions, auto-execute countdown
+- [ ] Shows reply instructions: "approve <id>" / "reject <id>"
 
 ---
 
