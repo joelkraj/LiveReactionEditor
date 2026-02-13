@@ -349,6 +349,36 @@ def cmd_run_cycle(workspace_path: str):
     })
 
 
+def cmd_scrape_analytics(workspace_path: str):
+    """Run analytics scrape for all connected accounts."""
+    import asyncio
+    from core.content_manager.analytics import run_analytics_scrape
+
+    db = _get_db(workspace_path)
+    result = asyncio.run(run_analytics_scrape(db, workspace_path))
+
+    _emit({
+        "success": True,
+        "command": "scrape_analytics",
+        **result,
+    })
+
+
+def cmd_get_insights(workspace_path: str):
+    """Generate AI insights from current analytics data."""
+    from core.content_manager.insights import generate_insights
+
+    db = _get_db(workspace_path)
+    insights = generate_insights(db)
+
+    _emit({
+        "success": True,
+        "command": "get_insights",
+        "count": len(insights),
+        "insights": insights,
+    })
+
+
 def cmd_stats(workspace_path: str):
     """Get inventory statistics."""
     db = _get_db(workspace_path)
@@ -397,6 +427,7 @@ def main():
             "list_accounts", "add_account", "delete_account", "stats",
             "classify", "classify_all", "generate_metadata",
             "schedule", "auto_schedule", "run_cycle",
+            "scrape_analytics", "get_insights",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -487,6 +518,12 @@ def main():
 
     elif args.command == "run_cycle":
         cmd_run_cycle(args.workspace_path)
+
+    elif args.command == "scrape_analytics":
+        cmd_scrape_analytics(args.workspace_path)
+
+    elif args.command == "get_insights":
+        cmd_get_insights(args.workspace_path)
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
