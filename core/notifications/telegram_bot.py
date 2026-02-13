@@ -206,6 +206,9 @@ class TelegramBot(TelegramNotifier):
 
     Extends TelegramNotifier with polling for incoming messages and
     command dispatch. Runs as a long-lived async task.
+
+    Free-text messages (not commands, not intervention replies) are routed
+    through the Content Strategist for NL understanding and action execution.
     """
 
     def __init__(
@@ -213,9 +216,11 @@ class TelegramBot(TelegramNotifier):
         bot_token: Optional[str] = None,
         chat_id: Optional[str] = None,
         db=None,
+        workspace_path: str = "",
     ):
         super().__init__(bot_token, chat_id)
         self.db = db
+        self._workspace_path = workspace_path
         self._handlers: Dict[str, Callable] = {}
         self._pending_reply: Optional[Dict[str, Any]] = None
         self._register_default_handlers()
@@ -302,7 +307,12 @@ class TelegramBot(TelegramNotifier):
         await update.message.reply_text(result, parse_mode="HTML")
 
     async def _handle_text_reply(self, update, context):
-        """Handle plain text replies — used for CAPTCHA/2FA codes."""
+        """Handle plain text replies.
+
+        Priority:
+          1. Pending intervention (CAPTCHA/2FA/login) — handle codes
+          2. Otherwise — route to Content Strategist for NL understanding
+        """
         text = update.message.text.strip()
 
         if self._pending_reply:
@@ -317,7 +327,6 @@ class TelegramBot(TelegramNotifier):
                     f"✅ Code received: <code>{text}</code>\nResuming job {job_id}...",
                     parse_mode="HTML",
                 )
-                # The upload worker will pick this up
                 if self.db:
                     self.db.update_upload_job(job_id, status="queued", error_message="")
             elif reason == "needs_login":
@@ -329,10 +338,8 @@ class TelegramBot(TelegramNotifier):
                 else:
                     await update.message.reply_text("Reply DONE when you've logged in.")
         else:
-            await update.message.reply_text(
-                "💡 Use /help to see available commands.",
-                parse_mode="HTML",
-            )
+            # Route to Content Strategist
+            await self._route_to_strategist(update, text)
 
     def set_pending_reply(self, reason: str, job_id: str):
         """Set a pending reply expectation (called by the upload worker)."""
@@ -415,16 +422,68 @@ class TelegramBot(TelegramNotifier):
     async def _cmd_resume(self) -> str:
         return "▶️ Resume command received. Upload worker will restart."
 
+    async def _route_to_strategist(self, update, text: str):
+        """Route free-text message to the Content Strategist."""
+        if not self.db or not self._workspace_path:
+            await update.message.reply_text(
+                "⚠️ Strategist not available (no workspace configured).",
+                parse_mode="HTML",
+            )
+            return
+
+        # Show typing indicator
+        try:
+            await update.message.chat.send_action("typing")
+        except Exception:
+            pass
+
+        try:
+            from core.content_manager.strategist import chat
+            result = chat(
+                self.db, text,
+                workspace_path=self._workspace_path,
+                source="telegram",
+            )
+            response = result.get("response", "No response")
+
+            # Telegram has a 4096 char limit
+            if len(response) > 4000:
+                # Split into chunks
+                for i in range(0, len(response), 4000):
+                    chunk = response[i:i + 4000]
+                    await update.message.reply_text(chunk)
+            else:
+                await update.message.reply_text(response)
+
+            # Log actions if any
+            actions = result.get("actions_executed", [])
+            if actions:
+                log.info("Telegram strategist executed %d actions", len(actions))
+
+        except Exception as e:
+            log.error("Strategist call from Telegram failed: %s", e)
+            await update.message.reply_text(
+                f"⚠️ Strategist error: {str(e)[:200]}",
+            )
+
     async def _cmd_help(self) -> str:
         return (
             "🤖 <b>Content Manager Bot</b>\n"
-            "{'─' * 25}\n"
+            f"{'─' * 25}\n"
             "/status — System status\n"
             "/queue — Upload queue\n"
             "/accounts — Account health\n"
             "/pause — Pause uploads\n"
             "/resume — Resume uploads\n"
             "/help — This message\n"
+            "\n"
+            "<b>💬 Natural Language</b>\n"
+            "Send any message to chat with the AI Strategist.\n"
+            "Examples:\n"
+            '• "Upload the Trump video now on Main"\n'
+            '• "Schedule 4 shorts on Channel B by end of day"\n'
+            '• "What topics perform best?"\n'
+            '• "Scan for new content and classify everything"\n'
             "\n"
             "Reply with a code when prompted for CAPTCHA/2FA.\n"
             "Reply DONE after manual login."

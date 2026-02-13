@@ -494,13 +494,64 @@ If one action in a multi-action block fails, earlier successful actions are NOT 
 ---
 
 ## Phase B: Telegram → Strategist Bridge
-*(Tests will be added when Phase B is implemented)*
 
-- [ ] Free-text Telegram messages route to strategist (not "Use /help")
-- [ ] `/chat <message>` command works
-- [ ] Action execution works from Telegram
-- [ ] Telegram messages appear in strategist panel chat history with 📱 badge
-- [ ] CAPTCHA/2FA/login replies still work as before
+Free-text Telegram messages now route through the Content Strategist for NL understanding and action execution. Messages are tagged `source="telegram"` in chat history.
+
+### B1. NL Chat via Telegram
+
+**Prerequisite:** Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, start bot:
+```bash
+python telegram_bot_api.py start --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+```
+
+**Test: Free-text routes to strategist**
+1. Send any message like "What's my status?" to the bot
+2. - [ ] Bot replies "🧠 Thinking..." then sends strategist response
+3. - [ ] Response includes rich context data (channel names, content counts)
+4. - [ ] NOT "Use /help to see available commands"
+
+**Test: Action execution from Telegram**
+1. Send "Scan for new content" to the bot
+2. - [ ] Bot executes scan action
+3. - [ ] Response includes `--- Action Results ---` with ✅ scan result
+
+**Test: Multi-action from Telegram**
+1. Send "Classify everything and auto-schedule"
+2. - [ ] Both `classify_all` and `auto_schedule` actions execute
+3. - [ ] Each action shows individual ✅/❌ result
+
+### B2. Source Tracking
+
+**Test: Telegram messages tagged correctly**
+```bash
+# After sending messages via Telegram, check history:
+python cm_api.py chat_history --workspace-path "C:\Users\Yeyian PC\Videos\ContentBot"
+```
+- [ ] Telegram messages show `source: "telegram"`
+- [ ] Panel messages show `source: "panel"`
+- [ ] Both appear in the same unified chat history
+
+### B3. Intervention Replies Still Work
+
+**Test: CAPTCHA/2FA codes not intercepted by strategist**
+1. If a pending CAPTCHA reply is set (upload job needs intervention)
+2. Send a code like "123456" to the bot
+3. - [ ] Code is handled by intervention logic, NOT sent to strategist
+4. - [ ] Job status updates to "queued"
+
+### B4. Help Command Updated
+
+**Test: /help shows NL chat info**
+1. Send `/help` to the bot
+2. - [ ] Help text includes "� Natural Language" section
+3. - [ ] Shows example NL commands ("Upload the Trump video now on Main")
+
+### B5. Long Responses
+
+**Test: Responses >4000 chars split correctly**
+1. Send a complex question that generates a long response
+2. - [ ] Response arrives as multiple messages if >4000 chars
+3. - [ ] No truncation or data loss
 
 ---
 

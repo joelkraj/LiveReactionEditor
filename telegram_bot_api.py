@@ -503,23 +503,53 @@ class CMTelegramBot:
 
     # --- Strategist chat (free text) ---
 
+    def _get_db(self):
+        """Lazy-load a CMDatabase for direct calls."""
+        from core.content_manager.db import CMDatabase
+        db_path = str(Path(self.workspace_path) / "lre.db")
+        return CMDatabase(db_path)
+
     async def _handle_chat(self, update, context):
+        """Route free-text messages through the Content Strategist.
+
+        Calls strategist.chat() directly (not via subprocess) so:
+          - Messages are tagged as source='telegram'
+          - Actions execute in-process with proper error reporting
+          - No subprocess overhead
+        """
         if not self._auth(update): return
         text = update.message.text.strip()
         if not text:
             return
 
         await update.message.reply_text("🧠 Thinking...")
-        result = _run_cm(self.workspace_path, "chat", ["--message", text])
 
-        if result.get("success"):
-            reply = result.get("reply", "No response")
-            # Telegram has a 4096 char limit
+        try:
+            from core.content_manager.strategist import chat
+            db = self._get_db()
+            result = chat(
+                db, text,
+                workspace_path=self.workspace_path,
+                source="telegram",
+            )
+            reply = result.get("response", "No response")
+
+            # Telegram has a 4096 char limit — split if needed
             if len(reply) > 4000:
-                reply = reply[:4000] + "..."
-            await update.message.reply_text(reply)
-        else:
-            await update.message.reply_text(f"❌ {result.get('error', 'Chat failed')}")
+                for i in range(0, len(reply), 4000):
+                    chunk = reply[i:i + 4000]
+                    await update.message.reply_text(chunk)
+            else:
+                await update.message.reply_text(reply)
+
+            # Log actions
+            actions = result.get("actions_executed", [])
+            if actions:
+                log.info("Telegram strategist executed %d actions", len(actions))
+
+        except Exception as e:
+            log.error("Strategist chat from Telegram failed: %s", e)
+            await update.message.reply_text(f"⚠️ Strategist error: {str(e)[:200]}")
 
 
 # ---------------------------------------------------------------------------
