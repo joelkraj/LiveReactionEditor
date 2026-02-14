@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useContentManagerStore, type CMSubView, type CMContent, type CMAccount } from "../stores/contentManagerStore";
+import { useContentManagerStore, type CMSubView, type CMContent, type CMAccount, type ResearchCandidate } from "../stores/contentManagerStore";
 
 const SUB_VIEWS: { id: CMSubView; label: string; icon: string }[] = [
   { id: "operations", label: "Operations", icon: "⚡" },
@@ -9,6 +9,8 @@ const SUB_VIEWS: { id: CMSubView; label: string; icon: string }[] = [
   { id: "upload_queue", label: "Upload Queue", icon: "📤" },
   { id: "analytics", label: "Analytics", icon: "📊" },
   { id: "accounts", label: "Accounts", icon: "📺" },
+  { id: "research", label: "Research", icon: "🔬" },
+  { id: "swipe_file", label: "Swipe File", icon: "📱" },
 ];
 
 const STATUS_COLORS: Record<string, string> = {
@@ -18,6 +20,12 @@ const STATUS_COLORS: Record<string, string> = {
   uploading: "#8b5cf6",
   uploaded: "#10b981",
   failed: "#ef4444",
+};
+
+const CAND_STATUS_COLORS: Record<string, string> = {
+  new: "#6b7280", discovered: "#6b7280", briefed: "#3b82f6", approved: "#10b981",
+  queued: "#8b5cf6", swipe_file_ready: "#f59e0b",
+  recorded: "#ec4899", sliced: "#14b8a6", rejected: "#ef4444",
 };
 
 const STATUS_EMOJI: Record<string, string> = {
@@ -78,6 +86,8 @@ export default function ContentManagerView() {
         {store.activeSubView === "analytics" && <AnalyticsView />}
         {store.activeSubView === "accounts" && <AccountsView />}
         {store.activeSubView === "strategist" && <StrategistView />}
+        {store.activeSubView === "research" && <ResearchView />}
+        {store.activeSubView === "swipe_file" && <SwipeFileView />}
       </div>
     </div>
   );
@@ -1449,6 +1459,648 @@ function StrategistView() {
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Research View
+// ---------------------------------------------------------------------------
+
+function ResearchView() {
+  const {
+    researchCandidates, researchRuns, researchSessions, researchLoading,
+    loadResearchCandidates, loadResearchRuns, loadResearchSessions, runResearch,
+    generateBriefs, accounts,
+    researchRecording, researchMarkerPath, researchSessionId,
+    researchQueueCount, researchQueueFile,
+    buildResearchQueue,
+    startResearchRecording, stopResearchRecording,
+  } = useContentManagerStore();
+
+  const [modeFilter, setModeFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showRunForm, setShowRunForm] = useState(false);
+  const [runMode, setRunMode] = useState("longform");
+  const [runQueries, setRunQueries] = useState("");
+  const [runAccountId, setRunAccountId] = useState("");
+  const [recSessionType, setRecSessionType] = useState("research_longform");
+
+  useEffect(() => {
+    loadResearchCandidates(WORKSPACE);
+    loadResearchRuns(WORKSPACE);
+    loadResearchSessions(WORKSPACE);
+  }, []);
+
+  const filtered = researchCandidates.filter((c) => {
+    if (modeFilter !== "all" && c.mode !== modeFilter) return false;
+    if (statusFilter !== "all" && c.status !== statusFilter) return false;
+    return true;
+  });
+
+  const statusCounts: Record<string, number> = {};
+  for (const c of researchCandidates) {
+    statusCounts[c.status] = (statusCounts[c.status] || 0) + 1;
+  }
+
+  const handleRunResearch = async () => {
+    if (!runQueries.trim()) return;
+    await runResearch(WORKSPACE, runMode, runQueries, runAccountId || undefined);
+    setShowRunForm(false);
+    setRunQueries("");
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+      {/* Stats row */}
+      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+        {Object.entries(statusCounts).map(([status, count]) => (
+          <div key={status} style={{
+            padding: "0.35rem 0.75rem", borderRadius: "6px",
+            background: (CAND_STATUS_COLORS[status] || "#555") + "18",
+            border: `1px solid ${(CAND_STATUS_COLORS[status] || "#555")}44`,
+            fontSize: "0.8rem", cursor: "pointer",
+            fontWeight: statusFilter === status ? 700 : 400,
+            color: CAND_STATUS_COLORS[status] || "#888",
+          }} onClick={() => setStatusFilter(statusFilter === status ? "all" : status)}>
+            {count} {status}
+          </div>
+        ))}
+      </div>
+
+      {/* Session Recording Panel */}
+      <div style={{
+        padding: "0.75rem 1rem", borderRadius: "8px",
+        background: researchRecording ? "#10b98118" : "var(--card-bg, #1e1e2e)",
+        border: `1px solid ${researchRecording ? "#10b981" : "var(--border-color, #333)"}`,
+        display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap",
+      }}>
+        <span style={{ fontSize: "1.25rem" }}>{researchRecording ? "🔴" : "⏺"}</span>
+        <div style={{ flex: 1, minWidth: "150px" }}>
+          <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+            {researchRecording ? "Recording Session Active" : "Session Recording"}
+          </div>
+          <div style={{ fontSize: "0.72rem", color: "var(--text-secondary)" }}>
+            {researchRecording
+              ? `Hotkeys: 1=start, 2=end, 3=skip, r=rec offset, s=stop`
+              : "Start OBS first, then begin hotkey logger"}
+          </div>
+          {researchQueueCount > 0 && (
+            <div style={{ fontSize: "0.65rem", color: "#a78bfa", marginTop: "2px" }}>
+              Queue: {researchQueueCount} candidates
+            </div>
+          )}
+          {researchQueueFile && (
+            <div style={{ fontSize: "0.62rem", color: "var(--text-secondary)" }}>
+              Queue file: {researchQueueFile.split(/[/\\]/).pop()}
+            </div>
+          )}
+          {researchSessionId && (
+            <div style={{ fontSize: "0.62rem", color: "var(--text-secondary)" }}>
+              Session: {researchSessionId}
+            </div>
+          )}
+          {researchMarkerPath && (
+            <div style={{ fontSize: "0.65rem", color: "#10b981", marginTop: "2px" }}>
+              Markers: {researchMarkerPath.split(/[/\\]/).pop()}
+            </div>
+          )}
+        </div>
+        {!researchRecording && (
+          <select value={recSessionType} onChange={(e) => setRecSessionType(e.target.value)} style={{
+            ...inputStyle, fontSize: "0.8rem", padding: "0.35rem 0.6rem",
+          }}>
+            <option value="research_longform">Longform</option>
+            <option value="research_shorts">Shorts</option>
+          </select>
+        )}
+        {!researchRecording && (
+          <ActionButton
+            label="Build Queue"
+            icon="🧱"
+            onClick={() => buildResearchQueue(WORKSPACE, recSessionType, 100)}
+            disabled={researchLoading}
+          />
+        )}
+        {researchRecording ? (
+          <ActionButton label="Stop Recording" icon="⏹" onClick={() => stopResearchRecording(WORKSPACE)} />
+        ) : (
+          <ActionButton
+            label="Start Recording"
+            icon="🎙️"
+            onClick={() => startResearchRecording(WORKSPACE, recSessionType, researchQueueFile || undefined)}
+            accent
+          />
+        )}
+      </div>
+
+      {/* Action bar */}
+      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+        <ActionButton label="Run Research" icon="🔬" onClick={() => setShowRunForm(!showRunForm)} accent />
+        <ActionButton label="Generate Briefs" icon="📝" onClick={() => generateBriefs(WORKSPACE)} disabled={researchLoading} />
+        <ActionButton label="Refresh" icon="🔄" onClick={() => loadResearchCandidates(WORKSPACE)} disabled={researchLoading} />
+        <div style={{ flex: 1 }} />
+        <select value={modeFilter} onChange={(e) => setModeFilter(e.target.value)} style={{
+          ...inputStyle, fontSize: "0.8rem", padding: "0.35rem 0.6rem",
+        }}>
+          <option value="all">All modes</option>
+          <option value="longform">Longform</option>
+          <option value="shorts">Shorts</option>
+        </select>
+        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{
+          ...inputStyle, fontSize: "0.8rem", padding: "0.35rem 0.6rem",
+        }}>
+          <option value="all">All statuses ({researchCandidates.length})</option>
+          <option value="discovered">Discovered</option>
+          <option value="new">New (legacy)</option>
+          <option value="briefed">Briefed</option>
+          <option value="approved">Approved</option>
+          <option value="queued">Queued</option>
+          <option value="swipe_file_ready">Swipe File Ready</option>
+          <option value="recorded">Recorded</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </div>
+
+      {/* Run Research Form */}
+      {showRunForm && (
+        <div style={{
+          padding: "1rem", borderRadius: "8px",
+          background: "var(--card-bg, #1e1e2e)", border: "1px solid var(--accent-color, #3b82f6)",
+          display: "flex", flexDirection: "column", gap: "0.5rem",
+        }}>
+          <strong style={{ fontSize: "0.9rem" }}>Run Research Pipeline</strong>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <select value={runMode} onChange={(e) => setRunMode(e.target.value)} style={inputStyle}>
+              <option value="longform">Longform</option>
+              <option value="shorts">Shorts</option>
+            </select>
+            <input
+              type="text" value={runQueries}
+              onChange={(e) => setRunQueries(e.target.value)}
+              placeholder="Search queries (comma-separated)"
+              style={{ ...inputStyle, flex: 1, minWidth: "250px" }}
+            />
+            <select value={runAccountId} onChange={(e) => setRunAccountId(e.target.value)} style={inputStyle}>
+              <option value="">Any channel</option>
+              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+            <ActionButton label="Run" icon="▶️" onClick={handleRunResearch} accent disabled={researchLoading || !runQueries.trim()} />
+          </div>
+        </div>
+      )}
+
+      {/* Recent runs */}
+      {researchRuns.length > 0 && (
+        <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)", display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+          {researchRuns.slice(0, 5).map((r) => (
+            <span key={r.id} style={{ padding: "2px 8px", borderRadius: "4px", background: "var(--bg-color, #111)" }}>
+              {r.mode} · {r.total_new} new · {new Date(r.created_at).toLocaleDateString()}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {researchSessions.length > 0 && (
+        <div style={{ fontSize: "0.75rem", color: "var(--text-secondary)", display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+          {researchSessions.slice(0, 5).map((s) => (
+            <span key={s.id} style={{ padding: "2px 8px", borderRadius: "4px", background: "var(--bg-color, #111)" }}>
+              {s.session_type.replace("research_", "")} · {s.kept_count || 0} kept · {s.skipped_count || 0} skipped · {s.status}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Candidate table */}
+      <div style={{ overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.82rem" }}>
+          <thead>
+            <tr style={{ borderBottom: "2px solid var(--border-color, #333)", textAlign: "left" }}>
+              <th style={thStyle}>Status</th>
+              <th style={thStyle}>Title</th>
+              <th style={thStyle}>Channel</th>
+              <th style={thStyle}>Views</th>
+              <th style={thStyle}>Outlier</th>
+              <th style={thStyle}>Mode</th>
+              <th style={{ ...thStyle, width: "160px" }}>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((cand) => (
+              <CandidateRow key={cand.id} cand={cand} expanded={expandedId === cand.id}
+                onToggle={() => setExpandedId(expandedId === cand.id ? null : cand.id)} />
+            ))}
+            {filtered.length === 0 && (
+              <tr>
+                <td colSpan={7} style={{ padding: "2rem", textAlign: "center", color: "var(--text-secondary)" }}>
+                  {researchCandidates.length === 0
+                    ? "No research candidates yet. Run a research pipeline to discover videos."
+                    : "No candidates match the current filters."}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {researchLoading && (
+        <div style={{ textAlign: "center", color: "var(--text-secondary)", padding: "0.5rem" }}>Loading...</div>
+      )}
+    </div>
+  );
+}
+
+function CandidateRow({ cand, expanded, onToggle }: { cand: ResearchCandidate; expanded: boolean; onToggle: () => void }) {
+  const { approveCandidate, rejectCandidate, queueCandidate } = useContentManagerStore();
+
+  const views = cand.source_views >= 1_000_000
+    ? (cand.source_views / 1_000_000).toFixed(1) + "M"
+    : cand.source_views >= 1_000
+    ? (cand.source_views / 1_000).toFixed(1) + "K"
+    : String(cand.source_views);
+
+  const outlierColor = cand.outlier_multiplier >= 10 ? "#10b981" : cand.outlier_multiplier >= 5 ? "#f59e0b" : "#6b7280";
+
+  const canApprove = ["new", "discovered", "briefed"].includes(cand.status);
+  const canReject = ["new", "discovered", "briefed", "approved"].includes(cand.status);
+  const canQueue = cand.status === "approved";
+  const queueStatus = cand.mode === "shorts" ? "swipe_file_ready" : "queued";
+  const queueLabel = cand.mode === "shorts" ? "Queue SF" : "Queue";
+
+  return (
+    <>
+      <tr onClick={onToggle} style={{ cursor: "pointer" }}>
+        <td style={tdStyle}>
+          <span style={{
+            display: "inline-block", padding: "2px 8px", borderRadius: "4px",
+            fontSize: "0.72rem", fontWeight: 600,
+            background: (CAND_STATUS_COLORS[cand.status] || "#555") + "22",
+            color: CAND_STATUS_COLORS[cand.status] || "#888",
+          }}>
+            {cand.status}
+          </span>
+        </td>
+        <td style={{ ...tdStyle, maxWidth: "280px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {cand.source_title || "(untitled)"}
+        </td>
+        <td style={{ ...tdStyle, maxWidth: "120px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-secondary)" }}>
+          {cand.source_channel}
+        </td>
+        <td style={tdStyle}>{views}</td>
+        <td style={tdStyle}>
+          <span style={{ color: outlierColor, fontWeight: 600 }}>
+            {cand.outlier_multiplier.toFixed(1)}x
+          </span>
+        </td>
+        <td style={tdStyle}>
+          <span style={{ fontSize: "0.75rem" }}>{cand.mode === "longform" ? "🎬" : "📱"} {cand.mode}</span>
+        </td>
+        <td style={tdStyle} onClick={(e) => e.stopPropagation()}>
+          <div style={{ display: "flex", gap: "3px" }}>
+            {canApprove && (
+              <button onClick={() => approveCandidate(WORKSPACE, cand.id)}
+                style={{ background: "#10b98122", color: "#10b981", border: "1px solid #10b98144", borderRadius: "4px", padding: "2px 8px", cursor: "pointer", fontSize: "0.7rem", fontWeight: 600 }}
+              >Approve</button>
+            )}
+            {canQueue && (
+              <button onClick={() => queueCandidate(WORKSPACE, cand.id, queueStatus)}
+                style={{ background: "#8b5cf622", color: "#8b5cf6", border: "1px solid #8b5cf644", borderRadius: "4px", padding: "2px 8px", cursor: "pointer", fontSize: "0.7rem", fontWeight: 600 }}
+              >{queueLabel}</button>
+            )}
+            {canReject && (
+              <button onClick={() => rejectCandidate(WORKSPACE, cand.id)}
+                style={{ background: "#ef444422", color: "#ef4444", border: "1px solid #ef444444", borderRadius: "4px", padding: "2px 8px", cursor: "pointer", fontSize: "0.7rem", fontWeight: 600 }}
+              >Reject</button>
+            )}
+            {cand.source_url && (
+              <button onClick={() => window.open(cand.source_url, "_blank")}
+                style={{ background: "none", border: "1px solid #555", color: "#aaa", borderRadius: "4px", padding: "2px 6px", cursor: "pointer", fontSize: "0.7rem" }}
+                title="Open source video"
+              >🔗</button>
+            )}
+          </div>
+        </td>
+      </tr>
+      {expanded && (
+        <tr>
+          <td colSpan={7} style={{ padding: 0, border: "none" }}>
+            <CandidateBriefPanel cand={cand} />
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+function CandidateBriefPanel({ cand }: { cand: ResearchCandidate }) {
+  const brief = cand.gemini_brief;
+  const labelStyle: React.CSSProperties = { fontSize: "0.7rem", color: "var(--text-secondary, #888)", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "2px" };
+  const valStyle: React.CSSProperties = { fontSize: "0.85rem", color: "var(--text-primary, #e0e0e0)" };
+  const cardStyle: React.CSSProperties = { padding: "0.6rem", borderRadius: "6px", background: "var(--bg-color, #111)", border: "1px solid var(--border-color, #333)" };
+
+  const durationMin = Math.round((cand.source_duration_seconds || 0) / 60);
+
+  return (
+    <div style={{ padding: "0.75rem 1rem 1rem 2.5rem", background: "var(--card-bg, #1a1a2e)", borderBottom: "2px solid var(--border-color, #333)" }}>
+      <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap" }}>
+        {/* Brief section */}
+        <div style={{ flex: 2, minWidth: "280px", display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+          <strong style={{ fontSize: "0.9rem" }}>Reaction Brief</strong>
+          {brief ? (
+            <>
+              {brief.reaction_angle && (
+                <div style={cardStyle}>
+                  <div style={labelStyle}>Reaction Angle</div>
+                  <div style={valStyle}>{brief.reaction_angle}</div>
+                </div>
+              )}
+              {brief.talking_points && (
+                <div style={cardStyle}>
+                  <div style={labelStyle}>Talking Points</div>
+                  <div style={{ ...valStyle, fontSize: "0.8rem", whiteSpace: "pre-wrap" }}>
+                    {Array.isArray(brief.talking_points) ? brief.talking_points.map((p: string, i: number) => (
+                      <div key={i} style={{ marginBottom: "4px" }}>• {p}</div>
+                    )) : String(brief.talking_points)}
+                  </div>
+                </div>
+              )}
+              {brief.tags && (
+                <div style={cardStyle}>
+                  <div style={labelStyle}>Tags</div>
+                  <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                    {(Array.isArray(brief.tags) ? brief.tags : []).map((t: string, i: number) => (
+                      <span key={i} style={{ padding: "1px 6px", borderRadius: "3px", fontSize: "0.7rem", background: "#8b5cf622", color: "#a78bfa" }}>{t}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {brief.why_react && (
+                <div style={cardStyle}>
+                  <div style={labelStyle}>Why React</div>
+                  <div style={{ ...valStyle, fontSize: "0.8rem" }}>{brief.why_react}</div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ ...cardStyle, color: "var(--text-secondary)", fontStyle: "italic" }}>
+              No brief generated yet. Click "Generate Briefs" to create reaction angles.
+            </div>
+          )}
+        </div>
+
+        {/* Info section */}
+        <div style={{ flex: 1, minWidth: "180px", display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+          <strong style={{ fontSize: "0.9rem" }}>Source Info</strong>
+          <div style={{ ...cardStyle, display: "flex", flexDirection: "column", gap: "4px", fontSize: "0.8rem" }}>
+            <div><span style={{ color: "var(--text-secondary)" }}>Platform:</span> {cand.platform}</div>
+            <div><span style={{ color: "var(--text-secondary)" }}>Channel:</span> {cand.source_channel}</div>
+            <div><span style={{ color: "var(--text-secondary)" }}>Duration:</span> {durationMin}min</div>
+            <div><span style={{ color: "var(--text-secondary)" }}>Views:</span> {cand.source_views.toLocaleString()}</div>
+            <div><span style={{ color: "var(--text-secondary)" }}>Outlier:</span> <span style={{ color: cand.outlier_multiplier >= 10 ? "#10b981" : "#f59e0b", fontWeight: 600 }}>{cand.outlier_multiplier.toFixed(1)}x</span></div>
+            {cand.goldilocks_score != null && (
+              <div><span style={{ color: "var(--text-secondary)" }}>Goldilocks:</span> {cand.goldilocks_score.toFixed(1)}</div>
+            )}
+            <div><span style={{ color: "var(--text-secondary)" }}>ID:</span> <code style={{ fontSize: "0.7rem" }}>{cand.id}</code></div>
+            {cand.source_url && (
+              <a href={cand.source_url} target="_blank" rel="noopener noreferrer"
+                style={{ color: "var(--accent-color, #3b82f6)", fontSize: "0.75rem", marginTop: "4px" }}>
+                Open source video →
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Swipe File View — Shorts candidate browser with embedded players
+// ---------------------------------------------------------------------------
+
+function getEmbedUrl(sourceUrl: string): string | null {
+  if (!sourceUrl) return null;
+  // YouTube Shorts / regular YouTube
+  const ytMatch = sourceUrl.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/))([a-zA-Z0-9_-]{11})/);
+  if (ytMatch) return `https://www.youtube.com/embed/${ytMatch[1]}?autoplay=0&rel=0`;
+  // TikTok
+  const ttMatch = sourceUrl.match(/tiktok\.com\/@[^/]+\/video\/(\d+)/);
+  if (ttMatch) return `https://www.tiktok.com/embed/v2/${ttMatch[1]}`;
+  // Instagram Reels
+  const igMatch = sourceUrl.match(/instagram\.com\/(?:reel|p)\/([a-zA-Z0-9_-]+)/);
+  if (igMatch) return `https://www.instagram.com/p/${igMatch[1]}/embed`;
+  return null;
+}
+
+function SwipeFileView() {
+  const {
+    researchCandidates, researchLoading,
+    loadResearchCandidates,
+    approveCandidate, rejectCandidate, queueCandidate,
+  } = useContentManagerStore();
+
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+
+  useEffect(() => {
+    loadResearchCandidates(WORKSPACE, { mode: "shorts" });
+  }, []);
+
+  // Filter to shorts only + optional status filter
+  const shorts = researchCandidates.filter((c) => {
+    if (c.mode !== "shorts") return false;
+    if (statusFilter !== "all" && c.status !== statusFilter) return false;
+    return true;
+  });
+
+  const current = shorts[currentIdx] || null;
+  const embedUrl = current ? getEmbedUrl(current.source_url) : null;
+
+  const goNext = () => setCurrentIdx((i) => Math.min(i + 1, shorts.length - 1));
+  const goPrev = () => setCurrentIdx((i) => Math.max(i - 1, 0));
+
+  const handleAction = async (action: "approve" | "reject" | "queue") => {
+    if (!current) return;
+    if (action === "approve") await approveCandidate(WORKSPACE, current.id);
+    else if (action === "reject") await rejectCandidate(WORKSPACE, current.id);
+    else if (action === "queue") await queueCandidate(WORKSPACE, current.id, "swipe_file_ready");
+    // Auto-advance after action (reload will shift indices, stay at same idx)
+    await loadResearchCandidates(WORKSPACE, { mode: "shorts" });
+  };
+
+  // Keyboard navigation
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === "ArrowRight" || e.key === "j") goNext();
+      if (e.key === "ArrowLeft" || e.key === "k") goPrev();
+      if (e.key === "a") handleAction("approve");
+      if (e.key === "x") handleAction("reject");
+      if (e.key === "q") handleAction("queue");
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [current]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", padding: "1rem", height: "100%", overflow: "auto" }}>
+      {/* Header */}
+      <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+        <h3 style={{ margin: 0, fontSize: "1rem" }}>📱 Swipe File — Shorts</h3>
+        <div style={{ flex: 1 }} />
+        <select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setCurrentIdx(0); }} style={{
+          ...inputStyle, fontSize: "0.8rem", padding: "0.35rem 0.6rem",
+        }}>
+          <option value="all">All statuses</option>
+          {["discovered", "new", "briefed", "approved", "queued", "swipe_file_ready", "rejected"].map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+        <ActionButton label="Refresh" icon="🔄" onClick={() => loadResearchCandidates(WORKSPACE, { mode: "shorts" })} disabled={researchLoading} />
+        <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+          {shorts.length > 0 ? `${currentIdx + 1} / ${shorts.length}` : "0 shorts"}
+        </span>
+      </div>
+
+      {shorts.length === 0 ? (
+        <div style={{ textAlign: "center", padding: "3rem", color: "var(--text-secondary)" }}>
+          {researchLoading ? "Loading shorts candidates..." : "No shorts candidates found. Run a shorts research pipeline first."}
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: "1rem", flex: 1, minHeight: 0 }}>
+          {/* Embedded player */}
+          <div style={{
+            width: "340px", minWidth: "300px", display: "flex", flexDirection: "column",
+            background: "var(--card-bg, #1e1e2e)", borderRadius: "12px", overflow: "hidden",
+            border: "1px solid var(--border-color, #333)",
+          }}>
+            {embedUrl ? (
+              <iframe
+                key={current?.id}
+                src={embedUrl}
+                style={{ width: "100%", flex: 1, border: "none", minHeight: "500px" }}
+                allow="autoplay; encrypted-media"
+                allowFullScreen
+                sandbox="allow-scripts allow-same-origin allow-popups"
+              />
+            ) : (
+              <div style={{
+                flex: 1, display: "flex", alignItems: "center", justifyContent: "center",
+                flexDirection: "column", gap: "0.5rem", padding: "2rem", minHeight: "500px",
+              }}>
+                <span style={{ fontSize: "2rem" }}>🔗</span>
+                <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>No embeddable player</span>
+                {current?.source_url && (
+                  <a href={current.source_url} target="_blank" rel="noopener noreferrer"
+                    style={{ color: "var(--accent-color, #3b82f6)", fontSize: "0.8rem" }}>
+                    Open in browser →
+                  </a>
+                )}
+              </div>
+            )}
+
+            {/* Navigation + actions bar */}
+            <div style={{
+              padding: "0.6rem", display: "flex", gap: "0.4rem", justifyContent: "center",
+              borderTop: "1px solid var(--border-color, #333)", background: "var(--bg-color, #111)",
+            }}>
+              <button onClick={goPrev} disabled={currentIdx <= 0} style={navBtnStyle} title="Previous (←/k)">◀</button>
+              <button onClick={() => handleAction("reject")} style={{ ...navBtnStyle, color: "#ef4444" }} title="Reject (x)">✕</button>
+              <button onClick={() => handleAction("approve")} style={{ ...navBtnStyle, color: "#10b981" }} title="Approve (a)">✓</button>
+              <button onClick={() => handleAction("queue")} style={{ ...navBtnStyle, color: "#f59e0b" }} title="Queue (q)">⏩</button>
+              <button onClick={goNext} disabled={currentIdx >= shorts.length - 1} style={navBtnStyle} title="Next (→/j)">▶</button>
+            </div>
+          </div>
+
+          {/* Details sidebar */}
+          <div style={{
+            flex: 1, display: "flex", flexDirection: "column", gap: "0.5rem",
+            overflow: "auto", fontSize: "0.82rem",
+          }}>
+            {current && (
+              <>
+                <div style={{
+                  padding: "0.75rem", borderRadius: "8px",
+                  background: "var(--card-bg, #1e1e2e)", border: "1px solid var(--border-color, #333)",
+                }}>
+                  <div style={{ fontWeight: 600, fontSize: "0.95rem", marginBottom: "0.4rem" }}>
+                    {current.source_title || "(untitled)"}
+                  </div>
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.3rem" }}>
+                    <span style={{
+                      padding: "2px 8px", borderRadius: "4px", fontSize: "0.75rem",
+                      background: (CAND_STATUS_COLORS[current.status] || "#555") + "22",
+                      color: CAND_STATUS_COLORS[current.status] || "#888",
+                    }}>{current.status}</span>
+                    <span style={{ color: "var(--text-secondary)" }}>{current.source_channel}</span>
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: "0.78rem" }}>
+                    {(current.source_views || 0).toLocaleString()} views
+                    {" · "}
+                    {current.outlier_multiplier.toFixed(1)}x outlier
+                    {current.goldilocks_score != null && ` · ${current.goldilocks_score.toFixed(1)} goldilocks`}
+                  </div>
+                </div>
+
+                {/* Brief panel if available */}
+                {current.gemini_brief && (() => {
+                  let brief: any = {};
+                  try { brief = typeof current.gemini_brief === "string" ? JSON.parse(current.gemini_brief) : current.gemini_brief; } catch {}
+                  return Object.keys(brief).length > 0 ? (
+                    <div style={{
+                      padding: "0.75rem", borderRadius: "8px",
+                      background: "var(--card-bg, #1e1e2e)", border: "1px solid var(--border-color, #333)",
+                    }}>
+                      <div style={{ fontWeight: 600, marginBottom: "0.3rem" }}>Brief</div>
+                      {brief.reaction_angle && <div><b>Angle:</b> {brief.reaction_angle}</div>}
+                      {brief.thumbnail_text && <div><b>Thumb:</b> {brief.thumbnail_text}</div>}
+                      {brief.hook && <div><b>Hook:</b> {brief.hook}</div>}
+                      {brief.tags && <div><b>Tags:</b> {(Array.isArray(brief.tags) ? brief.tags : []).join(", ")}</div>}
+                    </div>
+                  ) : null;
+                })()}
+
+                {/* Thumbnail strip of upcoming candidates */}
+                <div style={{ fontWeight: 600, fontSize: "0.8rem", marginTop: "0.25rem" }}>Queue</div>
+                <div style={{
+                  display: "flex", gap: "0.35rem", flexWrap: "wrap",
+                }}>
+                  {shorts.slice(Math.max(0, currentIdx - 2), currentIdx + 8).map((s, i) => {
+                    const realIdx = Math.max(0, currentIdx - 2) + i;
+                    return (
+                      <div key={s.id} onClick={() => setCurrentIdx(realIdx)} style={{
+                        padding: "4px 8px", borderRadius: "6px", cursor: "pointer",
+                        fontSize: "0.7rem", maxWidth: "120px", overflow: "hidden", textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        background: realIdx === currentIdx ? "var(--accent-color, #3b82f6)" : "var(--bg-color, #111)",
+                        color: realIdx === currentIdx ? "#fff" : "var(--text-secondary)",
+                        border: "1px solid " + (realIdx === currentIdx ? "var(--accent-color, #3b82f6)" : "var(--border-color, #333)"),
+                      }}>
+                        {s.source_title || s.source_channel || s.id.slice(0, 6)}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Hotkey legend */}
+                <div style={{
+                  marginTop: "auto", padding: "0.5rem 0.75rem", borderRadius: "6px",
+                  background: "var(--bg-color, #111)", fontSize: "0.72rem", color: "var(--text-secondary)",
+                }}>
+                  <b>Hotkeys:</b> ←/k prev · →/j next · a approve · x reject · q queue
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const navBtnStyle: React.CSSProperties = {
+  padding: "0.4rem 0.7rem", border: "1px solid var(--border-color, #333)",
+  borderRadius: "6px", background: "var(--card-bg, #1e1e2e)",
+  color: "var(--text-primary, #e0e0e0)", cursor: "pointer", fontSize: "1rem",
+};
 
 // ---------------------------------------------------------------------------
 // Shared components

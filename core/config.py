@@ -82,6 +82,27 @@ class ApiConfig(BaseModel):
     timeout: float = 30.0
 
 
+class AiModelsConfig(BaseModel):
+    """AI model name mappings."""
+    strategy: str = "gemini-3-pro-preview"
+    multimodal: str = "gemini-3-flash-preview"
+    routine: str = "gemini-2.5-flash-lite"
+    image_gen: str = "gemini-2.5-flash-image"
+
+
+class AiFallbackModelsConfig(BaseModel):
+    """Fallback model name mappings (OpenRouter)."""
+    strategy: str = "anthropic/claude-4.6-opus"
+    multimodal: str = "anthropic/claude-4.5-sonnet"
+    routine: str = "google/gemini-2.5-flash-lite"
+
+
+class AiConfig(BaseModel):
+    """AI client configuration."""
+    models: AiModelsConfig = Field(default_factory=AiModelsConfig)
+    fallback_models: AiFallbackModelsConfig = Field(default_factory=AiFallbackModelsConfig)
+
+
 class Config(BaseSettings):
     """
     Main application configuration.
@@ -101,6 +122,7 @@ class Config(BaseSettings):
     zoom: ZoomConfig = Field(default_factory=ZoomConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
+    ai: AiConfig = Field(default_factory=AiConfig)
     
     # Logging
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"

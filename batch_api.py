@@ -127,14 +127,26 @@ def _run_batch_loop(workspace_path: str):
         job_id = db.create_job(str(dest))
         _emit({"type": "job_created", "job_id": job_id, "file": filename})
 
-    # Start watcher
+    # Start watcher for manual inbox
     watcher = InboxWatcher(inbox_path, on_new_file)
     watcher.start()
 
+    # Also watch research_inbox/ for auto-slicer output
+    research_inbox = paths.get("longform/research_inbox", "")
+    research_watcher = None
+    if research_inbox:
+        Path(research_inbox).mkdir(parents=True, exist_ok=True)
+        research_watcher = InboxWatcher(research_inbox, on_new_file)
+        research_watcher.start()
+        log.info("Also watching research inbox: %s", research_inbox)
+
     # Scan for existing files in inbox
     watcher.scan_existing()
+    if research_watcher:
+        research_watcher.scan_existing()
 
-    _emit({"type": "batch_status", "running": True, "paused": False, "inbox": inbox_path})
+    _emit({"type": "batch_status", "running": True, "paused": False, "inbox": inbox_path,
+           "research_inbox": research_inbox})
 
     # Handle graceful shutdown
     loop = asyncio.new_event_loop()
@@ -144,6 +156,8 @@ def _run_batch_loop(workspace_path: str):
         log.info("Received shutdown signal")
         runner.stop()
         watcher.stop()
+        if research_watcher:
+            research_watcher.stop()
 
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)

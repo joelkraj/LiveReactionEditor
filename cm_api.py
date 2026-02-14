@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Load .env from project root
@@ -171,8 +172,21 @@ def _do_reschedule(db, content_id: str, scheduled_at: str) -> dict:
     item = db.get_content(content_id)
     if not item:
         return {"success": False, "error": f"Content {content_id} not found"}
+
+    if item["status"] == "uploading":
+        # Cancel any pending/queued upload job before rescheduling
+        jobs = db.get_upload_jobs()
+        for j in jobs:
+            if j["content_id"] == content_id and j["status"] in ("queued", "running"):
+                db.update_upload_job(j["id"], status="cancelled")
+                log.info("Cancelled upload job %s to allow reschedule", j["id"])
+        db.update_content(content_id, status="scheduled", scheduled_at=scheduled_at)
+        return {"success": True, "command": "reschedule", "content_id": content_id,
+                "scheduled_at": scheduled_at, "note": "Cancelled pending upload and rescheduled"}
+
     if item["status"] not in ("scheduled",):
-        return {"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scheduled'"}
+        return {"success": False, "error": f"Content {content_id} status is '{item['status']}', expected 'scheduled' or 'uploading'"}
+
     db.update_content(content_id, scheduled_at=scheduled_at)
     return {"success": True, "command": "reschedule", "content_id": content_id, "scheduled_at": scheduled_at}
 
@@ -270,6 +284,157 @@ def _do_run_cycle(db, workspace_path: str) -> dict:
     from core.content_manager.run_cycle import run_full_cycle
     result = run_full_cycle(db, workspace_path)
     return {"success": True, "command": "run_cycle", **result}
+
+
+def _do_research_run(db, workspace_path: str, mode: str, queries: list,
+                     account_id: str = None, quota: int = None) -> dict:
+    import asyncio
+    from core.content_manager.research_agent import ResearchAgent
+    from core.content_manager.apify_adapter import ApifyAdapter
+
+    apify = ApifyAdapter()
+    agent = ResearchAgent(db, apify=apify)
+
+    if mode == "longform":
+        result = asyncio.run(agent.run_longform(queries, account_id=account_id, quota=quota))
+    elif mode == "shorts":
+        result = asyncio.run(agent.run_shorts(queries, account_id=account_id, quota=quota))
+    else:
+        return {"success": False, "error": f"Invalid mode: {mode}. Use 'longform' or 'shorts'"}
+
+    return {"success": "error" not in result, "command": "research_run", **result}
+
+
+def _do_research_briefs(db, run_id: str = None, limit: int = 50) -> dict:
+    import asyncio
+    from core.content_manager.research_agent import ResearchAgent
+
+    agent = ResearchAgent(db)
+    count = asyncio.run(agent.generate_briefs(run_id=run_id, limit=limit))
+    return {"success": True, "command": "research_briefs", "briefed": count}
+
+
+def _do_research_approve(db, candidate_id: str) -> dict:
+    ok = db.approve_research_candidate(candidate_id)
+    if not ok:
+        return {"success": False, "error": f"Cannot approve candidate {candidate_id} (wrong status or not found)"}
+    return {"success": True, "command": "research_approve", "candidate_id": candidate_id}
+
+
+def _do_research_reject(db, candidate_id: str, notes: str = "") -> dict:
+    ok = db.reject_research_candidate(candidate_id, notes=notes)
+    if not ok:
+        return {"success": False, "error": f"Cannot reject candidate {candidate_id} (wrong status or not found)"}
+    return {"success": True, "command": "research_reject", "candidate_id": candidate_id}
+
+
+def _do_research_queue(db, candidate_id: str, queue_status: str = "queued") -> dict:
+    ok = db.queue_research_candidate(candidate_id, queue_status)
+    if not ok:
+        return {"success": False, "error": f"Cannot queue candidate {candidate_id} (must be 'approved' first)"}
+    return {"success": True, "command": "research_queue", "candidate_id": candidate_id, "queue_status": queue_status}
+
+
+def _do_research_build_queue(
+    db,
+    workspace_path: str,
+    session_type: str = "research_longform",
+    limit: int = 50,
+) -> dict:
+    from core.content_manager.research_hotkey_logger import build_candidate_queue
+
+    if session_type not in ("research_longform", "research_shorts"):
+        return {
+            "success": False,
+            "error": f"Invalid session_type: {session_type}. Use 'research_longform' or 'research_shorts'",
+        }
+
+    mode = "shorts" if session_type == "research_shorts" else "longform"
+    queue = build_candidate_queue(db, mode=mode, limit=limit)
+
+    sessions_dir = Path(workspace_path) / "research" / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    queue_path = sessions_dir / f"research_{mode}_queue_{timestamp}.json"
+
+    with open(queue_path, "w", encoding="utf-8") as f:
+        json.dump(queue, f, indent=2)
+
+    return {
+        "success": True,
+        "command": "research_build_queue",
+        "session_type": session_type,
+        "mode": mode,
+        "count": len(queue),
+        "queue_file": str(queue_path),
+        "queue": queue,
+    }
+
+
+def _do_research_sessions(db, limit: int = 20) -> dict:
+    sessions = db.list_research_sessions(limit=limit)
+    return {
+        "success": True,
+        "command": "research_sessions",
+        "count": len(sessions),
+        "sessions": sessions,
+    }
+
+
+def _do_research_session_start(
+    db,
+    session_type: str,
+    marker_file_path: str = "",
+    video_file_path: str = "",
+) -> dict:
+    if session_type not in ("research_longform", "research_shorts"):
+        return {
+            "success": False,
+            "error": f"Invalid session_type: {session_type}. Use 'research_longform' or 'research_shorts'",
+        }
+
+    session_id = db.create_research_session(
+        session_type=session_type,
+        marker_file_path=marker_file_path,
+        video_file_path=video_file_path,
+    )
+    return {
+        "success": True,
+        "command": "research_session_start",
+        "session_id": session_id,
+        "session": db.get_research_session(session_id),
+    }
+
+
+def _do_research_session_stop(
+    db,
+    session_id: str,
+    status: str = "complete",
+    error_message: str = "",
+) -> dict:
+    session = db.get_research_session(session_id)
+    if not session:
+        return {"success": False, "error": f"Research session {session_id} not found"}
+
+    if status not in ("recording", "complete", "failed", "cancelled"):
+        return {
+            "success": False,
+            "error": "Invalid --session-status. Use recording|complete|failed|cancelled",
+        }
+
+    updates = {"status": status}
+    if status != "recording":
+        updates["completed_at"] = datetime.now(timezone.utc).isoformat()
+    if error_message:
+        updates["error_message"] = error_message
+
+    db.update_research_session(session_id, **updates)
+    return {
+        "success": True,
+        "command": "research_session_stop",
+        "session_id": session_id,
+        "session": db.get_research_session(session_id),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +800,43 @@ def cmd_run_cycle(workspace_path: str):
     _emit(_do_run_cycle(db, workspace_path))
 
 
+def _backfill_research_analytics(db) -> int:
+    """Backfill performance_views from cm_analytics to cm_research_feedback.
+
+    Finds research candidates that have a linked content_id with analytics data,
+    then updates the most recent 'reacted' feedback row with the latest view count.
+    Returns the number of candidates backfilled.
+    """
+    try:
+        with db._connect() as conn:
+            # Find candidates with content_id that have analytics but no backfill yet
+            rows = conn.execute(
+                """SELECT rc.id AS candidate_id, a.views
+                   FROM cm_research_candidates rc
+                   INNER JOIN cm_analytics a ON a.content_id = rc.content_id
+                   WHERE rc.content_id IS NOT NULL
+                     AND a.views > 0
+                   ORDER BY a.scraped_at DESC"""
+            ).fetchall()
+
+        backfilled = 0
+        seen = set()
+        for row in rows:
+            cid = row["candidate_id"]
+            if cid in seen:
+                continue
+            seen.add(cid)
+            db.backfill_feedback_views(cid, row["views"])
+            backfilled += 1
+
+        if backfilled:
+            log.info("Backfilled analytics for %d research candidates", backfilled)
+        return backfilled
+    except Exception as e:
+        log.debug("Research analytics backfill failed: %s", e)
+        return 0
+
+
 def cmd_scrape_analytics(workspace_path: str):
     """Run analytics scrape for all connected accounts."""
     import asyncio
@@ -643,9 +845,13 @@ def cmd_scrape_analytics(workspace_path: str):
     db = _get_db(workspace_path)
     result = asyncio.run(run_analytics_scrape(db, workspace_path))
 
+    # Backfill research candidate feedback with fresh analytics
+    backfilled = _backfill_research_analytics(db)
+
     _emit({
         "success": True,
         "command": "scrape_analytics",
+        "research_backfilled": backfilled,
         **result,
     })
 
@@ -909,6 +1115,117 @@ def cmd_rename_all(workspace_path: str):
 
 
 # ---------------------------------------------------------------------------
+# Research Commands
+# ---------------------------------------------------------------------------
+
+def cmd_research_run(workspace_path: str, mode: str, queries: str,
+                     account_id: str = None, quota: int = None):
+    """Run a research pipeline (longform or shorts)."""
+    db = _get_db(workspace_path)
+    query_list = [q.strip() for q in queries.split(",") if q.strip()]
+    if not query_list:
+        _emit({"success": False, "error": "No queries provided. Use --queries 'query1,query2'"})
+        return
+    _emit(_do_research_run(db, workspace_path, mode, query_list,
+                           account_id=account_id, quota=quota))
+
+
+def cmd_research_briefs(workspace_path: str, run_id: str = None, limit: int = 50):
+    """Generate Gemini briefs for unbriefed longform candidates."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_briefs(db, run_id=run_id, limit=limit))
+
+
+def cmd_research_list(workspace_path: str, mode: str = None, status: str = None,
+                      run_id: str = None, account_id: str = None, limit: int = 50):
+    """List research candidates with filters."""
+    db = _get_db(workspace_path)
+    candidates = db.list_research_candidates(
+        run_id=run_id, status=status, target_account_id=account_id,
+        mode=mode, limit=limit,
+    )
+    _emit({
+        "success": True,
+        "command": "research_list",
+        "count": len(candidates),
+        "candidates": candidates,
+    })
+
+
+def cmd_research_runs(workspace_path: str, mode: str = None, limit: int = 20):
+    """List research runs."""
+    db = _get_db(workspace_path)
+    runs = db.list_research_runs(mode=mode, limit=limit)
+    _emit({
+        "success": True,
+        "command": "research_runs",
+        "count": len(runs),
+        "runs": runs,
+    })
+
+
+def cmd_research_approve(workspace_path: str, candidate_id: str):
+    """Approve a research candidate."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_approve(db, candidate_id))
+
+
+def cmd_research_reject(workspace_path: str, candidate_id: str, notes: str = ""):
+    """Reject a research candidate."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_reject(db, candidate_id, notes=notes))
+
+
+def cmd_research_queue(workspace_path: str, candidate_id: str, queue_status: str = "queued"):
+    """Move an approved candidate to the recording queue."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_queue(db, candidate_id, queue_status=queue_status))
+
+
+def cmd_research_build_queue(
+    workspace_path: str,
+    session_type: str = "research_longform",
+    limit: int = 50,
+):
+    """Build and persist a candidate queue file for a recording session."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_build_queue(db, workspace_path, session_type=session_type, limit=limit))
+
+
+def cmd_research_sessions(workspace_path: str, limit: int = 20):
+    """List research recording sessions."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_sessions(db, limit=limit))
+
+
+def cmd_research_session_start(
+    workspace_path: str,
+    session_type: str,
+    marker_file_path: str = "",
+    video_file_path: str = "",
+):
+    """Create a research recording session record."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_session_start(
+        db,
+        session_type=session_type,
+        marker_file_path=marker_file_path,
+        video_file_path=video_file_path,
+    ))
+
+
+def cmd_research_session_stop(
+    workspace_path: str,
+    session_id: str,
+    status: str = "complete",
+    error_message: str = "",
+):
+    """Stop/finalize a research recording session record."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_session_stop(db, session_id, status=status, error_message=error_message))
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -928,6 +1245,10 @@ def main():
             "test_telegram", "reassign", "generate_metadata_all", "rename_all",
             "reschedule", "upload_now", "list_jobs",
             "generate_thumbnail", "select_thumbnail",
+            "research_run", "research_briefs", "research_list",
+            "research_runs", "research_approve", "research_reject",
+            "research_queue", "research_build_queue", "research_sessions",
+            "research_session_start", "research_session_stop",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -951,6 +1272,19 @@ def main():
     parser.add_argument("--description-append", help="Custom description footer text")
     parser.add_argument("--jitter-minutes", type=int, help="Schedule jitter in minutes")
     parser.add_argument("--variant-index", type=int, default=0, help="Thumbnail variant index")
+    parser.add_argument("--mode", help="Research mode: longform or shorts")
+    parser.add_argument("--queries", help="Comma-separated search queries for research")
+    parser.add_argument("--run-id", help="Research run ID")
+    parser.add_argument("--candidate-id", help="Research candidate ID")
+    parser.add_argument("--notes", default="", help="Notes for reject/feedback")
+    parser.add_argument("--queue-status", default="queued", help="Queue status: queued or swipe_file_ready")
+    parser.add_argument("--quota", type=int, help="Research quota (max candidates)")
+    parser.add_argument("--session-id", help="Research session ID")
+    parser.add_argument("--session-type", default="research_longform", help="Research session type")
+    parser.add_argument("--marker-file-path", default="", help="Marker JSON path for research session")
+    parser.add_argument("--video-file-path", default="", help="Video path for research session")
+    parser.add_argument("--session-status", default="complete", help="Session status: recording|complete|failed|cancelled")
+    parser.add_argument("--error-message", default="", help="Optional error message for session stop")
 
     args = parser.parse_args()
 
@@ -1135,6 +1469,84 @@ def main():
 
     elif args.command == "stats":
         cmd_stats(args.workspace_path)
+
+    elif args.command == "research_run":
+        if not args.mode or not args.queries:
+            _emit({"success": False, "error": "Missing --mode and/or --queries"})
+            return
+        cmd_research_run(
+            args.workspace_path, args.mode, args.queries,
+            account_id=args.account_id, quota=args.quota,
+        )
+
+    elif args.command == "research_briefs":
+        cmd_research_briefs(
+            args.workspace_path,
+            run_id=getattr(args, 'run_id', None),
+            limit=args.limit,
+        )
+
+    elif args.command == "research_list":
+        cmd_research_list(
+            args.workspace_path,
+            mode=args.mode, status=args.status,
+            run_id=getattr(args, 'run_id', None),
+            account_id=args.account_id, limit=args.limit,
+        )
+
+    elif args.command == "research_runs":
+        cmd_research_runs(args.workspace_path, mode=args.mode, limit=args.limit)
+
+    elif args.command == "research_approve":
+        cid = getattr(args, 'candidate_id', None)
+        if not cid:
+            _emit({"success": False, "error": "Missing --candidate-id"})
+            return
+        cmd_research_approve(args.workspace_path, cid)
+
+    elif args.command == "research_reject":
+        cid = getattr(args, 'candidate_id', None)
+        if not cid:
+            _emit({"success": False, "error": "Missing --candidate-id"})
+            return
+        cmd_research_reject(args.workspace_path, cid, notes=args.notes)
+
+    elif args.command == "research_queue":
+        cid = getattr(args, 'candidate_id', None)
+        if not cid:
+            _emit({"success": False, "error": "Missing --candidate-id"})
+            return
+        cmd_research_queue(args.workspace_path, cid, queue_status=args.queue_status)
+
+    elif args.command == "research_build_queue":
+        cmd_research_build_queue(
+            args.workspace_path,
+            session_type=getattr(args, 'session_type', 'research_longform'),
+            limit=args.limit,
+        )
+
+    elif args.command == "research_sessions":
+        cmd_research_sessions(args.workspace_path, limit=args.limit)
+
+    elif args.command == "research_session_start":
+        cmd_research_session_start(
+            args.workspace_path,
+            session_type=getattr(args, 'session_type', 'research_longform'),
+            marker_file_path=getattr(args, 'marker_file_path', ''),
+            video_file_path=getattr(args, 'video_file_path', ''),
+        )
+
+    elif args.command == "research_session_stop":
+        sid = getattr(args, 'session_id', None)
+        if not sid:
+            _emit({"success": False, "error": "Missing --session-id"})
+            return
+        cmd_research_session_stop(
+            args.workspace_path,
+            sid,
+            status=getattr(args, 'session_status', 'complete'),
+            error_message=getattr(args, 'error_message', ''),
+        )
 
 
 if __name__ == "__main__":

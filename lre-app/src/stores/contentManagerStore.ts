@@ -160,8 +160,57 @@ export interface CMStats {
   jobs_by_status: Record<string, number>;
 }
 
+export interface ResearchCandidate {
+  id: string;
+  run_id: string;
+  mode: string;
+  platform: string;
+  source_url: string;
+  source_title: string;
+  source_channel: string;
+  source_duration_seconds: number;
+  source_views: number;
+  source_published_at: string | null;
+  median_views: number;
+  outlier_multiplier: number;
+  goldilocks_score: number | null;
+  gemini_brief: Record<string, any> | null;
+  status: string;
+  queue_position: number | null;
+  target_account_id: string | null;
+  content_id: string | null;
+  created_at: string;
+}
+
+export interface ResearchRun {
+  id: string;
+  mode: string;
+  queries: string;
+  account_id: string | null;
+  total_found: number;
+  total_passed: number;
+  total_new: number;
+  status: string;
+  created_at: string;
+}
+
+export interface ResearchSession {
+  id: string;
+  session_type: string;
+  marker_file_path: string;
+  video_file_path: string;
+  candidate_count: number;
+  kept_count: number;
+  skipped_count: number;
+  status: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  error_message?: string | null;
+  created_at: string;
+}
+
 // Sub-view within the Content Manager tab
-export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist';
+export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist' | 'research' | 'swipe_file';
 
 // ---------------------------------------------------------------------------
 // Store
@@ -175,6 +224,12 @@ interface ContentManagerState {
   insights: CMInsight[];
   channelAnalytics: CMChannelAnalytics[];
   stats: CMStats | null;
+
+  // Research
+  researchCandidates: ResearchCandidate[];
+  researchRuns: ResearchRun[];
+  researchSessions: ResearchSession[];
+  researchLoading: boolean;
 
   // Strategist
   chatMessages: CMChatMessage[];
@@ -190,6 +245,11 @@ interface ContentManagerState {
   batchEditorRunning: boolean;
   sfBatchRunning: boolean;
   telegramBotRunning: boolean;
+  researchRecording: boolean;
+  researchMarkerPath: string | null;
+  researchSessionId: string | null;
+  researchQueueFile: string | null;
+  researchQueueCount: number;
 
   // Actions
   setSubView: (view: CMSubView) => void;
@@ -237,6 +297,20 @@ interface ContentManagerState {
   stopTelegramBot: () => Promise<void>;
   checkAllServiceStatus: () => Promise<void>;
 
+  // Research
+  loadResearchCandidates: (workspacePath: string, filters?: Record<string, string>) => Promise<void>;
+  loadResearchRuns: (workspacePath: string) => Promise<void>;
+  loadResearchSessions: (workspacePath: string) => Promise<void>;
+  runResearch: (workspacePath: string, mode: string, queries: string, accountId?: string) => Promise<void>;
+  generateBriefs: (workspacePath: string, runId?: string) => Promise<void>;
+  approveCandidate: (workspacePath: string, candidateId: string) => Promise<void>;
+  queueCandidate: (workspacePath: string, candidateId: string, queueStatus?: string) => Promise<void>;
+  rejectCandidate: (workspacePath: string, candidateId: string, notes?: string) => Promise<void>;
+  buildResearchQueue: (workspacePath: string, sessionType: string, limit?: number) => Promise<{ queueFile: string | null; count: number }>;
+  startResearchRecording: (workspacePath: string, sessionType: string, queueFile?: string) => Promise<void>;
+  stopResearchRecording: (workspacePath?: string) => Promise<void>;
+  checkResearchRecordingStatus: () => Promise<void>;
+
   // Strategist
   sendChat: (workspacePath: string, message: string) => Promise<string>;
   loadChatHistory: (workspacePath: string) => Promise<void>;
@@ -282,6 +356,10 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   insights: [],
   channelAnalytics: [],
   stats: null,
+  researchCandidates: [],
+  researchRuns: [],
+  researchSessions: [],
+  researchLoading: false,
   chatMessages: [],
   memories: [],
   notifications: [],
@@ -293,6 +371,11 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   batchEditorRunning: false,
   sfBatchRunning: false,
   telegramBotRunning: false,
+  researchRecording: false,
+  researchMarkerPath: null,
+  researchSessionId: null,
+  researchQueueFile: null,
+  researchQueueCount: 0,
 
   setSubView: (view) => set({ activeSubView: view }),
 
@@ -621,18 +704,196 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
 
   checkAllServiceStatus: async () => {
     try {
-      const [worker, editor, sfBatch, tgBot] = await Promise.all([
+      const [worker, editor, sfBatch, tgBot, researchRec] = await Promise.all([
         invoke<boolean>('cm_upload_is_running'),
         invoke<boolean>('batch_is_running'),
         invoke<boolean>('sf_batch_is_running'),
         invoke<boolean>('telegram_bot_is_running'),
+        invoke<boolean>('research_hotkey_is_running'),
       ]);
       set({
         workerRunning: worker,
         batchEditorRunning: editor,
         sfBatchRunning: sfBatch,
         telegramBotRunning: tgBot,
+        researchRecording: researchRec,
       });
+    } catch {}
+  },
+
+  // Research
+  loadResearchCandidates: async (workspacePath, filters) => {
+    set({ researchLoading: true });
+    try {
+      const result = await callCMApi(workspacePath, 'research_list', filters || {});
+      if (result.success) {
+        const candidates = (result.candidates || []).map((c: any) => {
+          if (typeof c.gemini_brief === 'string') {
+            try { c.gemini_brief = JSON.parse(c.gemini_brief); } catch { c.gemini_brief = null; }
+          }
+          return c;
+        });
+        set({ researchCandidates: candidates });
+      }
+    } catch {} finally {
+      set({ researchLoading: false });
+    }
+  },
+
+  loadResearchRuns: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_runs');
+      if (result.success) {
+        set({ researchRuns: result.runs || [] });
+      }
+    } catch {}
+  },
+
+  loadResearchSessions: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_sessions', { limit: '20' });
+      if (result.success) {
+        set({ researchSessions: result.sessions || [] });
+      }
+    } catch {}
+  },
+
+  runResearch: async (workspacePath, mode, queries, accountId) => {
+    set({ researchLoading: true });
+    try {
+      const args: Record<string, string> = { mode, queries };
+      if (accountId) args['account-id'] = accountId;
+      await callCMApi(workspacePath, 'research_run', args);
+      await get().loadResearchCandidates(workspacePath);
+      await get().loadResearchRuns(workspacePath);
+    } catch {} finally {
+      set({ researchLoading: false });
+    }
+  },
+
+  generateBriefs: async (workspacePath, runId) => {
+    set({ researchLoading: true });
+    try {
+      const args: Record<string, string> = {};
+      if (runId) args['run-id'] = runId;
+      await callCMApi(workspacePath, 'research_briefs', args);
+      await get().loadResearchCandidates(workspacePath);
+    } catch {} finally {
+      set({ researchLoading: false });
+    }
+  },
+
+  approveCandidate: async (workspacePath, candidateId) => {
+    try {
+      await callCMApi(workspacePath, 'research_approve', { 'candidate-id': candidateId });
+      await get().loadResearchCandidates(workspacePath);
+    } catch {}
+  },
+
+  rejectCandidate: async (workspacePath, candidateId, notes) => {
+    try {
+      const args: Record<string, string> = { 'candidate-id': candidateId };
+      if (notes) args['notes'] = notes;
+      await callCMApi(workspacePath, 'research_reject', args);
+      await get().loadResearchCandidates(workspacePath);
+    } catch {}
+  },
+
+  queueCandidate: async (workspacePath, candidateId, queueStatus) => {
+    try {
+      const args: Record<string, string> = { 'candidate-id': candidateId };
+      if (queueStatus) args['queue-status'] = queueStatus;
+      await callCMApi(workspacePath, 'research_queue', args);
+      await get().loadResearchCandidates(workspacePath);
+    } catch {}
+  },
+
+  buildResearchQueue: async (workspacePath, sessionType, limit = 100) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_build_queue', {
+        'session-type': sessionType,
+        limit: String(limit),
+      });
+      if (result.success) {
+        const queueFile = result.queue_file || null;
+        const count = Number(result.count || 0);
+        set({ researchQueueFile: queueFile, researchQueueCount: count });
+        return { queueFile, count };
+      }
+    } catch {}
+    set({ researchQueueFile: null, researchQueueCount: 0 });
+    return { queueFile: null, count: 0 };
+  },
+
+  startResearchRecording: async (workspacePath, sessionType, queueFile) => {
+    try {
+      let resolvedQueueFile = queueFile || '';
+      let queueCount = get().researchQueueCount || 0;
+
+      if (!resolvedQueueFile) {
+        const built = await get().buildResearchQueue(workspacePath, sessionType, 100);
+        resolvedQueueFile = built.queueFile || '';
+        queueCount = built.count;
+      }
+
+      const markerPath = await invoke<string>('research_start_hotkey_logger', {
+        workspacePath,
+        sessionType,
+        queueFile: resolvedQueueFile || null,
+      });
+
+      let sessionId: string | null = null;
+      const sessionResult = await callCMApi(workspacePath, 'research_session_start', {
+        'session-type': sessionType,
+        'marker-file-path': markerPath,
+      });
+      if (sessionResult.success) {
+        sessionId = sessionResult.session_id || null;
+      }
+
+      set({
+        researchRecording: true,
+        researchMarkerPath: markerPath,
+        researchSessionId: sessionId,
+        researchQueueFile: resolvedQueueFile || null,
+        researchQueueCount: queueCount,
+      });
+      await get().loadResearchSessions(workspacePath);
+    } catch (e) {
+      console.error('Start research recording failed:', e);
+    }
+  },
+
+  stopResearchRecording: async (workspacePath) => {
+    const { researchSessionId } = get();
+    try {
+      await invoke('research_stop_hotkey_logger');
+
+      if (workspacePath && researchSessionId) {
+        await callCMApi(workspacePath, 'research_session_stop', {
+          'session-id': researchSessionId,
+          'session-status': 'complete',
+        });
+      }
+
+      set({
+        researchRecording: false,
+        researchMarkerPath: null,
+        researchSessionId: null,
+      });
+
+      if (workspacePath) {
+        await get().loadResearchSessions(workspacePath);
+      }
+    } catch (e) {
+      console.error('Stop research recording failed:', e);
+    }
+  },
+
+  checkResearchRecordingStatus: async () => {
+    try {
+      const running = await invoke<boolean>('research_hotkey_is_running');
+      set({ researchRecording: running });
     } catch {}
   },
 
@@ -659,6 +920,30 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
           created_at: new Date().toISOString(),
         };
         set((s) => ({ chatMessages: [...s.chatMessages, assistantMsg], chatLoading: false }));
+
+        // If actions were executed, refresh content + jobs so UI updates
+        const actions = result.actions_executed || [];
+        if (actions.length > 0) {
+          await get().loadContent(workspacePath);
+          await get().loadUploadJobs(workspacePath);
+          await get().loadStats(workspacePath);
+
+          const hasResearchActions = actions.some((a: any) => [
+            'run_research',
+            'approve_candidate',
+            'reject_candidate',
+            'queue_candidate',
+            'build_research_queue',
+            'start_research_session',
+            'stop_research_session',
+          ].includes(a.action));
+
+          if (hasResearchActions) {
+            await get().loadResearchCandidates(workspacePath);
+            await get().loadResearchRuns(workspacePath);
+            await get().loadResearchSessions(workspacePath);
+          }
+        }
 
         // If notifications were generated, refresh them
         if (result.notifications?.length > 0) {

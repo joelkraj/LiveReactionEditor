@@ -25,13 +25,24 @@ MARKER_TIME_WINDOW = 120  # Max seconds between video and marker file mtime
 
 def find_marker_by_time(video_path: str) -> Optional[str]:
     """
-    Find a marker file that was created/modified within 2 minutes of the video.
+    Find a marker file for a video.
 
-    Marker files never share the video's name. We match purely by
-    modification-time proximity: closest *_markers.json within 120 seconds.
+    Priority:
+      1. Exact name match: {video_stem}_markers.json (used by research auto-slicer)
+      2. Time proximity: closest *_markers.json within MARKER_TIME_WINDOW seconds
     """
-    video_mtime = os.path.getmtime(video_path)
     video_dir = Path(video_path).parent
+    video_stem = Path(video_path).stem
+
+    # 1. Exact name match (research auto-slicer generates these)
+    exact_match = video_dir / f"{video_stem}_markers.json"
+    if exact_match.is_file():
+        log.info("Matched %s -> %s (exact name match)",
+                 Path(video_path).name, exact_match.name)
+        return str(exact_match)
+
+    # 2. Fall back to time-proximity matching
+    video_mtime = os.path.getmtime(video_path)
 
     candidates = []
     for marker_file in video_dir.glob("*_markers.json"):

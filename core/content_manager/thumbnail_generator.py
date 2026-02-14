@@ -2,14 +2,14 @@
 God Mode Thumbnail Generator — layered AI-driven thumbnail creation.
 
 Three-layer compositing pipeline:
-  1. AI Background — generated via DALL-E 3 or Flux.1 from a visual prompt
+  1. AI Background — generated via Nano Banana (gemini-2.5-flash-image) or keyframe
   2. Face Cutout  — pre-captured expression PNG from the Face Bank
   3. Typography   — bold, high-contrast overlay text
 
 Produces 3 variants for A/B testing with different expression + text combos.
 Final output: 1280×720 JPEG with saturation/contrast polish.
 
-Dependencies: Pillow (PIL), requests (for AI image API)
+Dependencies: Pillow (PIL), google-genai (via BodaAIClient)
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ EXPRESSION_MAP = {
     "scared": "scared.png",
     "excited": "excited.png",
     "confused": "confused.png",
+    "neutral": "neutral.png",
+    "happy": "happy.png",
 }
 
 # Text styling
@@ -61,64 +63,29 @@ TEXT_COLORS = [
 def generate_ai_background(
     visual_prompt: str,
     api_token: Optional[str] = None,
-    provider: str = "openai",
+    provider: str = "nano_banana",
 ) -> Optional[bytes]:
-    """Generate an AI background image from a text prompt.
+    """Generate an AI background image via Nano Banana (gemini-2.5-flash-image).
 
     Args:
         visual_prompt: Scene description (no text, no faces)
-        api_token: API key for the image generation service
-        provider: 'openai' (DALL-E 3) or 'flux' (Flux.1 via fal.ai)
+        api_token: Ignored (GEMINI_API_KEY from env via BodaAIClient)
+        provider: Ignored (always uses Nano Banana)
 
     Returns:
         Raw image bytes (PNG), or None on failure.
     """
-    if not api_token:
-        api_token = os.environ.get("OPENAI_API_KEY", "")
-    if not api_token:
-        log.warning("No image generation API key configured")
-        return None
-
-    full_prompt = (
-        f"YouTube thumbnail background, cinematic, dramatic lighting, "
-        f"vibrant saturated colors, no text, no people, no faces: {visual_prompt}"
-    )
+    from core.ai_client import get_client
 
     try:
-        if provider == "openai":
-            return _generate_dalle3(full_prompt, api_token)
-        else:
-            log.warning("Unknown image provider: %s", provider)
-            return None
+        client = get_client()
+        img_bytes = client.generate_image(visual_prompt, aspect_ratio="16:9")
+        if img_bytes:
+            log.info("Nano Banana generated background (%d KB)", len(img_bytes) // 1024)
+        return img_bytes
     except Exception as e:
         log.error("AI background generation failed: %s", e)
         return None
-
-
-def _generate_dalle3(prompt: str, api_key: str) -> Optional[bytes]:
-    """Generate image via OpenAI DALL-E 3 API."""
-    import requests
-
-    resp = requests.post(
-        "https://api.openai.com/v1/images/generations",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": "dall-e-3",
-            "prompt": prompt,
-            "n": 1,
-            "size": "1792x1024",
-            "response_format": "b64_json",
-        },
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    import base64
-    b64 = data["data"][0]["b64_json"]
-    return base64.b64decode(b64)
 
 
 # ---------------------------------------------------------------------------

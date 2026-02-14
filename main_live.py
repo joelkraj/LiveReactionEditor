@@ -13,6 +13,13 @@ import sys
 import os
 from datetime import datetime
 
+# Load .env before anything reads environment variables
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # python-dotenv not installed, rely on system env vars
+
 from core.config import load_config, setup_logging, Config
 from core.audio.capture import AudioCapture
 from core.audio.detector import AudioDetector

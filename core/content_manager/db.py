@@ -122,6 +122,95 @@ CREATE TABLE IF NOT EXISTS cm_schedule_rules (
     topics TEXT,
     FOREIGN KEY (account_id) REFERENCES cm_accounts(id)
 );
+
+CREATE TABLE IF NOT EXISTS cm_api_usage (
+    id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_used TEXT NOT NULL,
+    task TEXT NOT NULL,
+    caller TEXT,
+    tokens_in INTEGER DEFAULT 0,
+    tokens_out INTEGER DEFAULT 0,
+    est_cost_usd REAL DEFAULT 0,
+    latency_ms INTEGER DEFAULT 0,
+    success INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS cm_system_logs (
+    id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL,
+    source TEXT,
+    message TEXT,
+    details TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cm_research_runs (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,                  -- 'longform' or 'shorts'
+    status TEXT DEFAULT 'running',       -- running, completed, failed
+    account_id TEXT,                     -- target account for this run
+    query_terms TEXT,                    -- JSON array of search queries used
+    quota INTEGER DEFAULT 20,
+    candidates_found INTEGER DEFAULT 0,
+    candidates_approved INTEGER DEFAULT 0,
+    error_message TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES cm_accounts(id)
+);
+
+CREATE TABLE IF NOT EXISTS cm_research_candidates (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    source_platform TEXT DEFAULT 'youtube',  -- youtube, tiktok, instagram
+    source_title TEXT,
+    source_channel TEXT,
+    source_views INTEGER DEFAULT 0,
+    source_duration_seconds REAL DEFAULT 0,
+    source_published_at TEXT,
+    channel_avg_views INTEGER DEFAULT 0,
+    outlier_multiplier REAL DEFAULT 1.0,
+    goldilocks_score REAL DEFAULT 0,         -- composite score for ranking
+    gemini_brief TEXT,                       -- JSON: reaction_angle, pause_timestamps, thumbnail_text
+    target_account_id TEXT,
+    status TEXT DEFAULT 'discovered',        -- discovered, briefed, approved, queued, swipe_file_ready, rejected, skipped, reacted
+    content_id TEXT,                          -- FK to cm_content after reaction is produced
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES cm_research_runs(id),
+    FOREIGN KEY (target_account_id) REFERENCES cm_accounts(id),
+    FOREIGN KEY (content_id) REFERENCES cm_content(id)
+);
+
+CREATE TABLE IF NOT EXISTS cm_research_feedback (
+    id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    content_id TEXT,                          -- FK to cm_content if reaction was produced
+    feedback_type TEXT NOT NULL,              -- approved, rejected, skipped, reacted
+    performance_views INTEGER,               -- backfilled after upload + analytics scrape
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (candidate_id) REFERENCES cm_research_candidates(id),
+    FOREIGN KEY (content_id) REFERENCES cm_content(id)
+);
+
+CREATE TABLE IF NOT EXISTS cm_research_sessions (
+    id TEXT PRIMARY KEY,
+    session_type TEXT NOT NULL,               -- research_longform, research_shorts
+    marker_file_path TEXT,
+    video_file_path TEXT,
+    candidate_count INTEGER DEFAULT 0,
+    kept_count INTEGER DEFAULT 0,
+    skipped_count INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'recording',          -- recording, slicing, completed, failed
+    error_message TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -753,3 +842,418 @@ class CMDatabase:
                 (account_id, content_type, f"{today}%", f"{today}%"),
             ).fetchone()
         return row["cnt"] if row else 0
+
+    # -------------------------------------------------------------------
+    # Research Runs
+    # -------------------------------------------------------------------
+
+    def create_research_run(
+        self,
+        mode: str,
+        account_id: Optional[str] = None,
+        query_terms: Optional[List[str]] = None,
+        quota: int = 20,
+    ) -> str:
+        """Create a new research run. Returns run ID."""
+        run_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO cm_research_runs
+                   (id, mode, status, account_id, query_terms, quota, started_at, created_at)
+                   VALUES (?, ?, 'running', ?, ?, ?, ?, ?)""",
+                (
+                    run_id, mode, account_id,
+                    json.dumps(query_terms or []),
+                    quota, now, now,
+                ),
+            )
+        log.info("Created research run %s: mode=%s quota=%d", run_id, mode, quota)
+        return run_id
+
+    def get_research_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_research_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        if d.get("query_terms"):
+            try:
+                d["query_terms"] = json.loads(d["query_terms"])
+            except (json.JSONDecodeError, TypeError):
+                d["query_terms"] = []
+        return d
+
+    def list_research_runs(
+        self, mode: Optional[str] = None, limit: int = 20
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM cm_research_runs WHERE 1=1"
+        params: List[Any] = []
+        if mode:
+            sql += " AND mode = ?"
+            params.append(mode)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results = []
+        for row in rows:
+            d = dict(row)
+            if d.get("query_terms"):
+                try:
+                    d["query_terms"] = json.loads(d["query_terms"])
+                except (json.JSONDecodeError, TypeError):
+                    d["query_terms"] = []
+            results.append(d)
+        return results
+
+    def update_research_run(self, run_id: str, **kwargs):
+        allowed = {
+            "status", "candidates_found", "candidates_approved",
+            "error_message", "completed_at",
+        }
+        fields, values = [], []
+        for k, v in kwargs.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                values.append(v)
+        if not fields:
+            return
+        values.append(run_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cm_research_runs SET {', '.join(fields)} WHERE id = ?",
+                values,
+            )
+
+    # -------------------------------------------------------------------
+    # Research Candidates
+    # -------------------------------------------------------------------
+
+    def add_research_candidate(
+        self,
+        run_id: str,
+        source_url: str,
+        source_platform: str = "youtube",
+        source_title: str = "",
+        source_channel: str = "",
+        source_views: int = 0,
+        source_duration_seconds: float = 0.0,
+        source_published_at: str = "",
+        channel_avg_views: int = 0,
+        outlier_multiplier: float = 1.0,
+        goldilocks_score: float = 0.0,
+        target_account_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Insert a research candidate. Returns ID or None if duplicate URL in same run."""
+        candidate_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO cm_research_candidates
+                       (id, run_id, source_url, source_platform, source_title,
+                        source_channel, source_views, source_duration_seconds,
+                        source_published_at, channel_avg_views, outlier_multiplier,
+                        goldilocks_score, target_account_id, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?)""",
+                    (
+                        candidate_id, run_id, source_url, source_platform,
+                        source_title, source_channel, source_views,
+                        source_duration_seconds, source_published_at,
+                        channel_avg_views, outlier_multiplier, goldilocks_score,
+                        target_account_id, now,
+                    ),
+                )
+            return candidate_id
+        except sqlite3.IntegrityError:
+            return None
+
+    def add_research_candidates_bulk(
+        self, run_id: str, candidates: List[Dict[str, Any]]
+    ) -> int:
+        """Insert multiple candidates. Returns count of successfully inserted."""
+        count = 0
+        for c in candidates:
+            cid = self.add_research_candidate(
+                run_id=run_id,
+                source_url=c.get("source_url", ""),
+                source_platform=c.get("source_platform", "youtube"),
+                source_title=c.get("source_title", ""),
+                source_channel=c.get("source_channel", ""),
+                source_views=c.get("source_views", 0),
+                source_duration_seconds=c.get("source_duration_seconds", 0.0),
+                source_published_at=c.get("source_published_at", ""),
+                channel_avg_views=c.get("channel_avg_views", 0),
+                outlier_multiplier=c.get("outlier_multiplier", 1.0),
+                goldilocks_score=c.get("goldilocks_score", 0.0),
+                target_account_id=c.get("target_account_id"),
+            )
+            if cid:
+                count += 1
+        return count
+
+    def get_research_candidate(self, candidate_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_research_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        if d.get("gemini_brief"):
+            try:
+                d["gemini_brief"] = json.loads(d["gemini_brief"])
+            except (json.JSONDecodeError, TypeError):
+                d["gemini_brief"] = {}
+        return d
+
+    def list_research_candidates(
+        self,
+        run_id: Optional[str] = None,
+        status: Optional[str] = None,
+        target_account_id: Optional[str] = None,
+        min_outlier: Optional[float] = None,
+        mode: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """List candidates with optional filters."""
+        sql = "SELECT c.* FROM cm_research_candidates c"
+        joins = []
+        where = ["1=1"]
+        params: List[Any] = []
+
+        if mode:
+            joins.append("JOIN cm_research_runs r ON c.run_id = r.id")
+            where.append("r.mode = ?")
+            params.append(mode)
+
+        if run_id:
+            where.append("c.run_id = ?")
+            params.append(run_id)
+        if status:
+            where.append("c.status = ?")
+            params.append(status)
+        if target_account_id:
+            where.append("c.target_account_id = ?")
+            params.append(target_account_id)
+        if min_outlier is not None:
+            where.append("c.outlier_multiplier >= ?")
+            params.append(min_outlier)
+
+        sql += " " + " ".join(joins) if joins else ""
+        sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY c.goldilocks_score DESC, c.outlier_multiplier DESC LIMIT ?"
+        params.append(limit)
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results = []
+        for row in rows:
+            d = dict(row)
+            if d.get("gemini_brief"):
+                try:
+                    d["gemini_brief"] = json.loads(d["gemini_brief"])
+                except (json.JSONDecodeError, TypeError):
+                    d["gemini_brief"] = {}
+            results.append(d)
+        return results
+
+    def update_research_candidate(self, candidate_id: str, **kwargs):
+        allowed = {
+            "status", "gemini_brief", "goldilocks_score",
+            "outlier_multiplier", "content_id", "target_account_id",
+        }
+        fields, values = [], []
+        for k, v in kwargs.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                if k == "gemini_brief" and isinstance(v, dict):
+                    values.append(json.dumps(v))
+                else:
+                    values.append(v)
+        if not fields:
+            return
+        values.append(candidate_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cm_research_candidates SET {', '.join(fields)} WHERE id = ?",
+                values,
+            )
+
+    def approve_research_candidate(self, candidate_id: str) -> bool:
+        """Move candidate to 'approved' status. Returns True if updated."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """UPDATE cm_research_candidates SET status = 'approved'
+                   WHERE id = ? AND status IN ('discovered', 'briefed')""",
+                (candidate_id,),
+            )
+        if cursor.rowcount > 0:
+            self.add_research_feedback(candidate_id, "approved")
+            return True
+        return False
+
+    def reject_research_candidate(self, candidate_id: str, notes: str = "") -> bool:
+        """Move candidate to 'rejected' status. Returns True if updated."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """UPDATE cm_research_candidates SET status = 'rejected'
+                   WHERE id = ? AND status NOT IN ('rejected', 'reacted')""",
+                (candidate_id,),
+            )
+        if cursor.rowcount > 0:
+            self.add_research_feedback(candidate_id, "rejected", notes=notes)
+            return True
+        return False
+
+    def queue_research_candidate(self, candidate_id: str, queue_status: str = "queued") -> bool:
+        """Move approved candidate to queued or swipe_file_ready. Returns True if updated."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """UPDATE cm_research_candidates SET status = ?
+                   WHERE id = ? AND status = 'approved'""",
+                (queue_status, candidate_id),
+            )
+        return cursor.rowcount > 0
+
+    def candidate_url_exists(self, source_url: str, run_id: Optional[str] = None) -> bool:
+        """Check if a URL already exists as a candidate (optionally within a run)."""
+        with self._connect() as conn:
+            if run_id:
+                row = conn.execute(
+                    "SELECT 1 FROM cm_research_candidates WHERE source_url = ? AND run_id = ?",
+                    (source_url, run_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM cm_research_candidates WHERE source_url = ?",
+                    (source_url,),
+                ).fetchone()
+        return row is not None
+
+    # -------------------------------------------------------------------
+    # Research Feedback
+    # -------------------------------------------------------------------
+
+    def add_research_feedback(
+        self,
+        candidate_id: str,
+        feedback_type: str,
+        content_id: Optional[str] = None,
+        performance_views: Optional[int] = None,
+        notes: str = "",
+    ) -> str:
+        """Log a feedback event for a candidate."""
+        feedback_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO cm_research_feedback
+                   (id, candidate_id, content_id, feedback_type,
+                    performance_views, notes, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    feedback_id, candidate_id, content_id,
+                    feedback_type, performance_views, notes, now,
+                ),
+            )
+        return feedback_id
+
+    def get_research_feedback(
+        self, candidate_id: Optional[str] = None, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM cm_research_feedback WHERE 1=1"
+        params: List[Any] = []
+        if candidate_id:
+            sql += " AND candidate_id = ?"
+            params.append(candidate_id)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def backfill_feedback_views(self, candidate_id: str, views: int):
+        """Backfill performance_views on the most recent 'reacted' feedback."""
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE cm_research_feedback SET performance_views = ?
+                   WHERE candidate_id = ? AND feedback_type = 'reacted'
+                   ORDER BY created_at DESC LIMIT 1""",
+                (views, candidate_id),
+            )
+
+    # -------------------------------------------------------------------
+    # Research Sessions
+    # -------------------------------------------------------------------
+
+    def create_research_session(
+        self,
+        session_type: str,
+        marker_file_path: str = "",
+        video_file_path: str = "",
+    ) -> str:
+        """Create a research recording session. Returns session ID."""
+        session_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO cm_research_sessions
+                   (id, session_type, marker_file_path, video_file_path,
+                    status, started_at, created_at)
+                   VALUES (?, ?, ?, ?, 'recording', ?, ?)""",
+                (session_id, session_type, marker_file_path, video_file_path, now, now),
+            )
+        log.info("Created research session %s: %s", session_id, session_type)
+        return session_id
+
+    def get_research_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_research_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_research_session_by_marker(self, marker_file_path: str) -> Optional[Dict[str, Any]]:
+        if not marker_file_path:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM cm_research_sessions
+                   WHERE marker_file_path = ?
+                   ORDER BY created_at DESC
+                   LIMIT 1""",
+                (marker_file_path,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_research_sessions(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_research_sessions ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_research_session(self, session_id: str, **kwargs):
+        allowed = {
+            "marker_file_path", "video_file_path",
+            "candidate_count", "kept_count", "skipped_count",
+            "status", "error_message", "completed_at",
+        }
+        fields, values = [], []
+        for k, v in kwargs.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                values.append(v)
+        if not fields:
+            return
+        values.append(session_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cm_research_sessions SET {', '.join(fields)} WHERE id = ?",
+                values,
+            )

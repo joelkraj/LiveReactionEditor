@@ -16,15 +16,20 @@ log = logging.getLogger(__name__)
 WORKSPACE_STRUCTURE = {
     "longform": {
         "inbox": "Drop long-form recordings here for batch processing",
+        "research_inbox": "Auto-slicer longform output from research sessions",
         "processing": "Currently being analyzed/exported",
         "edited": "Finished edited exports",
         "processed": "Raw recordings moved here after successful export",
     },
     "shorts_factory": {
         "inbox": "Drop scrolling session recordings here",
+        "research_inbox": "Auto-slicer shorts output from research sessions",
         "processing": "Being analyzed for clip extraction",
         "exported": "Generated 9:16 short clips",
         "processed": "Raw recordings and markers moved here after successful export",
+    },
+    "research": {
+        "sessions": "Raw OBS recordings + marker files from research sessions",
     },
     "content_manager": {
         "ready": "Approved content ready for upload",

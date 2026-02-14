@@ -62,6 +62,11 @@ def build_agent_context(
         if matrix:
             sections.append(matrix)
 
+    # --- Uploaded / Posted Content ---
+    uploaded_section = _build_uploaded_content(db, accounts, video_analytics, max_per_channel=max_recent)
+    if uploaded_section:
+        sections.append(uploaded_section)
+
     # --- Pending Content ---
     if include_pending:
         pending = _build_pending_content(db)
@@ -285,6 +290,91 @@ def _build_topic_channel_matrix(
         best_name = acct_names.get(best_aid, "—") if best_aid else "—"
         row += f" | {best_name}"
         lines.append(row)
+
+    return "\n".join(lines)
+
+
+def _build_uploaded_content(
+    db,
+    accounts: List[Dict[str, Any]],
+    video_analytics: Dict[str, List[Dict[str, Any]]],
+    max_per_channel: int = 10,
+) -> Optional[str]:
+    """List uploaded/posted content per channel with titles, dates, and analytics."""
+    uploaded = db.get_all_content(status="uploaded")
+    if not uploaded:
+        return None
+
+    # Build account name lookup
+    acct_names = {a["id"]: a.get("name", a["id"]) for a in accounts}
+
+    # Build analytics lookup: content_id → latest analytics dict
+    analytics_by_content: Dict[str, Dict[str, Any]] = {}
+    for _aid, vids in video_analytics.items():
+        for v in vids:
+            cid = v.get("content_id")
+            if cid:
+                analytics_by_content[cid] = v
+
+    # Group by account
+    by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    unassigned: List[Dict[str, Any]] = []
+    for item in uploaded:
+        aid = item.get("account_id")
+        if aid:
+            by_account[aid].append(item)
+        else:
+            unassigned.append(item)
+
+    lines = [f"=== UPLOADED / POSTED CONTENT ({len(uploaded)} total) ==="]
+    has_any_analytics = bool(analytics_by_content)
+
+    for aid, items in by_account.items():
+        channel_name = acct_names.get(aid, aid)
+        items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
+
+        lines.append(f"\n-- {channel_name} ({len(items)} posted) --")
+
+        for item in items[:max_per_channel]:
+            cid = item["id"]
+            fname = _short_name(item.get("file_name", "?"))
+
+            # Parse title from metadata JSON
+            title = ""
+            if item.get("metadata"):
+                try:
+                    meta = json.loads(item["metadata"])
+                    title = meta.get("title", "")
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            display_name = title if title else fname
+
+            uploaded_at = _relative_time(item.get("uploaded_at", ""))
+            yt_id = item.get("youtube_video_id", "")
+            yt_tag = f" yt:{yt_id}" if yt_id and yt_id != "uploaded_no_url" else ""
+
+            # Per-video analytics if available
+            va = analytics_by_content.get(cid)
+            if va:
+                views = _fmt(va.get("views", 0))
+                ctr = va.get("ctr", 0)
+                avg_pct = va.get("avg_percentage_viewed", 0)
+                likes = va.get("likes", 0)
+                lines.append(
+                    f'[{cid}] "{display_name}" {uploaded_at}{yt_tag}'
+                    f" | {views} views {ctr:.1f}%CTR {avg_pct:.0f}%avgView {likes}likes"
+                )
+            else:
+                lines.append(f'[{cid}] "{display_name}" {uploaded_at}{yt_tag}')
+
+    if unassigned:
+        lines.append(f"\n-- Unassigned ({len(unassigned)} posted) --")
+        for item in unassigned[:5]:
+            fname = _short_name(item.get("file_name", "?"))
+            lines.append(f'[{item["id"]}] "{fname}" {_relative_time(item.get("uploaded_at", ""))}')
+
+    if not has_any_analytics and len(uploaded) > 0:
+        lines.append("\n⚠ No per-video analytics scraped yet. Suggest: run an analytics scrape to get views/CTR data.")
 
     return "\n".join(lines)
 

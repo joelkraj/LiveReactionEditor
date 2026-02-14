@@ -15,11 +15,10 @@ from typing import List, Dict, Any, Optional
 
 log = logging.getLogger(__name__)
 
-# Gemini 2.5 Flash (full) — smart enough for structured editing decisions
-SCORING_MODEL = "google/gemini-2.5-flash"
-FALLBACK_MODEL = "google/gemini-2.5-flash-lite"
-
-API_BASE = "https://openrouter.ai/api/v1"
+# Model routing handled by BodaAIClient (task="multimodal")
+# These constants kept for reference only
+SCORING_MODEL = "gemini-3-flash-preview"
+FALLBACK_MODEL = "gemini-2.5-flash-lite"
 
 # Duration constraints
 MIN_SHORT_DURATION = 15.0   # seconds
@@ -94,25 +93,6 @@ class LLMScoredCandidate:
             "thumbnail_time": round(self.thumbnail_time, 3),
         }
 
-
-def _get_api_token() -> Optional[str]:
-    """Read API token from environment or .env file."""
-    token = os.environ.get("LRE_API__TOKEN")
-    if token:
-        return token
-
-    # Try reading .env file from project root
-    for env_path in [".env", "../.env"]:
-        try:
-            with open(env_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("LRE_API__TOKEN="):
-                        return line.split("=", 1)[1].strip()
-        except FileNotFoundError:
-            continue
-
-    return None
 
 
 def _build_full_analysis_prompt(
@@ -247,49 +227,26 @@ def find_viral_moments_with_llm(
     Returns:
         List of LLMScoredCandidate, or None if LLM analysis fails
     """
-    token = _get_api_token()
-    if not token or token == "your_openrouter_api_key_here":
-        log.warning("No API token configured — skipping LLM analysis")
-        return None
-
     prompt = _build_full_analysis_prompt(mic_transcript, desktop_transcript, total_duration)
 
     log.info("Calling LLM for full video analysis (%.0fs duration)...", total_duration)
 
-    import httpx
+    from core.ai_client import get_client
+    client = get_client()
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://livereactioneditor.com",
-        "X-Title": "LiveReactionEditor",
-    }
+    try:
+        content = client.chat(
+            task="multimodal",
+            prompt=prompt,
+            max_tokens=6000,
+            temperature=0.4,
+            caller="shorts_scorer",
+        )
+        if not content:
+            log.warning("LLM returned empty response for shorts scoring")
+            return None
 
-    payload = {
-        "model": SCORING_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 6000,
-        "temperature": 0.4,
-        "response_format": {"type": "json_object"},
-    }
-
-    for model in [SCORING_MODEL, FALLBACK_MODEL]:
-        payload["model"] = model
         try:
-            log.info("Trying model: %s", model)
-            resp = httpx.post(
-                f"{API_BASE}/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout=120.0,
-            )
-
-            if resp.status_code != 200:
-                log.warning("LLM returned %d: %s", resp.status_code, resp.text[:300])
-                continue
-
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
 
             cleaned = _clean_llm_json(content)
             parsed = json.loads(cleaned)
@@ -310,13 +267,13 @@ def find_viral_moments_with_llm(
                         scored_list = []
             else:
                 log.warning("Unexpected LLM response format: %s", type(parsed))
-                continue
+                return None
 
             if not scored_list:
-                log.warning("LLM returned empty list for model %s", model)
-                continue
+                log.warning("LLM returned empty candidate list")
+                return None
 
-            log.info("LLM returned %d raw candidates from %s", len(scored_list), model)
+            log.info("LLM returned %d raw candidates", len(scored_list))
 
             # Convert to LLMScoredCandidate objects
             results: List[LLMScoredCandidate] = []
@@ -405,28 +362,24 @@ def find_viral_moments_with_llm(
                              c.title[:30], c.duration, MAX_SHORT_DURATION)
 
             if not results:
-                log.warning("All candidates from %s were under %.0fs — trying next model",
-                           model, MIN_SHORT_DURATION)
-                continue
+                log.warning("All candidates were under %.0fs", MIN_SHORT_DURATION)
+                return None
 
             # Sort by score and assign ranks
             results.sort(key=lambda c: c.score, reverse=True)
             for i, c in enumerate(results):
                 c.rank = i + 1
 
-            log.info("LLM found %d valid shorts (%.0fs+ each) via %s",
-                     len(results), MIN_SHORT_DURATION, model)
+            log.info("LLM found %d valid shorts (%.0fs+ each)",
+                     len(results), MIN_SHORT_DURATION)
             return results
 
         except json.JSONDecodeError as e:
-            log.warning("Failed to parse LLM JSON from %s: %s", model, e)
-            # Log first 500 chars of raw response for debugging
-            if 'content' in dir():
+            log.warning("Failed to parse LLM JSON: %s", e)
+            if content:
                 log.warning("Raw response start: %s", content[:500])
-            continue
-        except Exception as e:
-            log.warning("LLM analysis failed with %s: %s", model, e)
-            continue
+            return None
 
-    log.warning("All LLM models failed — falling back to energy-only detection")
-    return None
+    except Exception as e:
+        log.warning("LLM analysis failed: %s", e)
+        return None

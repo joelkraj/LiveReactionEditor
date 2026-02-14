@@ -21,6 +21,9 @@ struct CMUploadProcess(Mutex<Option<Child>>);
 /// Holds the Telegram bot Python process
 struct TelegramBotProcess(Mutex<Option<Child>>);
 
+/// Holds the Research hotkey logger Python process
+struct ResearchHotkeyProcess(Mutex<Option<Child>>);
+
 /// Get the project root directory (parent of lre-app)
 fn get_project_root() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -1145,6 +1148,86 @@ async fn sf_batch_delete_job(workspace_path: String, job_id: String) -> Result<s
 }
 
 // ---------------------------------------------------------------------------
+// Research Hotkey Logger commands
+// ---------------------------------------------------------------------------
+
+/// Start the research hotkey logger for recording sessions
+#[tauri::command]
+fn research_start_hotkey_logger(
+    research_hotkey_state: State<'_, ResearchHotkeyProcess>,
+    workspace_path: String,
+    session_type: String,
+    queue_file: Option<String>,
+) -> Result<String, String> {
+    let mut guard = research_hotkey_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Research hotkey logger already running".into());
+    }
+
+    // Build marker file path in research/sessions/
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let marker_path = std::path::Path::new(&workspace_path)
+        .join("research")
+        .join("sessions")
+        .join(format!("research_{}_markers.json", timestamp));
+
+    // Ensure directory exists
+    if let Some(parent) = marker_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create research sessions directory: {}", e))?;
+    }
+
+    let mut args = vec![
+        "-m".to_string(),
+        "core.content_manager.research_hotkey_logger".to_string(),
+        "--marker-file".to_string(),
+        marker_path.to_string_lossy().to_string(),
+        "--session-type".to_string(),
+        session_type,
+    ];
+
+    if let Some(qf) = queue_file {
+        if !qf.is_empty() {
+            args.push("--queue-file".to_string());
+            args.push(qf);
+        }
+    }
+
+    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+
+    let child = Command::new("python")
+        .args(&args_refs)
+        .current_dir(get_project_root())
+        .spawn()
+        .map_err(|e| format!("Failed to start research hotkey logger: {}", e))?;
+
+    *guard = Some(child);
+    Ok(marker_path.to_string_lossy().to_string())
+}
+
+/// Stop the research hotkey logger
+#[tauri::command]
+fn research_stop_hotkey_logger(research_hotkey_state: State<'_, ResearchHotkeyProcess>) -> Result<String, String> {
+    let mut guard = research_hotkey_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill research hotkey logger: {}", e))?;
+        Ok("Research hotkey logger stopped".into())
+    } else {
+        Ok("No research hotkey logger was running".into())
+    }
+}
+
+/// Check if research hotkey logger is running
+#[tauri::command]
+fn research_hotkey_is_running(research_hotkey_state: State<'_, ResearchHotkeyProcess>) -> bool {
+    let guard = research_hotkey_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+// ---------------------------------------------------------------------------
 // Content Manager commands
 // ---------------------------------------------------------------------------
 
@@ -1456,6 +1539,7 @@ pub fn run() {
         .manage(SFBatchProcess(Mutex::new(None)))
         .manage(CMUploadProcess(Mutex::new(None)))
         .manage(TelegramBotProcess(Mutex::new(None)))
+        .manage(ResearchHotkeyProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             start_live_chat,
             stop_live_chat,
@@ -1502,6 +1586,9 @@ pub fn run() {
             telegram_bot_start,
             telegram_bot_stop,
             telegram_bot_is_running,
+            research_start_hotkey_logger,
+            research_stop_hotkey_logger,
+            research_hotkey_is_running,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

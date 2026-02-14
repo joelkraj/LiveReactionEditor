@@ -17,8 +17,8 @@ whisper:
   desktop_vad_threshold: 0.3      # 0.0-1.0, lower = catches more speech (default 0.5)
 
 audio:
-  mic_device: null       # null = auto-detect, or specify device name
-  desktop_device: null   # null = auto-detect
+  mic_device: Wave Link MicrophoneFX       # Elgato Wave Link mic input
+  desktop_device: Wave Link Monitor         # Elgato Wave Link desktop/system audio
   sample_rate: 16000
   chunk_duration: 0.1    # seconds per audio chunk
 
@@ -45,18 +45,23 @@ server:
   http_port: 8080
 
 api:
-  # OpenRouter configuration per full_plan.md Section 4.4
+  # Legacy — kept for backward compat with live chat mock mode
   base_url: https://openrouter.ai/api/v1
   timeout: 30.0
-  
-  # Model configuration (Gemini primary - xAI blocks chat simulation prompts)
-  model: google/gemini-2.5-flash-lite  # Primary model
-  fallback_models:                     # OpenRouter fallback chain
-    - google/gemini-2.5-flash-lite
-    - google/gemini-2.0-flash-001
-    - openai/gpt-4o-mini
-    - deepseek/deepseek-chat
-  use_fallback_routing: true           # Enable OpenRouter's built-in fallback
+
+ai:
+  # Gemini Direct (primary) — picks up GEMINI_API_KEY from env
+  models:
+    strategy: gemini-3-pro-preview        # Deep reasoning + Google Search grounding
+    multimodal: gemini-3-flash-preview    # Video frames + audio analysis
+    routine: gemini-2.5-flash-lite        # Low-latency live chat
+    image_gen: gemini-2.5-flash-image     # Nano Banana thumbnail backgrounds
+
+  # OpenRouter (fallback on Gemini 429/500/503)
+  fallback_models:
+    strategy: anthropic/claude-4.6-opus
+    multimodal: anthropic/claude-4.5-sonnet
+    routine: google/gemini-2.5-flash-lite
 
 # Logging
 log_level: INFO          # DEBUG, INFO, WARNING, ERROR
@@ -64,3 +69,35 @@ log_file: null           # null = console only, or path to log file
 
 # Paths
 prompts_dir: prompts/v1
+
+# Research Pipeline
+research:
+  longform:
+    daily_target: 20
+    min_duration_seconds: 240
+    max_duration_seconds: 720
+    min_outlier_multiplier: 3.0
+    gemini_model: gemini-2.0-flash
+    preview_mode: "external_browser"
+  shorts:
+    daily_target: 100
+    min_views: 500000
+    max_age_hours: 48
+    skip_llm: true
+    preview_mode: "embedded_player"
+    embed_dimensions:
+      width: 300
+      height: 600
+  apify:
+    youtube_actor: streamers/youtube-scraper
+    tiktok_actor: clockworks/tiktok-video-scraper
+    max_results_per_query: 200
+  demand_matrix:
+    enabled: true
+    cron_hour: 2
+  session:
+    longform_slice_dir: longform/research_inbox
+    shorts_slice_dir: shorts_factory/research_inbox
+    sessions_dir: research/sessions
+    # Hotkeys: 1=start, 2=end, 3=skip, r=rec start, s=stop
+    shorts_obs_resolution: "3840x2160"

@@ -7,6 +7,7 @@ Can run as a one-shot scan or as a continuous watcher using watchdog.
 """
 
 import os
+import re
 import subprocess
 import json
 import logging
@@ -19,6 +20,9 @@ from watchdog.events import FileSystemEventHandler, FileCreatedEvent
 from .db import CMDatabase
 
 log = logging.getLogger(__name__)
+
+# Pattern: {candidate_id}_reaction.mp4 or {candidate_id}_reaction_1.mp4
+_CANDIDATE_RE = re.compile(r"^([a-f0-9]{8})_reaction(?:_\d+)?\.\w+$", re.IGNORECASE)
 
 # Video extensions to detect
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
@@ -56,12 +60,28 @@ def _probe_video(file_path: str) -> Tuple[float, int]:
     return 0.0, size
 
 
+def extract_candidate_id(file_name: str) -> Optional[str]:
+    """Extract candidate_id from a research reaction filename.
+
+    Matches patterns like: abc12345_reaction.mp4, abc12345_reaction_1.mp4
+    Returns the candidate_id or None.
+    """
+    m = _CANDIDATE_RE.match(file_name)
+    return m.group(1) if m else None
+
+
 def _classify_source(file_path: str, longs_dir: str, shorts_dir: str) -> Tuple[str, str]:
     """Determine content type and source from the file's parent directory.
 
     Returns (content_type, source).
     """
     norm = os.path.normpath(file_path).lower()
+    # Check research_inbox dirs first (more specific)
+    if "research_inbox" in norm:
+        if "longform" in norm:
+            return "longform", "research_longform"
+        elif "shorts_factory" in norm:
+            return "short", "research_shorts"
     if os.path.normpath(longs_dir).lower() in norm:
         return "longform", "editor"
     elif os.path.normpath(shorts_dir).lower() in norm:
@@ -79,10 +99,14 @@ def scan_directories(db: CMDatabase, workspace_path: str) -> int:
     """
     longs_dir = os.path.join(workspace_path, "longform", "edited")
     shorts_dir = os.path.join(workspace_path, "shorts_factory", "exported")
+    longs_research = os.path.join(workspace_path, "longform", "research_inbox")
+    shorts_research = os.path.join(workspace_path, "shorts_factory", "research_inbox")
 
     scan_targets = [
         (longs_dir, "longform", "editor"),
         (shorts_dir, "short", "shorts_factory"),
+        (longs_research, "longform", "research_longform"),
+        (shorts_research, "short", "research_shorts"),
     ]
 
     new_count = 0
@@ -122,8 +146,34 @@ def scan_directories(db: CMDatabase, workspace_path: str) -> int:
                 log.info("Scanned: %s (%s, %.1fs, %.1fMB)",
                          entry.name, content_type, duration, size / 1_048_576)
 
+                # Auto-link research candidate if filename matches pattern
+                _try_link_candidate(db, content_id, entry.name)
+
     log.info("Scan complete: %d new items added", new_count)
     return new_count
+
+
+def _try_link_candidate(db: CMDatabase, content_id: str, file_name: str):
+    """If filename matches {candidate_id}_reaction.mp4, auto-link to research candidate."""
+    cid = extract_candidate_id(file_name)
+    if not cid:
+        return
+    try:
+        candidate = db.get_research_candidate(cid)
+        if not candidate:
+            log.debug("Candidate %s from filename not found in DB", cid)
+            return
+        # Link content to candidate
+        db.update_research_candidate(cid, content_id=content_id)
+        # Log feedback
+        db.add_research_feedback(
+            candidate_id=cid,
+            feedback_type="content_linked",
+            content_id=content_id,
+        )
+        log.info("Auto-linked content %s → research candidate %s", content_id, cid)
+    except Exception as e:
+        log.warning("Failed to auto-link candidate %s: %s", cid, e)
 
 
 class _NewVideoHandler(FileSystemEventHandler):
@@ -166,6 +216,7 @@ class _NewVideoHandler(FileSystemEventHandler):
 
         if content_id:
             log.info("Watcher detected new content: %s (%s)", file_name, content_type)
+            _try_link_candidate(self.db, content_id, file_name)
 
 
 class CMContentWatcher:

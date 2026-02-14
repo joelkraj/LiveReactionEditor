@@ -4,10 +4,10 @@ AI Content Classifier — transcribe content and classify via LLM.
 Pipeline:
   1. Extract mic audio from content video
   2. Transcribe via faster-whisper (word-level)
-  3. Send transcript summary to OpenRouter LLM
+  3. Send transcript + frames + audio to Gemini (or OpenRouter fallback)
   4. Parse structured classification: topic, energy, virality, tags, time_sensitive
 
-Uses the same OpenRouter endpoint and auth as the live chat system.
+Uses BodaAIClient (Gemini-first, OpenRouter-fallback).
 """
 
 from __future__ import annotations
@@ -22,13 +22,12 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
+from core.ai_client import get_client
 
 log = logging.getLogger(__name__)
 
-# LLM config — cheap + fast model for classification
-DEFAULT_MODEL = "google/gemini-2.5-flash-lite"
-OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+# Kept for backward compat (metadata.py, strategist.py reference DEFAULT_MODEL)
+DEFAULT_MODEL = "gemini-3-flash-preview"
 MAX_TRANSCRIPT_CHARS = 3000  # truncate transcript sent to LLM
 
 # ---------------------------------------------------------------------------
@@ -279,99 +278,38 @@ def transcribe_content(
 
 def _call_llm(
     prompt: str,
-    api_token: str,
+    api_token: str = "",
     model: str = DEFAULT_MODEL,
     max_tokens: int = 500,
     images: Optional[List[str]] = None,
     audio_clips: Optional[List[Tuple[str, str]]] = None,
+    task: str = "multimodal",
+    caller: Optional[str] = None,
 ) -> Optional[str]:
-    """Make a synchronous OpenRouter API call. Returns the response text.
+    """Unified LLM call via BodaAIClient (Gemini-first, OpenRouter-fallback).
 
     Args:
         prompt: Text prompt.
-        api_token: OpenRouter API key.
-        model: Model identifier.
+        api_token: Ignored (kept for backward compat). Keys come from env.
+        model: Ignored (task-based routing picks the model).
         max_tokens: Max output tokens.
         images: Optional list of base64-encoded JPEG strings.
         audio_clips: Optional list of (base64_data, format) tuples for audio.
+        task: BodaAIClient task type ('strategy', 'multimodal', 'routine').
+        caller: Label for usage logging.
     """
-    headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://livereactioneditor.com",
-        "X-Title": "LiveReactionEditor-ContentManager",
-    }
-
-    # Build multimodal content array if media is provided
+    client = get_client()
     if images or audio_clips:
-        content_parts: List[Dict[str, Any]] = []
-
-        # Add images first (frames)
-        for img_b64 in (images or []):
-            content_parts.append({
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:image/jpeg;base64,{img_b64}",
-                },
-            })
-
-        # Add audio clips
-        for audio_b64, audio_fmt in (audio_clips or []):
-            content_parts.append({
-                "type": "input_audio",
-                "input_audio": {
-                    "data": audio_b64,
-                    "format": audio_fmt,
-                },
-            })
-
-        # Add text prompt last
-        content_parts.append({"type": "text", "text": prompt})
-
-        messages = [{"role": "user", "content": content_parts}]
         log.info("Multimodal LLM call: %d images, %d audio clips",
                  len(images or []), len(audio_clips or []))
-    else:
-        messages = [{"role": "user", "content": prompt}]
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": 0.3,
-    }
-
-    try:
-        with httpx.Client(timeout=120.0) as client:
-            resp = client.post(
-                f"{OPENROUTER_BASE}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
-            choices = data.get("choices", [])
-            if not choices:
-                log.error("LLM returned no choices")
-                return None
-
-            text = choices[0].get("message", {}).get("content", "")
-            model_used = data.get("model", model)
-            usage = data.get("usage", {})
-            log.info("LLM response (%s): %d chars, tokens: %s in / %s out",
-                     model_used, len(text),
-                     usage.get("prompt_tokens", "?"),
-                     usage.get("completion_tokens", "?"))
-            return text
-
-    except httpx.HTTPStatusError as e:
-        log.error("LLM API error %d: %s", e.response.status_code,
-                  e.response.text[:300])
-        return None
-    except Exception as e:
-        log.error("LLM call failed: %s", e)
-        return None
+    return client.chat(
+        task=task,
+        prompt=prompt,
+        images=images,
+        audio=audio_clips,
+        max_tokens=max_tokens,
+        caller=caller or "classifier",
+    )
 
 
 def _parse_classification(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -412,6 +350,57 @@ def _parse_classification(raw_text: str) -> Optional[Dict[str, Any]]:
     return data
 
 
+def _get_research_context(file_name: str) -> Optional[Dict[str, Any]]:
+    """Look up research candidate context from a reaction filename.
+
+    If the file matches {candidate_id}_reaction.mp4, queries the DB for
+    the original video's topic, tags, and reaction angle. This context
+    is injected into the classification prompt for better accuracy.
+    """
+    from .scanner import extract_candidate_id
+
+    cid = extract_candidate_id(file_name)
+    if not cid:
+        return None
+
+    try:
+        from .db import CMDatabase
+        import glob as _glob
+        # Find lre.db — try common locations
+        for candidate_path in [
+            os.path.join(os.getcwd(), "lre.db"),
+            os.path.expanduser("~/Videos/ContentBot/lre.db"),
+        ]:
+            if os.path.isfile(candidate_path):
+                db = CMDatabase(candidate_path)
+                candidate = db.get_research_candidate(cid)
+                if candidate:
+                    ctx = {
+                        "candidate_id": cid,
+                        "source_title": candidate.get("source_title", ""),
+                        "source_channel": candidate.get("source_channel", ""),
+                        "source_url": candidate.get("source_url", ""),
+                        "platform": candidate.get("platform", ""),
+                    }
+                    # Include Gemini brief fields if available
+                    brief = candidate.get("gemini_brief") or {}
+                    if isinstance(brief, str):
+                        try:
+                            brief = json.loads(brief)
+                        except (json.JSONDecodeError, TypeError):
+                            brief = {}
+                    if brief:
+                        ctx["reaction_angle"] = brief.get("reaction_angle", "")
+                        ctx["suggested_tags"] = brief.get("tags", [])
+                    log.info("Found research context for %s: %s",
+                             cid, ctx.get("source_title", "")[:50])
+                    return ctx
+                break
+    except Exception as e:
+        log.debug("Research context lookup failed: %s", e)
+    return None
+
+
 def classify_content(
     video_path: str,
     content_type: str = "short",
@@ -430,15 +419,11 @@ def classify_content(
     summary, on_screen_text, transcript, _frames, _audio_clips.
     Returns None on failure.
     """
-    # Resolve API token
-    if not api_token:
-        api_token = os.environ.get("LRE_API__TOKEN", "")
-    if not api_token:
-        log.error("No OpenRouter API token configured")
-        return None
-
     fname = os.path.basename(video_path)
     is_short = content_type == "short"
+
+    # Check for research candidate context (auto-crediting)
+    research_context = _get_research_context(fname)
 
     # Step 1: Extract video frames (both paths)
     log.info("Extracting frames from %s", fname)
@@ -470,11 +455,24 @@ def classify_content(
             transcript=truncated,
         )
 
+    # Inject research context if available (helps LLM classify accurately)
+    if research_context:
+        rc_lines = ["\n\nRESEARCH CONTEXT (this is a reaction to a known source video):"]
+        rc_lines.append(f"Source: \"{research_context.get('source_title', '')}\"")
+        rc_lines.append(f"Channel: {research_context.get('source_channel', '')}")
+        rc_lines.append(f"Platform: {research_context.get('platform', '')}")
+        if research_context.get("reaction_angle"):
+            rc_lines.append(f"Planned angle: {research_context['reaction_angle']}")
+        if research_context.get("suggested_tags"):
+            rc_lines.append(f"Suggested tags: {', '.join(research_context['suggested_tags'])}")
+        prompt += "\n".join(rc_lines)
+
     # Step 3: Call LLM with multimodal content
     raw = _call_llm(
-        prompt, api_token, model=llm_model,
+        prompt,
         images=frames if frames else None,
         audio_clips=audio_clips if audio_clips else None,
+        caller="classifier",
     )
     if not raw:
         return None

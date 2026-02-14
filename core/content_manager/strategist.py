@@ -20,7 +20,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from .classifier import _call_llm, DEFAULT_MODEL
+from core.ai_client import get_client
 from .context import build_agent_context
 from .memory import StrategyMemory
 
@@ -33,9 +33,11 @@ You are embedded in LiveReactionEditor, managing content from creation to upload
 
 YOUR CAPABILITIES:
 1. Full system state awareness (inventory, accounts, analytics, schedule, memories)
-2. Long-term memory across sessions
-3. Execute actions: schedule, upload, classify, reassign, and more
-4. Data-driven strategy for multi-channel optimization
+2. You CAN see uploaded/posted videos — titles, upload dates, YouTube IDs, and per-video analytics (views, CTR, avg view %) are in the UPLOADED / POSTED CONTENT section below
+3. If per-video analytics are missing, suggest the user run an analytics scrape — do NOT say you can't access the data
+4. Long-term memory across sessions
+5. Execute actions: schedule, upload, classify, reassign, and more
+6. Data-driven strategy for multi-channel optimization
 
 AVAILABLE ACTIONS — use ```action blocks to execute:
 - upload_now: {"action": "upload_now", "content_id": "<id>"}
@@ -50,6 +52,13 @@ AVAILABLE ACTIONS — use ```action blocks to execute:
 - generate_metadata: {"action": "generate_metadata", "content_id": "<id>"}
 - generate_thumbnail: {"action": "generate_thumbnail", "content_id": "<id>"}
 - select_thumbnail: {"action": "select_thumbnail", "content_id": "<id>", "variant_index": 0}
+- run_research: {"action": "run_research", "mode": "longform|shorts", "queries": "keyword1,keyword2", "account_id": "<optional>", "quota": 20}
+- approve_candidate: {"action": "approve_candidate", "candidate_id": "<id>"}
+- reject_candidate: {"action": "reject_candidate", "candidate_id": "<id>", "notes": "<optional reason>"}
+- queue_candidate: {"action": "queue_candidate", "candidate_id": "<id>", "queue_status": "queued|swipe_file_ready"}
+- build_research_queue: {"action": "build_research_queue", "session_type": "research_longform|research_shorts", "limit": 100}
+- start_research_session: {"action": "start_research_session", "session_type": "research_longform|research_shorts", "marker_file_path": "<optional>", "video_file_path": "<optional>"}
+- stop_research_session: {"action": "stop_research_session", "session_id": "<id>", "status": "complete|failed|cancelled", "error_message": "<optional>"}
 
 ACTION RULES:
 - ALWAYS use content_id and account_id from the SYSTEM STATE below. Never guess IDs.
@@ -177,6 +186,9 @@ def _get_action_map():
             _do_classify, _do_classify_all, _do_auto_schedule,
             _do_scan, _do_run_cycle, _do_generate_metadata,
             _do_generate_thumbnail, _do_select_thumbnail,
+            _do_research_run, _do_research_approve, _do_research_reject,
+            _do_research_queue, _do_research_build_queue,
+            _do_research_session_start, _do_research_session_stop,
         )
         _ACTION_MAP = {
             "upload_now":          lambda db, wp, p: _do_upload_now(db, p["content_id"]),
@@ -191,6 +203,13 @@ def _get_action_map():
             "generate_metadata":   lambda db, wp, p: _do_generate_metadata(db, p["content_id"]),
             "generate_thumbnail":  lambda db, wp, p: _do_generate_thumbnail(db, p["content_id"], wp),
             "select_thumbnail":    lambda db, wp, p: _do_select_thumbnail(db, p["content_id"], p.get("variant_index", 0)),
+            "run_research":        lambda db, wp, p: _do_research_run(db, wp, p["mode"], p["queries"].split(",") if isinstance(p.get("queries"), str) else p.get("queries", []), p.get("account_id"), p.get("quota")),
+            "approve_candidate":   lambda db, wp, p: _do_research_approve(db, p["candidate_id"]),
+            "reject_candidate":    lambda db, wp, p: _do_research_reject(db, p["candidate_id"], p.get("notes", "")),
+            "queue_candidate":     lambda db, wp, p: _do_research_queue(db, p["candidate_id"], p.get("queue_status", "queued")),
+            "build_research_queue": lambda db, wp, p: _do_research_build_queue(db, wp, p.get("session_type", "research_longform"), p.get("limit", 100)),
+            "start_research_session": lambda db, wp, p: _do_research_session_start(db, p.get("session_type", "research_longform"), p.get("marker_file_path", ""), p.get("video_file_path", "")),
+            "stop_research_session": lambda db, wp, p: _do_research_session_stop(db, p["session_id"], p.get("status", "complete"), p.get("error_message", "")),
         }
     return _ACTION_MAP
 
@@ -258,7 +277,7 @@ def chat(
     user_message: str,
     workspace_path: str = "",
     api_token: Optional[str] = None,
-    llm_model: str = DEFAULT_MODEL,
+    llm_model: str = "",
     source: str = "panel",
 ) -> Dict[str, Any]:
     """Send a message to the Content Strategist and get a response.
@@ -269,22 +288,23 @@ def chat(
       - notifications: List of notifications created
       - actions_executed: List of action results [{action, success, detail}]
     """
-    if not api_token:
-        api_token = os.environ.get("LRE_API__TOKEN", "")
-    if not api_token:
-        return {"response": "Error: No API token configured",
-                "memories_extracted": [], "notifications": [], "actions_executed": []}
-
     mem = StrategyMemory(db)
 
     # Store user message with source
     mem.add_message("user", user_message, source=source)
 
     # Build full prompt with rich context
-    full_prompt = SYSTEM_PROMPT + "\n\n" + _build_prompt(db, mem, user_message)
+    user_prompt = _build_prompt(db, mem, user_message)
 
-    # Call LLM
-    raw = _call_llm(full_prompt, api_token, model=llm_model, max_tokens=2000)
+    # Call LLM via BodaAIClient (strategy task → gemini-3-pro-preview)
+    client = get_client()
+    raw = client.chat(
+        task="strategy",
+        prompt=user_prompt,
+        system=SYSTEM_PROMPT,
+        max_tokens=2000,
+        caller="strategist",
+    )
     if not raw:
         return {"response": "Sorry, I couldn't get a response. Check your API connection.",
                 "memories_extracted": [], "notifications": [], "actions_executed": []}

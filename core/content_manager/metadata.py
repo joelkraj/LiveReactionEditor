@@ -4,7 +4,7 @@ Metadata Generator — generate platform-specific upload metadata via LLM.
 Takes a classified content item (with transcript + classification) and
 generates YouTube-ready metadata: titles, description, tags, pinned comment.
 
-Uses the same OpenRouter endpoint as the classifier.
+Uses BodaAIClient via classifier._call_llm wrapper.
 """
 
 from __future__ import annotations
@@ -96,6 +96,7 @@ def generate_metadata(
     llm_model: str = DEFAULT_MODEL,
     frames: Optional[List[str]] = None,
     audio_clips: Optional[List[Tuple[str, str]]] = None,
+    file_name: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Generate YouTube upload metadata from classification + multimodal context.
 
@@ -108,17 +109,12 @@ def generate_metadata(
         llm_model: LLM model to use
         frames: Optional list of base64-encoded JPEG frames from classifier
         audio_clips: Optional list of (base64_data, format) tuples for shorts
+        file_name: Original filename (used for research candidate auto-crediting)
 
     Returns:
         Dict with title variants, description, tags, pinned_comment, category.
         None on failure.
     """
-    if not api_token:
-        api_token = os.environ.get("LRE_API__TOKEN", "")
-    if not api_token:
-        log.error("No OpenRouter API token configured")
-        return None
-
     on_screen_text = classification.get("on_screen_text", "")
 
     # Build prompt - use different templates for shorts vs longform
@@ -142,9 +138,10 @@ def generate_metadata(
 
     # Call LLM with multimodal content (reuse frames/audio from classification)
     raw = _call_llm(
-        prompt, api_token, model=llm_model, max_tokens=1000,
+        prompt, max_tokens=1000,
         images=frames if frames else None,
         audio_clips=audio_clips if audio_clips else None,
+        caller="metadata",
     )
     if not raw:
         return None
@@ -154,11 +151,58 @@ def generate_metadata(
     if not metadata:
         return None
 
+    # Auto-credit source video if this is a research reaction
+    if file_name:
+        metadata = _inject_source_credit(metadata, file_name)
+
     log.info("Generated metadata: titles=[%s / %s / %s], %d tags",
              metadata.get("title_clickbait", "")[:30],
              metadata.get("title_descriptive", "")[:30],
              metadata.get("title_balanced", "")[:30],
              len(metadata.get("tags", [])))
+
+    return metadata
+
+
+def _inject_source_credit(
+    metadata: Dict[str, Any], file_name: str
+) -> Dict[str, Any]:
+    """Append source video credit to description if file is a research reaction."""
+    from .scanner import extract_candidate_id
+
+    cid = extract_candidate_id(file_name)
+    if not cid:
+        return metadata
+
+    try:
+        from .db import CMDatabase
+        import os as _os
+
+        for db_path in [
+            _os.path.join(_os.getcwd(), "lre.db"),
+            _os.path.expanduser("~/Videos/ContentBot/lre.db"),
+        ]:
+            if _os.path.isfile(db_path):
+                db = CMDatabase(db_path)
+                candidate = db.get_research_candidate(cid)
+                if candidate and candidate.get("source_url"):
+                    source_url = candidate["source_url"]
+                    source_title = candidate.get("source_title", "Original Video")
+                    source_channel = candidate.get("source_channel", "")
+
+                    credit = f"\n\n📺 Original Video: {source_title}"
+                    if source_channel:
+                        credit += f" by {source_channel}"
+                    credit += f"\n🔗 {source_url}"
+
+                    desc = metadata.get("description", "")
+                    metadata["description"] = desc + credit
+                    metadata["_source_url"] = source_url
+                    metadata["_source_candidate_id"] = cid
+                    log.info("Auto-credited source: %s", source_url)
+                break
+    except Exception as e:
+        log.debug("Source credit injection failed: %s", e)
 
     return metadata
 

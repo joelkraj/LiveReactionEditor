@@ -9,7 +9,7 @@ Every test is designed to run from the **app UI** or **Telegram**. No terminal c
 1. **Start the app:** `npx tauri dev` from `lre-app/`
 2. **Telegram:** Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, send `/start` to your bot in Telegram
 3. **Face bank (Phase E):** Place transparent-background PNG cutouts in `assets/face_bank/` — `shocked.png`, `laughing.png`, `disgusted.png`, `angry.png`, `crying.png`, `scared.png`, `excited.png`, `confused.png`
-4. **AI thumbnails (Phase E, optional):** Set `OPENAI_API_KEY` in `.env` for DALL-E 3 backgrounds (falls back to keyframe extraction without it)
+4. **AI keys:** Set `GEMINI_API_KEY` in `.env` (primary). Optionally set `OPENROUTER_API_KEY` for fallback. Thumbnails use Nano Banana (Gemini) — falls back to keyframe extraction without a key.
 
 ---
 
@@ -204,7 +204,7 @@ Three-layer AI thumbnails: AI background + face cutout + bold text overlay.
 
 ### Setup
 - [ ] Populate `assets/face_bank/` with expression PNGs (see Prerequisites)
-- [ ] Optionally set `OPENAI_API_KEY` in `.env` for AI backgrounds
+- [ ] `GEMINI_API_KEY` must be set for AI backgrounds (Nano Banana)
 
 ### Generate thumbnails via Strategist
 
@@ -234,7 +234,7 @@ Open the generated JPEGs in `thumbnails/<content_id>/`:
 - [ ] If face bank populated: face cutout on right side, ~65% height
 - [ ] Bold text overlay in upper-left, high contrast, readable at small sizes
 - [ ] Colors saturated and contrast-boosted
-- [ ] Without `OPENAI_API_KEY`: falls back to video keyframe as background — still valid composites
+- [ ] Without `GEMINI_API_KEY`: falls back to video keyframe as background — still valid composites
 
 ---
 
@@ -283,6 +283,24 @@ This is the complete happy-path test using only UI + Telegram.
 
 ---
 
+## 10. AI Health Check
+
+Quick verification that the Gemini-first AI stack is working.
+
+**In app → 🧠 Strategist tab:**
+- [ ] Type **"Hello, what models are you using?"** → response arrives (confirms Gemini Direct is reachable)
+- [ ] If Gemini is down, response still arrives via OpenRouter fallback (check logs for `gemini_fallback` warning)
+
+**Quick classification test:**
+- [ ] Drop a short video in the workspace, click 🔍 Scan, then 🧠 Classify All
+- [ ] Check logs — should show `LLM response` with Gemini model name, not OpenRouter
+
+**Thumbnail AI test:**
+- [ ] Generate thumbnails for any content → background should be AI-generated (not a keyframe)
+- [ ] Logs show `Nano Banana generated background` → confirms `gemini-2.5-flash-image` is working
+
+---
+
 ## Troubleshooting
 
 | Issue | Fix |
@@ -295,4 +313,7 @@ This is the complete happy-path test using only UI + Telegram.
 | `playwright install chromium` needed | `python -m playwright install chromium` |
 | Strategist says "I don't have context" | Run a scan first so the DB has content |
 | Thumbnails fail with no face | Populate `assets/face_bank/` with expression PNGs |
-| AI background returns None | Set `OPENAI_API_KEY` in `.env` — falls back to keyframe without it |
+| AI background returns None | Set `GEMINI_API_KEY` in `.env` — falls back to keyframe without it |
+| Gemini 429 errors in logs | Rate limited — system auto-falls back to OpenRouter. Check quota in Google Cloud console |
+| `google-genai` import error | Run `pip install google-genai` |
+| Classification returns None | Check `GEMINI_API_KEY` is valid. Try `python -c "from core.ai_client import get_client; c = get_client(); print(c.chat(task='routine', prompt='hello'))"` |

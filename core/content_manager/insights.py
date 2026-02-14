@@ -128,12 +128,6 @@ def generate_insights(
 
     Returns list of insight dicts, also stored in DB.
     """
-    if not api_token:
-        api_token = os.environ.get("LRE_API__TOKEN", "")
-    if not api_token:
-        log.error("No OpenRouter API token for insights generation")
-        return []
-
     # Build summary
     summary = _build_analytics_summary(db)
     data_str = json.dumps(summary, indent=2, default=str)
@@ -144,7 +138,7 @@ def generate_insights(
 
     prompt = INSIGHTS_PROMPT.format(data=data_str)
 
-    raw = _call_llm(prompt, api_token, model=llm_model, max_tokens=800)
+    raw = _call_llm(prompt, max_tokens=800, task="strategy", caller="insights")
     if not raw:
         return []
 

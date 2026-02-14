@@ -24,28 +24,8 @@ from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
-# Vision-capable models on OpenRouter
-VISION_MODEL = "google/gemini-2.5-flash"
-FALLBACK_VISION_MODEL = "google/gemini-2.5-flash-lite"
-
-API_BASE = "https://openrouter.ai/api/v1"
-
-
-def _get_api_token() -> Optional[str]:
-    """Read API token from environment or .env file."""
-    token = os.environ.get("LRE_API__TOKEN")
-    if token:
-        return token
-    for env_path in [".env", "../.env"]:
-        try:
-            with open(env_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("LRE_API__TOKEN="):
-                        return line.split("=", 1)[1].strip()
-        except FileNotFoundError:
-            continue
-    return None
+# Model routing handled by BodaAIClient (task="multimodal")
+VISION_MODEL = "gemini-3-flash-preview"
 
 
 def _extract_frame_base64(video_path: str, timestamp: float, max_width: int = 720) -> Optional[str]:
@@ -183,11 +163,6 @@ def run_vision_pass(
         List of {desktop_crop: {x,y,w,h}, crop_reasoning, refined_title, refined_hook_text}
         indexed by candidate position, or None if vision pass fails.
     """
-    token = _get_api_token()
-    if not token or token == "your_openrouter_api_key_here":
-        log.warning("No API token — skipping vision pass")
-        return None
-
     log.info("[Vision Pass] Extracting frames for %d candidates...", len(candidates))
 
     # Extract 1-2 key frames per candidate
@@ -230,64 +205,50 @@ def run_vision_pass(
     total_frames = sum(len(f) for f in frames.values())
     log.info("[Vision Pass] Extracted %d frames, sending to vision LLM...", total_frames)
 
-    # Build prompt and messages
+    # Build prompt with frame descriptions
     prompt = _build_vision_prompt(candidates, video_width, video_height)
-    messages = _build_vision_messages(prompt, candidates, frames)
 
-    import httpx
+    # Collect all frame base64 strings for multimodal input
+    all_frames: List[str] = []
+    for i, candidate in enumerate(candidates):
+        candidate_frames = frames.get(i, [])
+        all_frames.extend(candidate_frames)
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://livereactioneditor.com",
-        "X-Title": "LiveReactionEditor",
-    }
+    log.info("[Vision Pass] Sending %d frames to vision LLM...", len(all_frames))
 
-    payload = {
-        "model": VISION_MODEL,
-        "messages": messages,
-        "max_tokens": 2000,
-        "temperature": 0.2,
-        "response_format": {"type": "json_object"},
-    }
+    from core.ai_client import get_client
+    client = get_client()
 
-    for model in [VISION_MODEL, FALLBACK_VISION_MODEL]:
-        payload["model"] = model
-        try:
-            log.info("[Vision Pass] Trying model: %s", model)
-            resp = httpx.post(
-                f"{API_BASE}/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout=90.0,
-            )
+    try:
+        content = client.chat(
+            task="multimodal",
+            prompt=prompt,
+            images=all_frames if all_frames else None,
+            max_tokens=2000,
+            temperature=0.2,
+            caller="shorts_vision",
+        )
+        if not content:
+            log.warning("[Vision Pass] LLM returned empty response")
+            return None
 
-            if resp.status_code != 200:
-                log.warning("[Vision Pass] LLM returned %d: %s", resp.status_code, resp.text[:200])
-                continue
+        parsed = json.loads(content)
 
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+        # Extract results
+        vision_results = parsed.get("candidates", [])
+        if not vision_results:
+            log.warning("[Vision Pass] No candidates in response")
+            return None
 
-            # Extract results
-            vision_results = parsed.get("candidates", [])
-            if not vision_results:
-                log.warning("[Vision Pass] No candidates in response")
-                continue
+        log.info("[Vision Pass] Got crop regions for %d candidates", len(vision_results))
+        return vision_results
 
-            log.info("[Vision Pass] Got crop regions for %d candidates", len(vision_results))
-            return vision_results
-
-        except json.JSONDecodeError as e:
-            log.warning("[Vision Pass] JSON parse error: %s", e)
-            continue
-        except Exception as e:
-            log.warning("[Vision Pass] Failed with %s: %s", model, e)
-            continue
-
-    log.warning("[Vision Pass] All models failed — using default center crop")
-    return None
+    except json.JSONDecodeError as e:
+        log.warning("[Vision Pass] JSON parse error: %s", e)
+        return None
+    except Exception as e:
+        log.warning("[Vision Pass] Failed: %s", e)
+        return None
 
 
 def apply_vision_results(

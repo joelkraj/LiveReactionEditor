@@ -18,10 +18,11 @@ from typing import Optional
 log = logging.getLogger(__name__)
 
 # Modern Chrome user-agent to avoid YouTube's "unsupported browser" interstitial
+# Update this periodically to match current stable Chrome version
 CHROME_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/133.0.0.0 Safari/537.36"
 )
 
 

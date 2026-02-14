@@ -14,9 +14,11 @@ import asyncio
 import json
 import logging
 import os
+import random
+import re
 import time
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..human_behavior import random_delay, human_type, human_click, human_navigate
 from ..artifacts import capture_screenshot
@@ -137,6 +139,68 @@ async def upload_video(
 
 
 # ---------------------------------------------------------------------------
+# Resilient selector helpers
+# ---------------------------------------------------------------------------
+
+async def _try_selectors(
+    page,
+    selectors: List[str],
+    action: str = "click",
+    text: str = "",
+    timeout: float = 5000,
+    label: str = "element",
+) -> bool:
+    """Try multiple selectors in order. Returns True if one succeeded.
+
+    action: 'click', 'fill', 'check', 'wait'
+    """
+    for selector in selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() == 0:
+                continue
+            if not await loc.is_visible(timeout=2000):
+                continue
+
+            if action == "click":
+                await random_delay(0.3, 0.8)
+                await loc.click(timeout=timeout)
+            elif action == "fill":
+                await loc.click(timeout=timeout)
+                await random_delay(0.2, 0.4)
+                await page.keyboard.press("Control+a")
+                await random_delay(0.1, 0.2)
+                await page.keyboard.type(text, delay=random.randint(25, 70))
+            elif action == "check":
+                return True  # just confirm existence
+            elif action == "wait":
+                await loc.wait_for(state="visible", timeout=timeout)
+
+            log.debug("Selector hit for '%s': %s", label, selector)
+            return True
+        except Exception as e:
+            log.debug("Selector miss for '%s': %s → %s", label, selector, e)
+            continue
+
+    log.warning("All selectors failed for '%s': %s", label, selectors)
+    return False
+
+
+async def _get_text_from_selectors(
+    page, selectors: List[str], label: str = "text"
+) -> Optional[str]:
+    """Try selectors and return inner_text of the first match."""
+    for selector in selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=2000):
+                return (await loc.inner_text()).strip()
+        except Exception:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Individual steps
 # ---------------------------------------------------------------------------
 
@@ -145,30 +209,61 @@ async def _step_navigate(page):
     await human_navigate(page, "https://studio.youtube.com")
     await random_delay(1.0, 2.0)
 
-    # Dismiss "Improve your experience" / unsupported browser interstitial
-    try:
-        skip_link = page.locator('text="SKIP TO YOUTUBE STUDIO"')
-        if await skip_link.count() > 0:
-            await skip_link.click()
-            await random_delay(1.5, 3.0)
-            log.info("Dismissed 'unsupported browser' interstitial")
-    except Exception:
-        pass
+    # Dismiss interstitials (unsupported browser, cookie consent, etc.)
+    dismiss_selectors = [
+        'text="SKIP TO YOUTUBE STUDIO"',
+        'text="Skip to YouTube Studio"',
+        'button:has-text("Skip")',
+        'text="Got it"',
+        'button:has-text("Accept all")',
+        '[aria-label="Dismiss"]',
+    ]
+    for selector in dismiss_selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=1500):
+                await loc.click()
+                await random_delay(1.0, 2.0)
+                log.info("Dismissed interstitial: %s", selector)
+        except Exception:
+            pass
 
 
 async def _step_check_login(page, workspace_path: str, job_id: str):
     """Verify we're logged into YouTube Studio."""
-    # Check for Studio-specific elements
-    try:
-        # If we can find the studio menu or create button, we're logged in
-        await page.wait_for_selector(
-            '#create-icon, [aria-label="Create"], ytcp-button#create-icon, #menu-paper-icon-item-1',
-            timeout=10000,
-        )
-        log.info("Login verified — YouTube Studio loaded")
-        return
-    except Exception:
-        pass
+    # Check for Studio-specific elements — expanded selector list
+    studio_selectors = [
+        '#create-icon',
+        '[aria-label="Create"]',
+        'ytcp-button#create-icon',
+        '#menu-paper-icon-item-1',
+        '#dashboard-header',
+        'ytcp-button[id="upload-button"]',
+        '#upload-icon',
+        'text="Channel dashboard"',
+        'text="Channel content"',
+    ]
+    for selector in studio_selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0:
+                log.info("Login verified — YouTube Studio loaded (via %s)", selector)
+                return
+        except Exception:
+            continue
+
+    # Give the page a bit more time to load
+    await random_delay(2.0, 4.0)
+
+    # Re-check after extra wait
+    for selector in studio_selectors[:4]:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0:
+                log.info("Login verified on retry — YouTube Studio loaded")
+                return
+        except Exception:
+            continue
 
     # Check for Google login page
     login_indicators = [
@@ -176,6 +271,7 @@ async def _step_check_login(page, workspace_path: str, job_id: str):
         'input[type="password"]',
         '#identifierId',
         'text="Sign in"',
+        'text="Use your Google Account"',
     ]
     for selector in login_indicators:
         try:
@@ -190,7 +286,9 @@ async def _step_check_login(page, workspace_path: str, job_id: str):
     # Check for CAPTCHA
     captcha_indicators = [
         'iframe[src*="recaptcha"]',
+        'iframe[src*="captcha"]',
         '#captcha',
+        'text="verify you\'re not a robot"',
         'text="verify"',
     ]
     for selector in captcha_indicators:
@@ -208,6 +306,8 @@ async def _step_check_login(page, workspace_path: str, job_id: str):
         'text="2-Step Verification"',
         'text="Verify it\'s you"',
         '#totpPin',
+        'input[aria-label*="code" i]',
+        'text="Enter the code"',
     ]
     for selector in twofa_indicators:
         try:
@@ -226,197 +326,260 @@ async def _step_check_login(page, workspace_path: str, job_id: str):
 
 async def _step_open_upload(page):
     """Click the Create > Upload Video button in YouTube Studio."""
-    # Click "Create" button
-    create_selectors = [
+    # Click "Create" button — expanded selectors
+    create_clicked = await _try_selectors(page, [
         '#create-icon',
-        '[aria-label="Create"]',
         'ytcp-button#create-icon',
-    ]
-    for selector in create_selectors:
-        try:
-            if await page.locator(selector).count() > 0:
-                await human_click(page, selector)
-                break
-        except Exception:
-            continue
+        '[aria-label="Create"]',
+        'button:has-text("Create")',
+        '#create-button',
+        'ytcp-icon-button#create-icon',
+    ], action="click", label="Create button")
 
-    await random_delay(0.5, 1.0)
+    if not create_clicked:
+        # Fallback: try direct URL navigation to upload page
+        log.warning("Create button not found — trying direct upload URL")
+        await human_navigate(page, "https://studio.youtube.com/channel/UC/videos/upload")
+        await random_delay(2.0, 3.0)
+        return
 
-    # Click "Upload videos"
-    upload_selectors = [
+    await random_delay(0.5, 1.5)
+
+    # Click "Upload videos" from dropdown
+    await _try_selectors(page, [
         'text="Upload videos"',
+        'text="Upload video"',
         'tp-yt-paper-item:has-text("Upload videos")',
+        'tp-yt-paper-item:has-text("Upload video")',
         '#text-item-0',
-    ]
-    for selector in upload_selectors:
-        try:
-            if await page.locator(selector).count() > 0:
-                await human_click(page, selector)
-                break
-        except Exception:
-            continue
+        '[test-id="upload-menu-item"]',
+    ], action="click", label="Upload videos menu item")
 
     await random_delay(1.0, 2.0)
 
 
 async def _step_attach_file(page, video_path: str):
     """Attach the video file via the file input."""
-    # Find the file input (hidden but accessible)
-    file_input = page.locator('input[type="file"]')
-    await file_input.set_input_files(video_path)
-    log.info("File attached: %s", os.path.basename(video_path))
-    await random_delay(2.0, 4.0)
+    # Try multiple selectors for the file input
+    file_selectors = [
+        'input[type="file"]',
+        '#content input[type="file"]',
+        'ytcp-uploads-file-picker input[type="file"]',
+    ]
+    for selector in file_selectors:
+        try:
+            file_input = page.locator(selector).first
+            if await file_input.count() > 0:
+                await file_input.set_input_files(video_path)
+                log.info("File attached: %s", os.path.basename(video_path))
+                await random_delay(2.0, 4.0)
+                return
+        except Exception as e:
+            log.debug("File input selector %s failed: %s", selector, e)
+
+    raise RuntimeError("Could not find file input element to attach video")
 
 
 async def _step_wait_processing(page):
-    """Wait for YouTube to process the video enough to continue.
-
-    YouTube shows a progress indicator while processing. We need to wait
-    until the title field becomes editable.
-    """
+    """Wait for YouTube to process the video enough to continue."""
     log.info("Waiting for YouTube to process upload...")
 
-    # Wait for the title input to appear (means processing started)
-    try:
-        await page.wait_for_selector(
-            '#textbox[aria-label*="title" i], #textbox[aria-label*="Title" i], '
-            'ytcp-social-suggestions-textbox #textbox',
-            timeout=120000,  # 2 minutes for upload to start
-        )
-    except Exception:
-        # Try alternative: just wait for any textbox
-        await page.wait_for_selector('#textbox', timeout=120000)
+    title_selectors = [
+        '#textbox[aria-label*="title" i]',
+        '#textbox[aria-label*="Title" i]',
+        'ytcp-social-suggestions-textbox #textbox',
+        'ytcp-mention-textbox #textbox',
+        '#textbox',
+    ]
 
-    await random_delay(1.0, 2.0)
-    log.info("Upload processing started — title field available")
+    for timeout_ms in [60000, 60000, 30000]:
+        for selector in title_selectors:
+            try:
+                await page.wait_for_selector(selector, timeout=timeout_ms)
+                await random_delay(1.0, 2.0)
+                log.info("Upload processing started — title field available")
+                return
+            except Exception:
+                continue
+
+    raise RuntimeError("Title field never appeared after 2.5 minutes — upload may have failed")
 
 
 async def _step_fill_title(page, title: str):
     """Fill in the video title."""
-    # YouTube Studio's title field
     title_selectors = [
         '#textbox[aria-label*="title" i]',
+        '#textbox[aria-label*="Title" i]',
         'ytcp-social-suggestions-textbox #textbox',
+        'ytcp-mention-textbox[label*="Title" i] #textbox',
     ]
 
-    for selector in title_selectors:
+    filled = await _try_selectors(
+        page, title_selectors, action="fill", text=title, label="Title field"
+    )
+    if filled:
+        log.info("Title filled: %s", title[:60])
+    else:
+        # Last resort: find any #textbox and assume first is title
         try:
-            element = page.locator(selector).first
-            if await element.count() > 0:
-                # Clear existing title (YouTube pre-fills with filename)
-                await element.click()
-                await random_delay(0.2, 0.5)
-                await page.keyboard.press("Control+a")
-                await random_delay(0.1, 0.3)
-
-                # Type new title
-                await page.keyboard.type(title, delay=random.randint(30, 80))
-                log.info("Title filled: %s", title[:50])
-                await random_delay(0.5, 1.0)
-                return
+            first_textbox = page.locator('#textbox').first
+            await first_textbox.click()
+            await random_delay(0.2, 0.4)
+            await page.keyboard.press("Control+a")
+            await random_delay(0.1, 0.2)
+            await page.keyboard.type(title, delay=random.randint(25, 70))
+            log.info("Title filled (fallback): %s", title[:60])
         except Exception as e:
-            log.debug("Title selector %s failed: %s", selector, e)
+            log.error("Could not fill title: %s", e)
+            raise RuntimeError(f"Could not fill title: {e}")
 
-    log.warning("Could not find title field")
+    await random_delay(0.5, 1.0)
 
 
 async def _step_fill_description(page, description: str):
     """Fill in the video description."""
-    # Description is usually the second textbox
-    try:
-        textboxes = page.locator('#textbox')
-        count = await textboxes.count()
+    if not description:
+        log.info("No description to fill — skipping")
+        return
 
-        if count >= 2:
-            desc_box = textboxes.nth(1)
-            await desc_box.click()
-            await random_delay(0.2, 0.5)
+    # Description-specific selectors
+    desc_selectors = [
+        '#textbox[aria-label*="description" i]',
+        '#textbox[aria-label*="Description" i]',
+        'ytcp-mention-textbox[label*="Description" i] #textbox',
+    ]
 
-            # Type description
-            await page.keyboard.type(description[:5000], delay=random.randint(10, 40))
-            log.info("Description filled (%d chars)", min(len(description), 5000))
-            await random_delay(0.5, 1.0)
-        else:
-            log.warning("Could not find description textbox (found %d textboxes)", count)
-    except Exception as e:
-        log.warning("Description fill failed: %s", e)
+    filled = await _try_selectors(
+        page, desc_selectors, action="fill",
+        text=description[:5000], label="Description field",
+    )
+
+    if not filled:
+        # Fallback: description is usually the second #textbox
+        try:
+            textboxes = page.locator('#textbox')
+            count = await textboxes.count()
+            if count >= 2:
+                desc_box = textboxes.nth(1)
+                await desc_box.click()
+                await random_delay(0.2, 0.5)
+                await page.keyboard.type(
+                    description[:5000], delay=random.randint(8, 30)
+                )
+                filled = True
+        except Exception as e:
+            log.warning("Description fallback failed: %s", e)
+
+    if filled:
+        log.info("Description filled (%d chars)", min(len(description), 5000))
+    else:
+        log.warning("Could not fill description — continuing without it")
+
+    await random_delay(0.5, 1.0)
 
 
 async def _step_set_not_for_kids(page):
-    """Set the 'Not made for kids' radio button and ensure it's selected."""
-    try:
-        # Wait for the Made for kids section to appear
-        await page.wait_for_selector('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]', timeout=5000)
-        
-        # Click "Not made for kids" radio button
-        not_for_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]')
-        if await not_for_kids.count() > 0:
-            # Click the radio button element (not the inner input)
-            await not_for_kids.click()
-            await random_delay(0.3, 0.8)
-            
-            # Verify the radio button is actually selected by checking aria-checked
-            aria_checked = await not_for_kids.get_attribute("aria-checked")
-            if aria_checked != "true":
-                # Try clicking the label text directly
-                label = not_for_kids.locator('#radioLabel')
-                await label.click()
+    """Set the 'Not made for kids' radio button."""
+    not_for_kids_selectors = [
+        'tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]',
+        '#radioLabel:has-text("No, it\'s not made for kids")',
+        'tp-yt-paper-radio-button:has-text("not made for kids")',
+        '[name="NOT_MADE_FOR_KIDS"]',
+    ]
+
+    clicked = False
+    for selector in not_for_kids_selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0:
+                await loc.click()
                 await random_delay(0.3, 0.8)
-                aria_checked = await not_for_kids.get_attribute("aria-checked")
-            
-            if aria_checked == "true":
-                log.info("Set: Not made for kids (radio button is selected)")
-            else:
-                log.warning("Could not verify Not made for kids selection (aria-checked: %s)", aria_checked)
-                
-            # Wait a moment for YouTube to register the selection
-            await random_delay(0.5, 1.0)
-        else:
-            log.warning("Could not find Not made for kids radio button")
-                
-    except Exception as e:
-        log.debug("Not-for-kids selector failed: %s", e)
+
+                # Verify selection
+                try:
+                    aria_checked = await loc.get_attribute("aria-checked")
+                    if aria_checked == "true":
+                        log.info("Set: Not made for kids (verified)")
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+
+                # Try clicking inner label if outer didn't stick
+                try:
+                    inner = loc.locator('#radioLabel')
+                    if await inner.count() > 0:
+                        await inner.click()
+                        await random_delay(0.3, 0.5)
+                except Exception:
+                    pass
+
+                clicked = True
+                log.info("Set: Not made for kids")
+                break
+        except Exception:
+            continue
+
+    if not clicked:
+        # JS fallback — find and click the radio by its name attribute
+        try:
+            clicked = await page.evaluate("""
+                () => {
+                    const radios = document.querySelectorAll('tp-yt-paper-radio-button');
+                    for (const r of radios) {
+                        if (r.getAttribute('name') === 'VIDEO_MADE_FOR_KIDS_NOT_MFK'
+                            || (r.innerText || '').toLowerCase().includes('not made for kids')) {
+                            r.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            """)
+            if clicked:
+                log.info("Set: Not made for kids (JS fallback)")
+        except Exception as e:
+            log.warning("Not-for-kids JS fallback failed: %s", e)
+
+    if not clicked:
+        log.warning("Could not set 'Not made for kids' — may need manual check")
+
+    await random_delay(0.5, 1.0)
 
 
 async def _step_wait_for_checks(page, max_wait_s: int = 600):
-    """Wait for YouTube content checks to complete (up to max_wait_s seconds).
-
-    The bottom bar shows 'Checking X% ... Y minutes left' while in progress,
-    then changes to 'Checks complete' or 'Complete' when done.
-    """
+    """Wait for YouTube content checks to complete."""
     start = time.time()
-    poll_interval = 5  # seconds between polls
+    poll_interval = 5
 
-    log.info("Waiting for YouTube content checks to complete (max %ds)...", max_wait_s)
+    log.info("Waiting for YouTube content checks (max %ds)...", max_wait_s)
 
     while time.time() - start < max_wait_s:
-        # Check for "Complete" or "Checks complete" in the progress bar text
-        try:
-            progress_text = await page.locator('.progress-label, .checks-status, .left-actions').inner_text()
-            progress_lower = progress_text.lower()
-            if "complete" in progress_lower and "checking" not in progress_lower:
-                log.info("YouTube checks completed: %s", progress_text.strip())
-                return
-        except Exception:
-            pass
+        # Check for completion indicators
+        done_selectors = [
+            '.progress-label:has-text("complete")',
+            '.checks-status:has-text("complete")',
+            'text="Checks complete"',
+            'text="Copyright"',  # copyright tab means checks ran
+        ]
+        for sel in done_selectors:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    log.info("YouTube checks completed")
+                    return
+            except Exception:
+                pass
 
-        # Also try looking at the bottom bar that shows "Checking X%"
+        # Check if "Checking X%" is still visible
         try:
-            bottom_bar = await page.locator('.upload-status, .progress-status-text').inner_text()
-            bar_lower = bottom_bar.lower()
-            if "complete" in bar_lower and "checking" not in bar_lower:
-                log.info("YouTube checks completed (bottom bar): %s", bottom_bar.strip())
-                return
-        except Exception:
-            pass
-
-        # Broad check: look for any element containing "Checking" text
-        try:
-            checking_el = page.locator('text=/Checking \\d+%/')
+            checking_el = page.locator('text=/[Cc]hecking \\d+%/')
             if await checking_el.count() == 0:
-                # No "Checking X%" text found — checks may be done
-                log.info("No 'Checking' progress indicator found — assuming checks complete")
-                return
+                # Also check for spinner/progress bar
+                spinner = page.locator('.progress-bar, .checking-progress, ytcp-video-upload-progress')
+                if await spinner.count() == 0:
+                    log.info("No checking indicators found — assuming complete")
+                    return
         except Exception:
             pass
 
@@ -426,157 +589,406 @@ async def _step_wait_for_checks(page, max_wait_s: int = 600):
 
         await asyncio.sleep(poll_interval)
 
-    log.warning("YouTube checks did not complete within %ds — proceeding anyway", max_wait_s)
+    log.warning("Checks did not complete within %ds — proceeding anyway", max_wait_s)
 
 
 async def _step_advance_to_visibility(page):
-    """Click through the upload wizard to the Visibility step.
+    """Click through the wizard: Details → Video Elements → Checks → Visibility."""
+    next_selectors = [
+        '#next-button',
+        'ytcp-button#next-button',
+        '[aria-label="Next"]',
+        'button:has-text("Next")',
+        '#step-badge-3',  # direct visibility step badge
+    ]
 
-    YouTube Studio has a multi-step wizard: Details → Video Elements → Checks → Visibility.
-    We need to click "Next" multiple times.
-    """
     for step_name in ["Video elements", "Checks", "Visibility"]:
-        try:
-            next_btn = page.locator('#next-button, [aria-label="Next"]').first
-            await random_delay(0.5, 1.0)
-            await next_btn.click()
-            await random_delay(1.0, 2.0)
-            log.info("Advanced to: %s", step_name)
-        except Exception as e:
-            log.debug("Advance step failed: %s", e)
+        clicked = await _try_selectors(
+            page, next_selectors, action="click", label=f"Next → {step_name}"
+        )
+        if not clicked:
+            log.warning("Could not click Next for '%s' — trying to continue", step_name)
 
-        # After landing on the Checks step, wait for checks to finish
+        await random_delay(1.0, 2.5)
+
+        # After landing on Checks, wait for them to finish
         if step_name == "Checks":
             await _step_wait_for_checks(page)
 
 
 async def _step_set_visibility(page, metadata: Dict[str, Any]):
-    """Set video visibility — Public, Unlisted, Private, or Schedule."""
+    """Set video visibility — Public, Unlisted, Private, or Schedule with date/time."""
     visibility = metadata.get("visibility", "public").lower()
 
-    if visibility == "public":
-        try:
-            public_radio = page.locator('tp-yt-paper-radio-button[name="PUBLIC"]')
-            if await public_radio.count() > 0:
-                await public_radio.click()
-                log.info("Visibility: Public")
-        except Exception:
-            pass
+    visibility_map = {
+        "public": [
+            'tp-yt-paper-radio-button[name="PUBLIC"]',
+            '#public-radio-button',
+            'tp-yt-paper-radio-button:has-text("Public")',
+        ],
+        "unlisted": [
+            'tp-yt-paper-radio-button[name="UNLISTED"]',
+            '#unlisted-radio-button',
+            'tp-yt-paper-radio-button:has-text("Unlisted")',
+        ],
+        "private": [
+            'tp-yt-paper-radio-button[name="PRIVATE"]',
+            '#private-radio-button',
+            'tp-yt-paper-radio-button:has-text("Private")',
+        ],
+        "scheduled": [
+            'tp-yt-paper-radio-button[name="SCHEDULE"]',
+            '#schedule-radio-button',
+            'tp-yt-paper-radio-button:has-text("Schedule")',
+        ],
+    }
 
-    elif visibility == "unlisted":
-        try:
-            unlisted_radio = page.locator('tp-yt-paper-radio-button[name="UNLISTED"]')
-            if await unlisted_radio.count() > 0:
-                await unlisted_radio.click()
-                log.info("Visibility: Unlisted")
-        except Exception:
-            pass
+    selectors = visibility_map.get(visibility, visibility_map["public"])
+    clicked = await _try_selectors(
+        page, selectors, action="click", label=f"Visibility: {visibility}"
+    )
 
-    elif visibility == "private":
+    if clicked:
+        log.info("Visibility set: %s", visibility)
+    else:
+        # JS fallback
         try:
-            private_radio = page.locator('tp-yt-paper-radio-button[name="PRIVATE"]')
-            if await private_radio.count() > 0:
-                await private_radio.click()
-                log.info("Visibility: Private")
-        except Exception:
-            pass
+            name_map = {
+                "public": "PUBLIC", "unlisted": "UNLISTED",
+                "private": "PRIVATE", "scheduled": "SCHEDULE",
+            }
+            yt_name = name_map.get(visibility, "PUBLIC")
+            await page.evaluate(f"""
+                () => {{
+                    const radios = document.querySelectorAll('tp-yt-paper-radio-button');
+                    for (const r of radios) {{
+                        if (r.getAttribute('name') === '{yt_name}') {{
+                            r.click(); return;
+                        }}
+                    }}
+                }}
+            """)
+            log.info("Visibility set via JS: %s", visibility)
+        except Exception as e:
+            log.error("Could not set visibility: %s", e)
+            raise RuntimeError(f"Could not set visibility to {visibility}: {e}")
 
-    elif visibility == "scheduled":
-        # Click Schedule radio, then set date/time
-        try:
-            schedule_radio = page.locator('tp-yt-paper-radio-button[name="SCHEDULE"]')
-            if await schedule_radio.count() > 0:
-                await schedule_radio.click()
-                await random_delay(0.5, 1.0)
-                # Date/time pickers would need further implementation
-                log.info("Visibility: Scheduled (date picker requires manual setup)")
-        except Exception:
-            pass
+    await random_delay(0.5, 1.0)
+
+    # Handle scheduled date/time
+    if visibility == "scheduled":
+        schedule_time = metadata.get("schedule_time")  # ISO 8601 string
+        if schedule_time:
+            await _fill_schedule_datetime(page, schedule_time)
+        else:
+            log.warning("Visibility=scheduled but no schedule_time in metadata")
 
     await random_delay(0.5, 1.0)
 
 
+async def _fill_schedule_datetime(page, schedule_time: str):
+    """Fill in the schedule date and time pickers in YouTube Studio.
+
+    Args:
+        schedule_time: ISO 8601 datetime string, e.g. '2026-02-15T14:00:00-05:00'
+    """
+    from datetime import datetime as dt
+
+    try:
+        # Parse the ISO datetime
+        if isinstance(schedule_time, str):
+            sched_dt = dt.fromisoformat(schedule_time)
+        else:
+            sched_dt = schedule_time
+
+        # Format for YouTube's date input: MM/DD/YYYY
+        date_str = sched_dt.strftime("%b %d, %Y")  # e.g. "Feb 15, 2026"
+        # YouTube time picker uses HH:MM AM/PM
+        time_str = sched_dt.strftime("%I:%M %p").lstrip("0")  # e.g. "2:00 PM"
+        hour_str = sched_dt.strftime("%I").lstrip("0")  # e.g. "2"
+        minute_str = sched_dt.strftime("%M")  # e.g. "00"
+        ampm = sched_dt.strftime("%p")  # "AM" or "PM"
+
+        log.info("Setting schedule: date=%s, time=%s", date_str, time_str)
+
+        await random_delay(0.5, 1.5)
+
+        # --- DATE PICKER ---
+        # YouTube Studio shows a date input field after clicking Schedule
+        date_input_selectors = [
+            'ytcp-date-picker input',
+            '#datepicker-trigger input',
+            'input[aria-label*="date" i]',
+            'input[aria-label*="Date" i]',
+            'ytcp-date-picker #textbox',
+            '#date-picker input',
+        ]
+
+        date_filled = False
+        for selector in date_input_selectors:
+            try:
+                loc = page.locator(selector).first
+                if await loc.count() > 0 and await loc.is_visible(timeout=3000):
+                    await loc.click()
+                    await random_delay(0.3, 0.6)
+                    await page.keyboard.press("Control+a")
+                    await random_delay(0.1, 0.2)
+                    await page.keyboard.type(date_str, delay=random.randint(30, 60))
+                    await page.keyboard.press("Enter")
+                    await random_delay(0.5, 1.0)
+                    date_filled = True
+                    log.info("Schedule date filled: %s", date_str)
+                    break
+            except Exception as e:
+                log.debug("Date selector %s failed: %s", selector, e)
+
+        if not date_filled:
+            # JS fallback: try to find and set date picker value
+            try:
+                date_filled = await page.evaluate(f"""
+                    () => {{
+                        // Find the datepicker trigger and click it
+                        const trigger = document.querySelector(
+                            'ytcp-date-picker #datepicker-trigger, ytcp-date-picker'
+                        );
+                        if (trigger) {{
+                            trigger.click();
+                            return true;
+                        }}
+                        return false;
+                    }}
+                """)
+                if date_filled:
+                    await random_delay(0.5, 1.0)
+                    # Type into the now-open date field
+                    await page.keyboard.type(date_str, delay=random.randint(30, 60))
+                    await page.keyboard.press("Enter")
+                    await random_delay(0.5, 1.0)
+                    log.info("Schedule date filled (JS trigger): %s", date_str)
+            except Exception as e:
+                log.warning("Date picker JS fallback failed: %s", e)
+
+        if not date_filled:
+            log.warning("Could not fill schedule date — video may publish with wrong date")
+
+        # --- TIME PICKER ---
+        # YouTube Studio has hour/minute dropdowns or a time input
+        time_input_selectors = [
+            'ytcp-form-input-container[id*="time"] input',
+            'input[aria-label*="time" i]',
+            'input[aria-label*="Time" i]',
+            '#time-of-day-trigger input',
+            'ytcp-datetime-picker input[type="text"]',
+        ]
+
+        time_filled = False
+        for selector in time_input_selectors:
+            try:
+                loc = page.locator(selector).first
+                if await loc.count() > 0 and await loc.is_visible(timeout=3000):
+                    await loc.click()
+                    await random_delay(0.3, 0.6)
+                    await page.keyboard.press("Control+a")
+                    await random_delay(0.1, 0.2)
+                    await page.keyboard.type(time_str, delay=random.randint(30, 60))
+                    await page.keyboard.press("Enter")
+                    await random_delay(0.5, 1.0)
+                    time_filled = True
+                    log.info("Schedule time filled: %s", time_str)
+                    break
+            except Exception as e:
+                log.debug("Time selector %s failed: %s", selector, e)
+
+        if not time_filled:
+            # YouTube often uses separate dropdowns for hour/minute/AM-PM
+            # Try to find and interact with them
+            try:
+                # Look for the time-of-day container
+                time_container_selectors = [
+                    '#time-of-day-container',
+                    'ytcp-datetime-picker',
+                    '.time-picker-container',
+                ]
+                for container_sel in time_container_selectors:
+                    container = page.locator(container_sel).first
+                    if await container.count() == 0:
+                        continue
+
+                    # Find dropdowns within the time container
+                    dropdowns = container.locator('select, ytcp-dropdown-trigger, tp-yt-paper-dropdown-menu')
+                    dd_count = await dropdowns.count()
+
+                    if dd_count >= 2:
+                        # Hour dropdown
+                        await dropdowns.nth(0).click()
+                        await random_delay(0.3, 0.5)
+                        hour_option = page.locator(f'tp-yt-paper-item:has-text("{hour_str}"), option[value="{hour_str}"]').first
+                        if await hour_option.count() > 0:
+                            await hour_option.click()
+                            await random_delay(0.3, 0.5)
+
+                        # Minute dropdown
+                        await dropdowns.nth(1).click()
+                        await random_delay(0.3, 0.5)
+                        # YouTube usually offers 00, 15, 30, 45
+                        # Round to nearest available
+                        minute_val = int(minute_str)
+                        available_minutes = [0, 15, 30, 45]
+                        nearest = min(available_minutes, key=lambda x: abs(x - minute_val))
+                        nearest_str = f"{nearest:02d}"
+                        min_option = page.locator(
+                            f'tp-yt-paper-item:has-text("{nearest_str}"), option[value="{nearest_str}"]'
+                        ).first
+                        if await min_option.count() > 0:
+                            await min_option.click()
+                            await random_delay(0.3, 0.5)
+
+                        # AM/PM dropdown (if exists as 3rd)
+                        if dd_count >= 3:
+                            await dropdowns.nth(2).click()
+                            await random_delay(0.3, 0.5)
+                            ampm_option = page.locator(
+                                f'tp-yt-paper-item:has-text("{ampm}"), option[value="{ampm}"]'
+                            ).first
+                            if await ampm_option.count() > 0:
+                                await ampm_option.click()
+                                await random_delay(0.3, 0.5)
+
+                        time_filled = True
+                        log.info("Schedule time filled via dropdowns: %s:%s %s", hour_str, nearest_str, ampm)
+                        break
+
+            except Exception as e:
+                log.debug("Time dropdown fallback failed: %s", e)
+
+        if not time_filled:
+            log.warning("Could not fill schedule time — video may publish at wrong time")
+
+    except Exception as e:
+        log.error("Schedule datetime parsing/filling failed: %s", e)
+        raise RuntimeError(f"Failed to set schedule time: {e}")
+
+
 async def _step_submit(page):
-    """Click the Publish/Schedule button, handling the 'still checking' popup."""
+    """Click the Publish/Schedule button, handling popups."""
     submit_selectors = [
         '#done-button',
         'ytcp-button#done-button',
+        'ytcp-button:has-text("Publish")',
+        'ytcp-button:has-text("Schedule")',
+        'ytcp-button:has-text("Save")',
         'text="Publish"',
         'text="Schedule"',
         'text="Save"',
     ]
 
-    for selector in submit_selectors:
+    clicked = await _try_selectors(
+        page, submit_selectors, action="click", label="Submit/Publish button"
+    )
+
+    if not clicked:
+        raise RuntimeError("Could not find publish/submit button — video was NOT published")
+
+    log.info("Submit clicked")
+    await random_delay(2.0, 4.0)
+
+    # Handle popups that may appear after clicking submit
+    popup_selectors = [
+        'text="Publish anyway"',
+        'text="Schedule anyway"',
+        'ytcp-button:has-text("Publish anyway")',
+        'text="PUBLISH"',
+        'text="Yes, publish"',
+        'text="Yes, schedule"',
+    ]
+    for selector in popup_selectors:
         try:
-            btn = page.locator(selector).first
-            if await btn.count() > 0:
-                await random_delay(1.0, 2.0)
-                await btn.click()
-                log.info("Submit clicked")
+            loc = page.locator(selector).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=3000):
+                await loc.click()
+                log.info("Confirmed popup: %s", selector)
                 await random_delay(2.0, 4.0)
-
-                # Handle "We're still checking your content" popup
-                try:
-                    publish_anyway = page.locator('text="Publish anyway"')
-                    if await publish_anyway.count() > 0:
-                        await publish_anyway.click()
-                        log.info("Clicked 'Publish anyway' on still-checking popup")
-                        await random_delay(2.0, 4.0)
-                except Exception:
-                    pass
-
-                return
+                break
         except Exception:
-            continue
-
-    log.error("Could not find publish/submit button — video was NOT published")
-    raise RuntimeError("Could not find publish/submit button — video was NOT published")
+            pass
 
 
 async def _step_confirm(page) -> str:
-    """Wait for upload confirmation and extract the video URL.
+    """Wait for upload confirmation and extract the video URL."""
+    # Wait for success indicators
+    success_selectors = [
+        'a[href*="youtu"]',
+        'a[href*="youtube.com/video"]',
+        'text="Video published"',
+        'text="Scheduled"',
+        'text="Video scheduled"',
+        '.video-url-container a',
+        'a.style-scope.ytcp-video-info',
+    ]
 
-    Returns the YouTube video URL.
-    """
-    # Wait for the "Video published" or success dialog
-    try:
-        await page.wait_for_selector(
-            'a[href*="youtu"], a[href*="youtube.com/video"], '
-            'text="Video published", text="Scheduled"',
-            timeout=30000,
-        )
-    except Exception:
-        pass
+    for selector in success_selectors:
+        try:
+            await page.wait_for_selector(selector, timeout=15000)
+            break
+        except Exception:
+            continue
 
     await random_delay(1.0, 2.0)
 
-    # Try to extract video URL
-    try:
-        link = page.locator('a[href*="youtu.be"], a[href*="youtube.com/video"]').first
-        if await link.count() > 0:
-            href = await link.get_attribute("href")
-            if href:
-                log.info("Upload confirmed! Video URL: %s", href)
-                return href
-    except Exception:
-        pass
+    # Strategy 1: Find a direct link
+    link_selectors = [
+        'a[href*="youtu.be"]',
+        'a[href*="youtube.com/video"]',
+        'a[href*="studio.youtube.com/video"]',
+        '.video-url-container a',
+    ]
+    for selector in link_selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() > 0:
+                href = await loc.get_attribute("href")
+                if href and ("youtu" in href or "video" in href):
+                    log.info("Upload confirmed! URL: %s", href)
+                    return href
+        except Exception:
+            continue
 
-    # Fallback: check for video ID in the page
+    # Strategy 2: Extract video ID from page URL
     try:
         url = page.url
         if "youtube.com/video/" in url:
-            video_id = url.split("/video/")[1].split("/")[0]
+            video_id = url.split("/video/")[1].split("/")[0].split("?")[0]
             video_url = f"https://youtu.be/{video_id}"
-            log.info("Upload confirmed (from URL)! %s", video_url)
+            log.info("Upload confirmed (from page URL)! %s", video_url)
             return video_url
     except Exception:
         pass
 
-    # If we got here, the upload likely succeeded but we couldn't extract the URL
-    # Take a screenshot for manual verification
-    log.warning("Upload may have completed but no URL was extracted — verify manually")
+    # Strategy 3: Extract from page content via JS
+    try:
+        video_url = await page.evaluate("""
+            () => {
+                // Look for video ID in any link on the page
+                const links = document.querySelectorAll('a[href*="youtu"]');
+                for (const link of links) {
+                    const href = link.getAttribute('href');
+                    if (href && (href.includes('youtu.be') || href.includes('/video/'))) {
+                        return href;
+                    }
+                }
+                // Look for video ID in the URL or data attributes
+                const match = document.body.innerHTML.match(
+                    /(?:youtu\\.be\\/|youtube\\.com\\/video\\/)([a-zA-Z0-9_-]{11})/
+                );
+                if (match) return 'https://youtu.be/' + match[1];
+                return null;
+            }
+        """)
+        if video_url:
+            log.info("Upload confirmed (JS extraction)! %s", video_url)
+            return video_url
+    except Exception:
+        pass
+
+    log.warning("Upload may have completed but no URL extracted — verify manually")
     return "uploaded_no_url"
-
-
-# Need random for typing delays
-import random

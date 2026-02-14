@@ -41,7 +41,7 @@ async def scrape_channel_analytics(
     Assumes the page is already logged into Studio.
     Returns dict with channel-level metrics.
     """
-    from core.uploader.human_behavior import random_delay, human_navigate
+    from ..uploader.human_behavior import random_delay, human_navigate
 
     log.info("Scraping channel analytics for account %s", account_id)
 
@@ -91,6 +91,15 @@ async def scrape_channel_analytics(
         except Exception as e:
             log.warning("Advanced Mode table scrape failed: %s", e)
 
+        # Step 5: Scrape per-video rows from the same table
+        try:
+            video_rows = await _scrape_video_rows_from_table(page)
+            if video_rows:
+                metrics["_video_rows"] = video_rows
+                log.info("Per-video rows scraped: %d videos", len(video_rows))
+        except Exception as e:
+            log.warning("Per-video row scrape failed: %s", e)
+
     # ------------------------------------------------------------------
     # Fallback: if we got nothing useful, try the old label-based method
     # ------------------------------------------------------------------
@@ -118,7 +127,7 @@ async def scrape_video_analytics(
 
     Returns dict with video-level metrics.
     """
-    from core.uploader.human_behavior import random_delay, human_navigate
+    from ..uploader.human_behavior import random_delay, human_navigate
 
     # Extract video ID from URL if needed
     vid_id = youtube_video_id
@@ -195,7 +204,7 @@ async def run_analytics_scrape(
     Returns summary dict.
     """
     from playwright.async_api import async_playwright
-    from core.uploader.profiles import get_profile_dir, CHROME_USER_AGENT
+    from ..uploader.profiles import get_profile_dir, CHROME_USER_AGENT
 
     accounts = db.get_all_accounts()
     connected = [a for a in accounts if a.get("status") == "connected"]
@@ -209,7 +218,9 @@ async def run_analytics_scrape(
     async with async_playwright() as p:
         for account in connected:
             account_id = account["id"]
+            account_name = account.get("name", account_id)
             profile_dir = get_profile_dir(workspace_path, account_id)
+            context = None
 
             try:
                 context = await p.chromium.launch_persistent_context(
@@ -217,14 +228,23 @@ async def run_analytics_scrape(
                     headless=False,
                     viewport={"width": 1280, "height": 800},
                     user_agent=CHROME_USER_AGENT,
-                    args=["--disable-blink-features=AutomationControlled"],
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                    ],
                 )
 
                 page = context.pages[0] if context.pages else await context.new_page()
 
+                # Set a default navigation timeout to avoid infinite hangs
+                page.set_default_timeout(30000)
+
                 # Scrape channel-level metrics
                 channel_data = await scrape_channel_analytics(page, account_id)
                 results["scraped_accounts"] += 1
+
+                # Extract per-video rows before storing channel metrics
+                video_rows = channel_data.pop("_video_rows", [])
 
                 # Store channel-level analytics in DB
                 try:
@@ -232,15 +252,20 @@ async def run_analytics_scrape(
                         k: v for k, v in channel_data.items()
                         if k not in ("account_id", "scraped_at")
                     }
-                    # Try to extract subscriber count from channel page
-                    subs = await _scrape_subscriber_count(page, account.get("channel_url", ""))
-                    if subs:
-                        ch_metrics["subscribers"] = subs
+                    if not ch_metrics.get("subscribers"):
+                        subs = await _scrape_subscriber_count(
+                            page, account.get("channel_url", "")
+                        )
+                        if subs:
+                            ch_metrics["subscribers"] = subs
                     db.upsert_channel_analytics(account_id, **ch_metrics)
                 except Exception as e:
-                    log.warning("Failed to store channel analytics: %s", e)
+                    log.warning("Failed to store channel analytics for %s: %s",
+                                account_name, e)
 
-                # Find uploaded content with YouTube video IDs
+                # -----------------------------------------------------------
+                # Per-video analytics: match table rows to DB content by title
+                # -----------------------------------------------------------
                 uploaded = db.get_all_content(status="uploaded")
                 account_uploads = [
                     c for c in uploaded
@@ -249,36 +274,102 @@ async def run_analytics_scrape(
                     and c["youtube_video_id"] != "uploaded_no_url"
                 ]
 
-                for content in account_uploads[:10]:  # cap at 10 per account per scrape
-                    try:
-                        video_data = await scrape_video_analytics(
-                            page, content["youtube_video_id"],
+                if video_rows and account_uploads:
+                    for vrow in video_rows:
+                        vtitle = (vrow.get("title") or "").strip()
+                        if not vtitle:
+                            continue
+
+                        matched_content = _match_video_to_content(
+                            vtitle, account_uploads,
                         )
 
-                        # Store in DB
-                        db.add_analytics(
-                            content_id=content["id"],
-                            youtube_video_id=content["youtube_video_id"],
-                            **{k: v for k, v in video_data.items()
-                               if k not in ("youtube_video_id", "scraped_at")},
-                        )
-                        results["scraped_videos"] += 1
+                        if matched_content:
+                            try:
+                                video_metrics = {
+                                    k: v for k, v in vrow.items()
+                                    if k != "title"
+                                }
+                                db.add_analytics(
+                                    content_id=matched_content["id"],
+                                    youtube_video_id=matched_content["youtube_video_id"],
+                                    **video_metrics,
+                                )
+                                results["scraped_videos"] += 1
+                                log.info("Stored per-video analytics: %s → %s",
+                                         vtitle[:40], video_metrics)
+                            except Exception as e:
+                                log.warning("Failed to store video analytics for '%s': %s",
+                                            vtitle[:40], e)
+                        else:
+                            log.debug("No DB match for video row: '%s'", vtitle[:40])
 
-                    except Exception as e:
-                        log.error("Video analytics failed for %s: %s",
-                                  content["file_name"], e)
-                        results["errors"].append(str(e))
-
-                await context.close()
+                elif not video_rows:
+                    # Fallback: navigate to each video's analytics page
+                    for content in account_uploads[:10]:
+                        try:
+                            video_data = await scrape_video_analytics(
+                                page, content["youtube_video_id"],
+                            )
+                            db.add_analytics(
+                                content_id=content["id"],
+                                youtube_video_id=content["youtube_video_id"],
+                                **{k: v for k, v in video_data.items()
+                                   if k not in ("youtube_video_id", "scraped_at")},
+                            )
+                            results["scraped_videos"] += 1
+                        except Exception as e:
+                            log.error("Video analytics failed for %s: %s",
+                                      content["file_name"], e)
+                            results["errors"].append(str(e))
 
             except Exception as e:
                 log.error("Analytics scrape failed for account %s: %s",
-                          account["name"], e)
-                results["errors"].append(f"{account['name']}: {e}")
+                          account_name, e)
+                results["errors"].append(f"{account_name}: {e}")
 
-    log.info("Analytics scrape complete: %d accounts, %d videos",
-             results["scraped_accounts"], results["scraped_videos"])
+            finally:
+                # Always close context to prevent resource leaks
+                if context:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+
+    log.info("Analytics scrape complete: %d accounts, %d videos, %d errors",
+             results["scraped_accounts"], results["scraped_videos"],
+             len(results["errors"]))
     return results
+
+
+def _match_video_to_content(
+    vtitle: str,
+    account_uploads: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Fuzzy-match a YouTube video title to a content item in the DB."""
+    vtitle_lower = vtitle.lower().strip()
+
+    for content in account_uploads:
+        meta_title = ""
+        if content.get("metadata"):
+            try:
+                meta = json.loads(content["metadata"])
+                meta_title = meta.get("title", "")
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        fname = (content.get("file_name") or "").replace(".mp4", "").replace(".mkv", "").replace(".mov", "")
+        meta_lower = meta_title.lower().strip()
+        fname_lower = fname.lower().strip()
+
+        if (vtitle_lower == meta_lower
+                or vtitle_lower in meta_lower
+                or meta_lower in vtitle_lower
+                or vtitle_lower in fname_lower
+                or fname_lower in vtitle_lower):
+            return content
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -288,65 +379,107 @@ async def run_analytics_scrape(
 async def _scrape_overview_header(page) -> Dict[str, Any]:
     """Scrape the big header numbers from the analytics overview page.
 
-    The overview page shows cards like:
-        Views      Watch time (hours)    Subscribers
-        868        2.9                   —
+    YouTube Studio overview has yta-latest-activity-card elements, each with:
+    - A label (e.g. "Views", "Watch time (hours)", "Subscribers")
+    - .metric-value.style-scope.yta-latest-activity-card for the number
 
-    Returns dict with views_28d, watch_time_hours_28d, subscribers_28d.
+    Also scrapes the channel subscriber count shown in the sidebar/header.
+
+    Returns dict with subscribers (total), views_28d, watch_time_hours_28d.
     """
-    from core.uploader.human_behavior import random_delay
-
     result: Dict[str, Any] = {}
 
-    # YouTube Studio overview uses metric cards with a label + value pattern.
-    # The cards are typically inside a container with class containing
-    # "metric" or "data-label". We try multiple selector strategies.
+    # ------------------------------------------------------------------
+    # Strategy A: page.evaluate() — yta-latest-activity-card elements
+    # ------------------------------------------------------------------
+    try:
+        cards = await page.evaluate("""
+            () => {
+                const out = [];
+                const cards = document.querySelectorAll(
+                    'yta-latest-activity-card'
+                );
+                for (const card of cards) {
+                    const label = (card.innerText || '').trim();
+                    const valueEl = card.querySelector(
+                        '.metric-value'
+                    );
+                    const value = valueEl
+                        ? valueEl.textContent.trim() : null;
+                    out.push({ label, value });
+                }
+                return out;
+            }
+        """)
 
-    # Strategy A: look for the three well-known overview labels and grab
-    # the sibling/parent text that contains the numeric value.
-    label_map = {
-        "Views": "views_28d",
-        "Watch time (hours)": "watch_time_hours_28d",
-        "Subscribers": "subscribers_28d",
-    }
+        log.info("Overview cards: %s", cards)
 
-    for label_text, key in label_map.items():
-        try:
-            # YouTube Studio uses yt-formatted-string and span elements.
-            # Look for elements whose text matches the label exactly.
-            candidates = page.locator(f'text="{label_text}"')
-            count = await candidates.count()
-            for i in range(min(count, 3)):
-                el = candidates.nth(i)
-                # Walk up to the card container and grab all text
-                parent = el.locator("xpath=ancestor::*[contains(@class,'metric') or contains(@class,'card') or contains(@class,'data')]")
-                if await parent.count() == 0:
-                    parent = el.locator("xpath=../..")
-                text = await parent.first.inner_text()
-                lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
-                for ln in lines:
-                    if ln != label_text and _looks_like_number(ln):
-                        if "hours" in label_text.lower() or key.endswith("hours_28d"):
-                            result[key] = _parse_watch_time(ln)
-                        else:
-                            result[key] = _parse_metric_number(ln)
-                        break
-                if key in result:
+        label_map = {
+            "views": "views_28d",
+            "watch time (hours)": "watch_time_hours_28d",
+            "watch time": "watch_time_hours_28d",
+            "subscribers": "subscribers_28d",
+        }
+
+        for card in cards:
+            label = (card.get("label") or "").lower()
+            value = card.get("value")
+            if not value:
+                continue
+            for known_label, key in label_map.items():
+                if known_label in label:
+                    if "hours" in known_label or key.endswith("hours_28d"):
+                        result[key] = _parse_watch_time(value)
+                    else:
+                        result[key] = _parse_metric_number(value)
                     break
-        except Exception:
-            continue
 
-    # Strategy B: aria-label fallback
-    if "views_28d" not in result:
-        try:
-            el = page.locator('[aria-label*="Views" i]').first
-            if await el.count() > 0:
-                aria = await el.get_attribute("aria-label") or ""
-                num = re.search(r'[\d,]+', aria.replace("Views", ""))
-                if num:
-                    result["views_28d"] = _parse_metric_number(num.group())
-        except Exception:
-            pass
+    except Exception as e:
+        log.warning("Overview card JS extraction failed: %s", e)
+
+    # ------------------------------------------------------------------
+    # Strategy B: Scrape total subscriber count from sidebar/header
+    # The channel subscriber count appears as a large number, often in
+    # a card or header element separate from the 28d overview cards.
+    # ------------------------------------------------------------------
+    try:
+        subs_total = await page.evaluate("""
+            () => {
+                // Look for subscriber count in channel header / sidebar
+                // Common patterns:
+                // 1. yta-latest-activity-card with "Subscribers" label
+                //    → .metric-value has the total count
+                // 2. Subscriber count in channel banner area
+                const cards = document.querySelectorAll(
+                    'yta-latest-activity-card'
+                );
+                for (const card of cards) {
+                    const text = (card.innerText || '').toLowerCase();
+                    if (text.includes('subscriber')) {
+                        const valEl = card.querySelector('.metric-value');
+                        if (valEl) return valEl.textContent.trim();
+                    }
+                }
+                // Fallback: look for prominent subscriber display
+                const selectors = [
+                    '.subscriber-count',
+                    '[class*="subscriber"] .metric-value',
+                    '[class*="subscriber"] [class*="value"]',
+                ];
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el) return el.textContent.trim();
+                }
+                return null;
+            }
+        """)
+        if subs_total:
+            parsed = _parse_metric_number(subs_total)
+            if parsed and parsed > 0:
+                result["subscribers"] = parsed
+                log.info("Total subscriber count from overview: %s", parsed)
+    except Exception as e:
+        log.debug("Subscriber count extraction failed: %s", e)
 
     return result
 
@@ -356,7 +489,7 @@ async def _navigate_to_advanced_mode(page) -> bool:
 
     Returns True if we successfully landed on the Advanced Mode page.
     """
-    from core.uploader.human_behavior import random_delay
+    from ..uploader.human_behavior import random_delay
 
     # The "See more" link is at the bottom of the chart section
     see_more_selectors = [
@@ -425,7 +558,7 @@ async def _enable_extra_metrics(page):
     - Inside that dialog: ytcp-checkbox-lit elements with div.label text
     - Close button: ytcp-icon-button#close-button[aria-label="Close"]
     """
-    from core.uploader.human_behavior import random_delay
+    from ..uploader.human_behavior import random_delay
 
     # ------------------------------------------------------------------
     # Step 1: Click the Metrics dropdown trigger (#metric-picker)
@@ -606,7 +739,7 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
 
     Returns dict with mapped metric keys.
     """
-    from core.uploader.human_behavior import random_delay
+    from ..uploader.human_behavior import random_delay
 
     result: Dict[str, Any] = {}
 
@@ -892,6 +1025,7 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
         "Watch time (hours)": ("watch_time_hours_28d", "watch_time"),
         "Watch time": ("watch_time_hours_28d", "watch_time"),
         "Subscribers": ("subscribers_28d", "number"),
+        "Subscribers gained": ("subscribers_28d", "number"),
         "Impressions": ("impressions_28d", "number"),
         "Impressions click-through rate": ("ctr_28d", "percentage"),
         "Average view duration": ("avg_view_duration_seconds", "duration"),
@@ -961,6 +1095,155 @@ async def _scrape_advanced_mode_table(page) -> Dict[str, Any]:
     return result
 
 
+async def _scrape_video_rows_from_table(page, headers: List[str] = None) -> List[Dict[str, Any]]:
+    """Scrape per-video metrics from ALL non-Total rows in Advanced Mode.
+
+    Each yta-explore-table-row has:
+    - A video title in the dimension/content column
+    - Metric values in .value.debug-metric-value elements
+
+    Args:
+        page: Playwright page on Advanced Mode
+        headers: Already-extracted metric headers (reuse from Total row scrape)
+
+    Returns list of dicts: [{title, views, watch_time_hours, ...}, ...]
+    """
+    video_rows: List[Dict[str, Any]] = []
+
+    # Per-video header → key mapping (uses cm_analytics column names)
+    header_to_key = {
+        "Views": ("views", "number"),
+        "Watch time (hours)": ("watch_time_hours", "watch_time"),
+        "Watch time": ("watch_time_hours", "watch_time"),
+        "Subscribers": ("subscribers_gained", "number"),
+        "Subscribers gained": ("subscribers_gained", "number"),
+        "Impressions": ("impressions", "number"),
+        "Impressions click-through rate": ("ctr", "percentage"),
+        "Average view duration": ("avg_view_duration_seconds", "duration"),
+        "Average percentage viewed": ("avg_percentage_viewed", "percentage"),
+        "Engaged views": ("engaged_views", "number"),
+    }
+
+    # Get headers if not provided
+    if not headers:
+        try:
+            headers = await page.evaluate("""
+                () => {
+                    const out = [];
+                    document.querySelectorAll(
+                        'yta-explore-table-header-cell'
+                    ).forEach(cell => {
+                        const el = cell.querySelector(
+                            '.debug-metric-title, #header-title'
+                        );
+                        if (el) out.push(el.textContent.trim());
+                    });
+                    return out;
+                }
+            """)
+        except Exception:
+            headers = []
+
+    skip_headers = {"Content", "Duration", "Publish date", "", "Video"}
+    metric_headers = [
+        h for h in headers
+        if h not in skip_headers and not h.lower().startswith("video")
+    ]
+
+    try:
+        rows_data = await page.evaluate("""
+            () => {
+                const rows = document.querySelectorAll(
+                    'yta-explore-table-row'
+                );
+                const out = [];
+                for (const row of rows) {
+                    const text = (row.innerText || '').trim();
+                    // Skip the Total row
+                    if (text.match(/^Total\\b/)) continue;
+                    // Skip empty rows
+                    if (!text) continue;
+
+                    // Get video title from dimension column
+                    const titleEl = row.querySelector(
+                        '.title-text, .dimension-column .title, '
+                        + 'a.video-title, [class*="title"]'
+                    );
+                    let title = titleEl
+                        ? titleEl.textContent.trim() : '';
+                    // Fallback: first line of text
+                    if (!title) {
+                        const lines = text.split('\\n')
+                            .map(s => s.trim()).filter(Boolean);
+                        title = lines[0] || '';
+                    }
+                    // Skip if no title
+                    if (!title) continue;
+
+                    // Get metric values
+                    let vals = row.querySelectorAll(
+                        '.value.debug-metric-value'
+                    );
+                    if (vals.length === 0) {
+                        vals = row.querySelectorAll('.debug-metric-value');
+                    }
+                    const values = [];
+                    vals.forEach(v => {
+                        values.push(v.textContent.trim());
+                    });
+
+                    out.push({ title, values });
+                }
+                return out;
+            }
+        """)
+
+        log.info("Per-video rows found: %d", len(rows_data))
+
+        for row in rows_data:
+            title = row.get("title", "")
+            values = row.get("values", [])
+            if not values:
+                continue
+
+            video_data: Dict[str, Any] = {"title": title}
+
+            if metric_headers:
+                for i, header in enumerate(metric_headers):
+                    if i >= len(values):
+                        break
+                    raw = values[i]
+                    mapping = header_to_key.get(header)
+                    if not mapping:
+                        for known, m in header_to_key.items():
+                            if (known.lower() in header.lower()
+                                    or header.lower() in known.lower()):
+                                mapping = m
+                                break
+                    if mapping:
+                        key, ptype = mapping
+                        try:
+                            if ptype == "number":
+                                video_data[key] = _parse_metric_number(raw)
+                            elif ptype == "watch_time":
+                                video_data[key] = _parse_watch_time(raw)
+                            elif ptype == "duration":
+                                video_data[key] = _parse_duration_to_seconds(raw)
+                            elif ptype == "percentage":
+                                video_data[key] = _parse_percentage(raw)
+                        except Exception:
+                            pass
+
+            video_rows.append(video_data)
+            log.debug("Video row: %s → %s", title[:40],
+                      {k: v for k, v in video_data.items() if k != "title"})
+
+    except Exception as e:
+        log.warning("Per-video row extraction failed: %s", e)
+
+    return video_rows
+
+
 # ---------------------------------------------------------------------------
 # Metric parsing helpers
 # ---------------------------------------------------------------------------
@@ -970,7 +1253,7 @@ async def _scrape_subscriber_count(page, channel_url: str) -> Optional[int]:
     if not channel_url:
         return None
     try:
-        from core.uploader.human_behavior import random_delay, human_navigate
+        from ..uploader.human_behavior import random_delay, human_navigate
         await human_navigate(page, channel_url)
         await random_delay(2.0, 3.0)
 

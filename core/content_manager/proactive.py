@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from .memory import StrategyMemory
-from .classifier import _call_llm, DEFAULT_MODEL
+from core.ai_client import get_client
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ Rules:
 - For notifications: omit actions array.
 - Flag time-sensitive content (news, drama, trending) as urgent with short auto-execute (15min).
 
-Available actions: upload_now, schedule, reschedule, reassign, classify, classify_all, auto_schedule, scan, run_cycle, generate_metadata
+Available actions: upload_now, schedule, reschedule, reassign, classify, classify_all, auto_schedule, scan, run_cycle, generate_metadata, run_research, approve_candidate, reject_candidate
 
 --- SYSTEM STATE ---
 {state}
@@ -68,7 +68,7 @@ def check_and_notify(
     db,
     workspace_path: str = "",
     api_token: Optional[str] = None,
-    llm_model: str = DEFAULT_MODEL,
+    llm_model: str = "",
     telegram_notifier=None,
 ) -> Dict[str, Any]:
     """Check system state: generate notifications and proposals, auto-execute due proposals.
@@ -78,15 +78,13 @@ def check_and_notify(
       - proposals: List of new proposals created
       - auto_executed: List of proposals that were auto-executed
     """
-    if not api_token:
-        api_token = os.environ.get("LRE_API__TOKEN", "")
-    if not api_token:
-        return {"notifications": [], "proposals": [], "auto_executed": []}
-
     mem = StrategyMemory(db)
 
     # --- Phase 1: Auto-execute due proposals ---
     auto_executed = _auto_execute_due(db, mem, workspace_path)
+
+    # --- Phase 1.5: Nightly research pipeline ---
+    research_notifs = _research_pipeline_check(db, workspace_path, telegram_notifier)
 
     # --- Phase 2: Rule-based checks ---
     rule_notifs = _rule_based_checks(db, mem)
@@ -95,7 +93,7 @@ def check_and_notify(
     llm_items = _llm_proactive_check(db, mem, workspace_path, api_token, llm_model)
 
     # Separate into notifications and proposals
-    all_notifs = rule_notifs
+    all_notifs = rule_notifs + research_notifs
     new_proposals = []
 
     for item in llm_items:
@@ -235,7 +233,216 @@ def _rule_based_checks(db, mem: StrategyMemory) -> List[Dict[str, Any]]:
                 "telegram": False,
             })
 
+    # Check: research candidate queue running low
+    try:
+        approved = db.list_research_candidates(status="approved", limit=100)
+        queued = db.list_research_candidates(status="queued", limit=100)
+        active_research = len(approved) + len(queued)
+        if active_research < 5:
+            notifications.append({
+                "title": "🔬 Research queue running low",
+                "message": f"Only {active_research} approved/queued research candidates. "
+                           f"Run /research_long or /research_shorts to refill.",
+                "priority": "medium",
+                "action_type": "research",
+                "telegram": True,
+            })
+    except Exception as e:
+        log.debug("Research queue check failed: %s", e)
+
     return notifications
+
+
+def _research_pipeline_check(
+    db,
+    workspace_path: str,
+    telegram_notifier=None,
+) -> List[Dict[str, Any]]:
+    """Run nightly demand matrix + research pipeline if configured.
+
+    Only triggers if:
+    - demand_matrix.enabled is true in config
+    - Current hour matches cron_hour (default 2 AM)
+    - No research run completed in the last 20 hours
+    """
+    import asyncio
+    notifications = []
+    now = datetime.now(timezone.utc)
+
+    # Check if demand matrix is enabled
+    try:
+        import yaml
+        config_path = os.path.join(os.path.dirname(__file__), "..", "..", "config.defaults.yaml")
+        if os.path.exists(config_path):
+            with open(config_path) as f:
+                config = yaml.safe_load(f) or {}
+        else:
+            config = {}
+        research_cfg = config.get("research", {})
+        dm_cfg = research_cfg.get("demand_matrix", {})
+        if not dm_cfg.get("enabled", False):
+            return []
+        cron_hour = dm_cfg.get("cron_hour", 2)
+    except Exception:
+        return []
+
+    # Check if it's the right hour (allow ±30min window)
+    if now.hour != cron_hour:
+        return []
+
+    # Check if we already ran today
+    recent_runs = db.list_research_runs(limit=1)
+    if recent_runs:
+        last_run_time = recent_runs[0].get("started_at", "")
+        if last_run_time:
+            try:
+                last_dt = datetime.fromisoformat(last_run_time.replace("Z", "+00:00"))
+                hours_since = (now - last_dt).total_seconds() / 3600
+                if hours_since < 20:
+                    return []  # Already ran recently
+            except (ValueError, TypeError):
+                pass
+
+    # Execute demand matrix
+    log.info("Nightly research pipeline triggered (hour=%d)", now.hour)
+    try:
+        from .demand_matrix import execute_demand_matrix
+        result = execute_demand_matrix(db, workspace_path=workspace_path)
+
+        total = result.get("total_candidates_stored", 0)
+        order_count = len(result.get("orders", []))
+
+        if total > 0:
+            notif = {
+                "title": "🔬 Nightly research complete",
+                "message": f"{order_count} demand orders → {total} new candidates stored. "
+                           f"Review with /research_top or in the Research tab.",
+                "priority": "medium",
+                "action_type": "research",
+                "telegram": True,
+            }
+            notifications.append(notif)
+
+            # Send detailed approval deck to Telegram
+            if telegram_notifier:
+                _send_approval_deck(db, telegram_notifier, result)
+        elif order_count > 0:
+            notifications.append({
+                "title": "🔬 Research ran but found nothing new",
+                "message": f"{order_count} demand orders executed but 0 new candidates survived filters. "
+                           f"Consider adjusting thresholds.",
+                "priority": "low",
+                "action_type": "research",
+                "telegram": False,
+            })
+
+    except Exception as e:
+        log.error("Nightly research pipeline failed: %s", e)
+        notifications.append({
+            "title": "❌ Research pipeline failed",
+            "message": str(e)[:200],
+            "priority": "high",
+            "action_type": "research",
+            "telegram": True,
+        })
+
+    return notifications
+
+
+def _send_approval_deck(db, telegram_notifier, result: Dict[str, Any]):
+    """Send top longform candidates as Telegram Approval Deck cards."""
+    import asyncio
+
+    # Get top longform candidates from the latest runs
+    run_ids = []
+    for r in result.get("runs", []):
+        run_result = r.get("result", {})
+        if run_result.get("run_id") and r.get("order", {}).get("mode") == "longform":
+            run_ids.append(run_result["run_id"])
+
+    if not run_ids:
+        return
+
+    candidates = []
+    for run_id in run_ids:
+        batch = db.list_research_candidates(run_id=run_id, limit=10)
+        candidates.extend(batch)
+
+    # Sort by goldilocks_score descending
+    candidates.sort(key=lambda c: c.get("goldilocks_score", 0), reverse=True)
+
+    for candidate in candidates[:5]:
+        card = _format_approval_card(candidate)
+        try:
+            asyncio.run(telegram_notifier.send_message(card))
+        except Exception as e:
+            log.debug("Failed to send approval card: %s", e)
+
+
+def _format_approval_card(candidate: Dict[str, Any]) -> str:
+    """Format a single candidate as a Telegram Approval Deck card."""
+    title = candidate.get("source_title", "Untitled")[:60]
+    channel = candidate.get("source_channel", "?")
+    views = candidate.get("source_views", 0)
+    duration = candidate.get("source_duration_seconds", 0)
+    outlier = candidate.get("outlier_multiplier", 1.0)
+    score = candidate.get("goldilocks_score", 0)
+    cid = candidate.get("id", "?")[:8]
+    url = candidate.get("source_url", "")
+
+    # Format duration
+    mins = int(duration // 60)
+    secs = int(duration % 60)
+    dur_str = f"{mins}:{secs:02d}"
+
+    # Format views
+    if views >= 1_000_000:
+        views_str = f"{views / 1_000_000:.1f}M"
+    elif views >= 1_000:
+        views_str = f"{views / 1_000:.0f}K"
+    else:
+        views_str = str(views)
+
+    # Parse brief if available
+    brief = candidate.get("gemini_brief")
+    brief_section = ""
+    if brief:
+        if isinstance(brief, str):
+            try:
+                brief = json.loads(brief)
+            except (json.JSONDecodeError, TypeError):
+                brief = None
+        if isinstance(brief, dict):
+            angle = brief.get("reaction_angle", "")
+            hook = brief.get("viral_hook", "")
+            pauses = brief.get("pause_timestamps", [])
+            thumb = brief.get("suggested_thumbnail_text", "")
+            confidence = brief.get("confidence", 0)
+
+            parts = []
+            if angle:
+                parts.append(f"\n\n🧠 <b>Reaction Angle:</b>\n\"{angle}\"")
+            if hook:
+                parts.append(f"\n🎣 <b>Hook:</b> \"{hook}\"")
+            if pauses:
+                parts.append(f"\n⏸ <b>Pause at:</b> {' | '.join(str(p) for p in pauses)}")
+            if thumb:
+                parts.append(f"\n🖼 <b>Thumbnail:</b> \"{thumb}\"")
+            if confidence:
+                parts.append(f"\n📊 Confidence: {confidence:.0%}")
+            brief_section = "".join(parts)
+
+    card = (
+        f"🎯 <b>LONGFORM CANDIDATE</b> [{outlier:.1f}x outlier]\n"
+        f"{'━' * 25}\n"
+        f"📺 \"{title}\"\n"
+        f"⏱ {dur_str} | 👁 {views_str} views | 📊 Score: {score:.0f}\n"
+        f"📡 {channel}"
+        f"{brief_section}\n\n"
+        f"🔗 {url}\n\n"
+        f"Reply: <code>approve {cid}</code> or <code>reject {cid}</code>"
+    )
+    return card
 
 
 def _llm_proactive_check(
@@ -278,7 +485,13 @@ def _llm_proactive_check(
         hours_since_upload=f"{hours_since_upload:.0f}",
     )
 
-    raw = _call_llm(prompt, api_token, model=llm_model, max_tokens=800)
+    client = get_client()
+    raw = client.chat(
+        task="strategy",
+        prompt=prompt,
+        max_tokens=800,
+        caller="proactive",
+    )
     if not raw:
         return []
 

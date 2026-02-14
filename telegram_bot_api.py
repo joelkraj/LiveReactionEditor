@@ -180,6 +180,10 @@ class CMTelegramBot:
             "metadata": self._cmd_metadata_all,
             "cancel": self._cmd_cancel,
             "resume": self._cmd_resume,
+            "research_long": self._cmd_research_long,
+            "research_shorts": self._cmd_research_shorts,
+            "research_top": self._cmd_research_top,
+            "research_demand": self._cmd_research_demand,
         }
         for cmd_name, handler in commands.items():
             app.add_handler(CommandHandler(cmd_name, handler))
@@ -250,6 +254,11 @@ class CMTelegramBot:
             "\n<b>Jobs</b>\n"
             "/cancel &lt;job_id&gt; — Cancel upload job\n"
             "/resume &lt;job_id&gt; — Resume stuck job\n"
+            "\n<b>Research</b>\n"
+            "/research_long &lt;queries&gt; — Run longform research\n"
+            "/research_shorts &lt;queries&gt; — Run shorts research\n"
+            "/research_top — Show top research candidates\n"
+            "/research_demand — Generate demand matrix (dry run)\n"
             "\n<b>Chat</b>\n"
             "Just type any message → talks to your AI strategist\n",
             parse_mode="HTML",
@@ -501,6 +510,200 @@ class CMTelegramBot:
         else:
             await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
 
+    # --- Research commands ---
+
+    async def _cmd_research_long(self, update, context):
+        if not self._auth(update): return
+        queries = " ".join(context.args) if context.args else ""
+        if not queries:
+            await update.message.reply_text(
+                "Usage: /research_long crypto drama, SEC lawsuit\n"
+                "Comma-separated search queries"
+            )
+            return
+        await update.message.reply_text(f"🔬 Running longform research: {queries}...")
+        result = _run_cm(self.workspace_path, "research_run", [
+            "--mode", "longform", "--queries", queries,
+        ])
+        if result.get("success"):
+            stored = result.get("stored", 0)
+            raw = result.get("raw_scraped", 0)
+            filtered = result.get("after_filter", 0)
+            await update.message.reply_text(
+                f"✅ <b>Longform Research Complete</b>\n"
+                f"🔍 Scraped: {raw} videos\n"
+                f"📊 After filter: {filtered}\n"
+                f"💾 Stored: {stored} candidates\n\n"
+                f"Use /research_top to see top candidates",
+                parse_mode="HTML",
+            )
+            # Send top 3 as approval cards
+            if stored > 0:
+                await self._send_top_cards(result.get("run_id"), limit=3)
+        else:
+            await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
+
+    async def _cmd_research_shorts(self, update, context):
+        if not self._auth(update): return
+        queries = " ".join(context.args) if context.args else ""
+        if not queries:
+            await update.message.reply_text(
+                "Usage: /research_shorts funny fails, prank reactions\n"
+                "Comma-separated search queries"
+            )
+            return
+        await update.message.reply_text(f"🔬 Running shorts research: {queries}...")
+        result = _run_cm(self.workspace_path, "research_run", [
+            "--mode", "shorts", "--queries", queries,
+        ])
+        if result.get("success"):
+            stored = result.get("stored", 0)
+            raw = result.get("raw_scraped", 0)
+            await update.message.reply_text(
+                f"✅ <b>Shorts Research Complete</b>\n"
+                f"🔍 Scraped: {raw} videos\n"
+                f"💾 Stored: {stored} candidates\n",
+                parse_mode="HTML",
+            )
+        else:
+            await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
+
+    async def _cmd_research_top(self, update, context):
+        if not self._auth(update): return
+        mode = context.args[0] if context.args else None
+        extra = ["--limit", "10"]
+        if mode:
+            extra.extend(["--mode", mode])
+        result = _run_cm(self.workspace_path, "research_list", extra)
+        if not result.get("success"):
+            await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
+            return
+
+        candidates = result.get("candidates", [])
+        if not candidates:
+            await update.message.reply_text("🔬 No research candidates found. Run /research_long or /research_shorts first.")
+            return
+
+        # Sort by goldilocks_score
+        candidates.sort(key=lambda c: c.get("goldilocks_score", 0), reverse=True)
+
+        for c in candidates[:5]:
+            card = self._format_candidate_card(c)
+            await update.message.reply_text(card, parse_mode="HTML")
+
+        remaining = len(candidates) - 5
+        if remaining > 0:
+            await update.message.reply_text(f"...and {remaining} more. View full list in Content Manager.")
+
+    async def _cmd_research_demand(self, update, context):
+        """Generate demand matrix (dry run) to preview what research would be done."""
+        if not self._auth(update): return
+        await update.message.reply_text("🧠 Generating demand matrix...")
+
+        try:
+            from core.content_manager.demand_matrix import generate_demand_matrix
+            db = self._get_db()
+            orders = generate_demand_matrix(db)
+
+            if not orders:
+                await update.message.reply_text("📋 No demand orders generated. All channels look well-stocked!")
+                return
+
+            msg = f"📋 <b>Demand Matrix</b> ({len(orders)} orders)\n{'─' * 25}\n"
+            pe = {"high": "🔴", "medium": "🟡", "low": "🟢"}
+            for o in orders:
+                emoji = pe.get(o.get("priority", ""), "⚪")
+                keywords = ", ".join(o.get("keywords", [])[:3])
+                msg += (
+                    f"\n{emoji} <b>{o.get('channel_name', '?')}</b> [{o.get('mode', '?')}]\n"
+                    f"   Topic: {o.get('topic', '?')}\n"
+                    f"   Keywords: {keywords}\n"
+                    f"   {o.get('reasoning', '')}\n"
+                )
+
+            msg += "\nTo execute, use /research_long or /research_shorts with specific queries."
+            await update.message.reply_text(msg, parse_mode="HTML")
+
+        except Exception as e:
+            await update.message.reply_text(f"❌ Demand matrix failed: {str(e)[:200]}")
+
+    async def _send_top_cards(self, run_id: str, limit: int = 3):
+        """Send top candidates from a run as approval cards via Telegram."""
+        if not run_id:
+            return
+        result = _run_cm(self.workspace_path, "research_list", [
+            "--run-id", run_id, "--limit", str(limit),
+        ])
+        candidates = result.get("candidates", [])
+        candidates.sort(key=lambda c: c.get("goldilocks_score", 0), reverse=True)
+
+        from core.notifications.telegram_bot import TelegramNotifier
+        notifier = TelegramNotifier()
+        if not notifier.is_configured:
+            return
+
+        for c in candidates[:limit]:
+            card = self._format_candidate_card(c)
+            try:
+                await notifier.send_message(card)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _format_candidate_card(c: dict) -> str:
+        """Format a research candidate as a Telegram card."""
+        title = c.get("source_title", "Untitled")[:60]
+        channel = c.get("source_channel", "?")
+        views = c.get("source_views", 0)
+        duration = c.get("source_duration_seconds", 0)
+        outlier = c.get("outlier_multiplier", 1.0)
+        score = c.get("goldilocks_score", 0)
+        cid = c.get("id", "?")[:8]
+        url = c.get("source_url", "")
+        platform = c.get("source_platform", "?")
+        status = c.get("status", "?")
+
+        mins = int(duration // 60)
+        secs = int(duration % 60)
+        dur_str = f"{mins}:{secs:02d}"
+
+        if views >= 1_000_000:
+            views_str = f"{views / 1_000_000:.1f}M"
+        elif views >= 1_000:
+            views_str = f"{views / 1_000:.0f}K"
+        else:
+            views_str = str(views)
+
+        status_emoji = {
+            "discovered": "🆕", "briefed": "📋", "approved": "✅",
+            "rejected": "❌", "queued": "📥", "swipe_file_ready": "📱",
+        }
+        se = status_emoji.get(status, "⚪")
+
+        # Parse brief if available
+        brief_section = ""
+        brief = c.get("gemini_brief")
+        if brief:
+            if isinstance(brief, str):
+                try:
+                    brief = json.loads(brief)
+                except (json.JSONDecodeError, TypeError):
+                    brief = None
+            if isinstance(brief, dict):
+                angle = brief.get("reaction_angle", "")
+                if angle:
+                    brief_section = f"\n\n🧠 <i>{angle[:120]}</i>"
+
+        return (
+            f"🎯 <b>{platform.upper()}</b> [{outlier:.1f}x] {se}\n"
+            f"📺 \"{title}\"\n"
+            f"⏱ {dur_str} | 👁 {views_str} | 📊 {score:.0f}\n"
+            f"📡 {channel}"
+            f"{brief_section}\n"
+            f"🔗 {url}\n\n"
+            f"<code>approve {cid}</code> / <code>reject {cid}</code>"
+        )
+
     # --- Strategist chat (free text) ---
 
     def _get_db(self):
@@ -519,9 +722,13 @@ class CMTelegramBot:
         if not text:
             return
 
-        # Check for proposal approve/reject
+        # Check for proposal/candidate approve/reject
         text_lower = text.lower()
         if text_lower.startswith("approve ") or text_lower.startswith("reject "):
+            target_id = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+            # Try as research candidate first, then as proposal
+            if target_id and await self._try_candidate_action(update, text_lower.split()[0], target_id):
+                return
             await self._handle_proposal_reply(update, text)
             return
 
@@ -553,6 +760,63 @@ class CMTelegramBot:
         except Exception as e:
             log.error("Strategist chat from Telegram failed: %s", e)
             await update.message.reply_text(f"⚠️ Strategist error: {str(e)[:200]}")
+
+    async def _try_candidate_action(self, update, action_word: str, target_id: str) -> bool:
+        """Try to approve/reject a research candidate by ID prefix.
+
+        Returns True if handled (candidate found), False to fall through to proposal handling.
+        """
+        try:
+            db = self._get_db()
+            # Try exact match first, then prefix match
+            candidate = db.get_research_candidate(target_id)
+            if not candidate:
+                # Try prefix match — search recent candidates
+                candidates = db.list_research_candidates(limit=200)
+                matches = [c for c in candidates if c["id"].startswith(target_id)]
+                if len(matches) == 1:
+                    candidate = matches[0]
+                elif len(matches) > 1:
+                    await update.message.reply_text(
+                        f"⚠️ Ambiguous ID '{target_id}' matches {len(matches)} candidates. "
+                        f"Be more specific."
+                    )
+                    return True
+                else:
+                    return False  # Not a candidate — fall through to proposal
+
+            cid = candidate["id"]
+            if action_word == "approve":
+                result = _run_cm(self.workspace_path, "research_approve", [
+                    "--candidate-id", cid,
+                ])
+                if result.get("success"):
+                    await update.message.reply_text(
+                        f"✅ Candidate <code>{cid[:8]}</code> approved!\n"
+                        f"📺 \"{candidate.get('source_title', '?')[:50]}\"",
+                        parse_mode="HTML",
+                    )
+                else:
+                    await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
+                return True
+
+            elif action_word == "reject":
+                result = _run_cm(self.workspace_path, "research_reject", [
+                    "--candidate-id", cid,
+                ])
+                if result.get("success"):
+                    await update.message.reply_text(
+                        f"🚫 Candidate <code>{cid[:8]}</code> rejected.\n"
+                        f"📺 \"{candidate.get('source_title', '?')[:50]}\"",
+                        parse_mode="HTML",
+                    )
+                else:
+                    await update.message.reply_text(f"❌ {result.get('error', 'Failed')}")
+                return True
+
+        except Exception as e:
+            log.debug("Candidate action lookup failed: %s", e)
+        return False
 
     async def _handle_proposal_reply(self, update, text: str):
         """Handle 'approve <id>' or 'reject <id>' proposal replies."""
