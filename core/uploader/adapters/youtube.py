@@ -1054,8 +1054,11 @@ async def _step_confirm(page) -> str:
     # Strategy 2: Extract video ID from page URL
     try:
         url = page.url
-        if "youtube.com/video/" in url:
-            video_id = url.split("/video/")[1].split("/")[0].split("?")[0]
+        # Handle studio.youtube.com/video/VIDEO_ID/edit or similar
+        import re
+        match = re.search(r'/video/([a-zA-Z0-9_-]{11})', url)
+        if match:
+            video_id = match.group(1)
             video_url = f"https://youtu.be/{video_id}"
             log.info("Upload confirmed (from page URL)! %s", video_url)
             return video_url
@@ -1066,9 +1069,18 @@ async def _step_confirm(page) -> str:
     try:
         video_url = await page.evaluate("""
             () => {
-                // Look for video ID in any link on the page
-                const links = document.querySelectorAll('a[href*="youtu"]');
+                // Look for video ID in any link on the page (studio format)
+                const links = document.querySelectorAll('a[href*="/video/"]');
                 for (const link of links) {
+                    const href = link.getAttribute('href');
+                    const match = href.match(/\\/video\\/([a-zA-Z0-9_-]{11})/);
+                    if (match) {
+                        return 'https://youtu.be/' + match[1];
+                    }
+                }
+                // Also check for youtu.be links
+                const ytLinks = document.querySelectorAll('a[href*="youtu"]');
+                for (const link of ytLinks) {
                     const href = link.getAttribute('href');
                     if (href && (href.includes('youtu.be') || href.includes('/video/'))) {
                         return href;

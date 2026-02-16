@@ -373,6 +373,10 @@ class CMDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_accounts(self) -> List[Dict[str, Any]]:
+        """Alias for get_all_accounts() for compatibility."""
+        return self.get_all_accounts()
+
     def update_account(self, account_id: str, **kwargs):
         """Update account fields."""
         allowed = {
@@ -1015,12 +1019,15 @@ class CMDatabase:
 
             if not existing:
                 # Check Blacklist before inserting new
-                blacklisted = conn.execute(
-                    "SELECT 1 FROM cm_research_blacklist WHERE source_url = ?",
-                    (source_url,)
-                ).fetchone()
-                if blacklisted:
-                    return "blacklisted" # Special signal or just return None
+                # Blacklist entries are like "blacklist:ludwig" - extract keyword and check channel name
+                source_channel_lower = source_channel.lower()
+                if source_channel_lower:
+                    # Get all blacklist keywords
+                    bl_entries = conn.execute("SELECT source_url FROM cm_research_blacklist").fetchall()
+                    for bl in bl_entries:
+                        keyword = bl[0].lower().replace("blacklist:", "")
+                        if keyword in source_channel_lower:
+                            return "blacklisted"
 
             if existing:
                 # If already rejected (legacy soft-delete check), DO NOT resurrect it.
@@ -1718,4 +1725,188 @@ class CMDatabase:
                 (channel_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Research Feedback Loop (Phase B)
+    # ------------------------------------------------------------------
+
+    def link_research_to_content(
+        self,
+        candidate_id: str,
+        content_id: str,
+        video_id: Optional[str] = None,
+        video_title: Optional[str] = None,
+        channel_name: Optional[str] = None,
+    ):
+        """Link a research candidate to created content/video."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            # Update candidate with content link
+            conn.execute(
+                """UPDATE cm_research_candidates
+                   SET content_id = ?, status = 'created'
+                   WHERE id = ?""",
+                (content_id, candidate_id),
+            )
+            # Add feedback record
+            conn.execute(
+                """INSERT INTO cm_research_feedback
+                   (id, candidate_id, content_id, feedback_type, notes, created_at)
+                   VALUES (?, ?, ?, 'reacted', ?, ?)""",
+                (str(uuid.uuid4())[:8], candidate_id, content_id,
+                 f"video_id={video_id}" if video_id else "", now),
+            )
+            # Update content with video metadata if provided
+            if video_id:
+                conn.execute(
+                    """UPDATE cm_content
+                       SET youtube_video_id = ?
+                       WHERE id = ?""",
+                    (video_id, content_id),
+                )
+        log.info("Linked candidate %s to content %s (video_id=%s)", candidate_id, content_id, video_id)
+
+    def record_video_performance(
+        self,
+        video_id: str,
+        views: int,
+        likes: int = None,
+        comments: int = None,
+        created_at: str = None,
+    ):
+        """Record performance metrics for a YouTube video."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            # Find content by video_id
+            row = conn.execute(
+                "SELECT id FROM cm_content WHERE youtube_video_id = ?",
+                (video_id,),
+            ).fetchone()
+            content_id = row["id"] if row else None
+
+            # Check for existing analytics record
+            existing = conn.execute(
+                "SELECT id FROM cm_analytics WHERE youtube_video_id = ?",
+                (video_id,),
+            ).fetchone()
+
+            if existing:
+                # Update existing record
+                conn.execute(
+                    """UPDATE cm_analytics SET
+                       views = ?, likes = ?, comments = ?, scraped_at = ?
+                       WHERE youtube_video_id = ?""",
+                    (views, likes, comments, now, video_id),
+                )
+            else:
+                # Insert new record
+                conn.execute(
+                    """INSERT INTO cm_analytics
+                       (id, content_id, youtube_video_id, views, likes, comments, scraped_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4())[:8], content_id, video_id, views, likes, comments, now),
+                )
+
+            # Backfill feedback if we have a content link
+            if content_id:
+                conn.execute(
+                    """UPDATE cm_research_feedback SET performance_views = ?
+                       WHERE content_id = ? AND feedback_type = 'reacted'""",
+                    (views, content_id),
+                )
+        log.info("Recorded performance for video %s: %d views", video_id, views)
+
+    def get_source_performance(
+        self,
+        run_id: str = None,
+        days_back: int = 30,
+    ) -> List[Dict[str, Any]]:
+        """Calculate hit rate and performance per source channel."""
+        sql = """
+            SELECT
+                c.source_channel as source_name,
+                COUNT(*) as total_candidates,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) as promoted,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) * 1.0 / COUNT(*) as hit_rate,
+                AVG(f.performance_views) as avg_views
+            FROM cm_research_candidates c
+            LEFT JOIN cm_research_feedback f ON c.id = f.candidate_id
+            WHERE c.source_channel IS NOT NULL AND c.source_channel != ''
+        """
+        params: List[Any] = []
+
+        if run_id:
+            sql += " AND c.run_id = ?"
+            params.append(run_id)
+        else:
+            # Filter by days_back using date() to handle ISO format
+            sql += f" AND date(c.created_at) >= date('now', '-{days_back} days')"
+
+        sql += " GROUP BY c.source_channel HAVING COUNT(*) >= 3 ORDER BY hit_rate DESC"
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_top_sources(
+        self,
+        min_candidates: int = 10,
+        min_hit_rate: float = 0.1,
+    ) -> List[Dict[str, Any]]:
+        """Get top-performing sources for VIP discovery."""
+        sql = """
+            SELECT
+                c.source_channel as source_name,
+                c.source_channel_url as channel_url,
+                COUNT(*) as total_candidates,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) as promoted,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) * 1.0 / COUNT(*) as hit_rate
+            FROM cm_research_candidates c
+            WHERE c.source_channel IS NOT NULL AND c.source_channel != ''
+            GROUP BY c.source_channel
+            HAVING COUNT(*) >= ? AND hit_rate >= ?
+            ORDER BY hit_rate DESC, promoted DESC
+            LIMIT 20
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (min_candidates, min_hit_rate)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_underperforming_sources(
+        self,
+        max_hit_rate: float = 0.05,
+        min_candidates: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Get sources that are underperforming (poor hit rate)."""
+        sql = """
+            SELECT
+                c.source_channel as source_name,
+                COUNT(*) as total_candidates,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) as promoted,
+                SUM(CASE WHEN c.status IN ('promoted', 'briefed', 'approved', 'created') THEN 1 ELSE 0 END) * 1.0 / COUNT(*) as hit_rate
+            FROM cm_research_candidates c
+            WHERE c.source_channel IS NOT NULL AND c.source_channel != ''
+            GROUP BY c.source_channel
+            HAVING COUNT(*) >= ? AND hit_rate <= ?
+            ORDER BY hit_rate ASC
+            LIMIT 20
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (min_candidates, max_hit_rate)).fetchall()
+        return [dict(r) for r in rows]
+
+    def adjust_source_scores(
+        self,
+        source_name: str,
+        multiplier: float = 1.0,
+    ) -> int:
+        """Adjust goldilocks_score for candidates from a specific source."""
+        with self._connect() as conn:
+            result = conn.execute(
+                """UPDATE cm_research_candidates
+                   SET goldilocks_score = goldilocks_score * ?
+                   WHERE source_channel = ? AND status = 'discovered'""",
+                (multiplier, source_name),
+            )
+            return result.rowcount
 

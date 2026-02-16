@@ -347,7 +347,23 @@ def _match_video_to_content(
     account_uploads: List[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     """Fuzzy-match a YouTube video title to a content item in the DB."""
-    vtitle_lower = vtitle.lower().strip()
+    import re
+
+    # Clean the YouTube Studio title - remove duration prefix and whitespace
+    # e.g. "0:24\n      \n    \n  \n\n  \n  \n\n  \n  \n\n\n            Cringe Reaction WTF!"
+    # -> "Cringe Reaction WTF!"
+    vtitle_clean = vtitle
+    # Remove leading time patterns like "0:24", "41:47", "1:24"
+    vtitle_clean = re.sub(r'^[\d:]+\s*', '', vtitle_clean)
+    # Collapse whitespace and strip
+    vtitle_clean = ' '.join(vtitle_clean.split()).strip()
+    vtitle_lower = vtitle_clean.lower()
+
+    if not vtitle_lower:
+        return None
+
+    best_match = None
+    best_score = 0
 
     for content in account_uploads:
         meta_title = ""
@@ -362,14 +378,48 @@ def _match_video_to_content(
         meta_lower = meta_title.lower().strip()
         fname_lower = fname.lower().strip()
 
-        if (vtitle_lower == meta_lower
-                or vtitle_lower in meta_lower
+        # Skip empty content names - they match everything
+        if not fname_lower and not meta_lower:
+            continue
+
+        score = 0
+
+        # Exact match = highest score
+        if vtitle_lower == meta_lower or vtitle_lower == fname_lower:
+            score = 100
+
+        # Substring match
+        elif (vtitle_lower in meta_lower
                 or meta_lower in vtitle_lower
                 or vtitle_lower in fname_lower
                 or fname_lower in vtitle_lower):
-            return content
+            # Score based on how much of the title matches
+            if fname_lower and fname_lower in vtitle_lower:
+                score = len(fname_lower) / len(vtitle_lower) * 50
+            elif meta_lower and meta_lower in vtitle_lower:
+                score = len(meta_lower) / len(vtitle_lower) * 50
 
-    return None
+        # Word overlap (only as tiebreaker)
+        if score == 0:
+            vtitle_words = set(w for w in vtitle_lower.split() if len(w) > 3)
+            fname_words = set(w for w in fname_lower.split() if len(w) > 3)
+            meta_words = set(w for w in meta_lower.split() if len(w) > 3)
+
+            if vtitle_words and fname_words:
+                overlap = len(vtitle_words & fname_words)
+                if overlap >= min(2, len(vtitle_words)):
+                    score = overlap / len(vtitle_words) * 30
+
+            if vtitle_words and meta_words:
+                overlap = len(vtitle_words & meta_words)
+                if overlap >= min(2, len(vtitle_words)):
+                    score = max(score, overlap / len(vtitle_words) * 30)
+
+        if score > best_score:
+            best_score = score
+            best_match = content
+
+    return best_match
 
 
 # ---------------------------------------------------------------------------

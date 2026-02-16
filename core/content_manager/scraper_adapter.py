@@ -313,18 +313,16 @@ class ScraperAdapter:
         max_workers: Optional[int] = None,
         delay: Optional[float] = None,
         on_progress: Optional[callable] = None,
+        use_youtube_api: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Fetch full metadata (view_count, upload_date, etc.) for each candidate.
         
-        Runs in parallel with throttling to avoid rate limits.
-        Skips candidates that are already enriched (_enriched=True).
+        Uses YouTube Data API v3 for fast batch enrichment (50 videos per call).
+        Falls back to yt-dlp if API key not available.
         
         Returns updated candidates list.
         """
-        workers = max_workers or self.enrich_workers
-        sleep_time = delay or self.enrich_delay
-        
         # Split into need-enrichment vs already-enriched
         need_enrichment = [c for c in candidates if not c.get("_enriched")]
         already_enriched = [c for c in candidates if c.get("_enriched")]
@@ -333,12 +331,88 @@ class ScraperAdapter:
             log.info("All %d candidates already enriched", len(candidates))
             return candidates
 
+        # Try YouTube Data API first (fast, free, batch-capable)
+        if use_youtube_api:
+            try:
+                from core.content_manager.youtube_api import get_youtube_client
+                yt_client = get_youtube_client()
+                
+                # Extract video IDs from URLs
+                video_ids = []
+                id_to_candidate = {}
+                for c in need_enrichment:
+                    vid = self._extract_video_id(c.get("source_url", ""))
+                    if vid:
+                        video_ids.append(vid)
+                        id_to_candidate[vid] = c
+                
+                if video_ids:
+                    log.info(
+                        "YouTube API: Fetching metadata for %d videos (batch 50/call)",
+                        len(video_ids),
+                    )
+                    
+                    # Batch fetch (50 per API call)
+                    metadata = await yt_client.get_video_metadata(video_ids)
+                    
+                    enriched_count = 0
+                    for vid, meta in metadata.items():
+                        c = id_to_candidate.get(vid)
+                        if c and meta:
+                            c["source_views"] = meta.get("views", c.get("source_views", 0))
+                            c["likes"] = meta.get("likes", 0)
+                            c["comments"] = meta.get("comments", 0)
+                            if meta.get("duration_seconds"):
+                                c["source_duration_seconds"] = meta.get("duration_seconds")
+                            if meta.get("published_at"):
+                                c["source_published_at"] = meta.get("published_at")
+                            if meta.get("title"):
+                                c["source_title"] = meta.get("title")
+                            if meta.get("channel_title"):
+                                c["source_channel"] = meta.get("channel_title")
+                            c["_enriched"] = True
+                            enriched_count += 1
+                    
+                    log.info("YouTube API: Enriched %d/%d videos", enriched_count, len(video_ids))
+                    
+                    # Mark unenriched candidates
+                    for c in need_enrichment:
+                        if not c.get("_enriched"):
+                            c["_enriched"] = False  # Mark as attempted
+                    
+                    # Combine and return
+                    return already_enriched + need_enrichment
+                    
+            except Exception as e:
+                log.warning("YouTube API enrichment failed, falling back to yt-dlp: %s", e)
+        
+        # Fallback: yt-dlp (slow, rate-limited)
+        return await self._enrich_candidates_ytdlp(
+            candidates, max_workers, delay, on_progress
+        )
+    
+    async def _enrich_candidates_ytdlp(
+        self,
+        candidates: List[Dict[str, Any]],
+        max_workers: Optional[int] = None,
+        delay: Optional[float] = None,
+        on_progress: Optional[callable] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fallback yt-dlp enrichment (slow, rate-limited)."""
+        workers = max_workers or self.enrich_workers
+        sleep_time = delay or self.enrich_delay
+        
+        need_enrichment = [c for c in candidates if not c.get("_enriched")]
+        already_enriched = [c for c in candidates if c.get("_enriched")]
+
+        if not need_enrichment:
+            return candidates
+
         log.info(
-            "Enriching %d candidates (%d already cached), workers=%d, delay=%.1fs",
-            len(need_enrichment), len(already_enriched), workers, sleep_time,
+            "yt-dlp fallback: Enriching %d candidates, workers=%d, delay=%.1fs",
+            len(need_enrichment), workers, sleep_time,
         )
 
-        # Use a semaphore to limit concurrent requests
         semaphore = asyncio.Semaphore(workers)
         enriched_count = 0
         total = len(need_enrichment)
@@ -350,37 +424,29 @@ class ScraperAdapter:
                 if not url:
                     return candidate
 
-                # Try up to 2 times (initial + 1 retry)
                 for attempt in range(2):
                     try:
                         full_info = await asyncio.to_thread(self._fetch_full_metadata, url)
                         if full_info:
                             candidate.update(full_info)
                             candidate["_enriched"] = True
-                            break  # Success
+                            break
                     except Exception as e:
                         if attempt == 0:
-                            log.debug("Enrichment attempt 1 failed for %s: %s — retrying", url, e)
-                            await asyncio.sleep(2.0)  # Brief pause before retry
+                            await asyncio.sleep(2.0)
                         else:
-                            log.debug("Enrichment retry failed for %s: %s", url, e)
+                            log.debug("Enrichment failed for %s: %s", url, e)
 
                 enriched_count += 1
                 if on_progress and enriched_count % 50 == 0:
-                    on_progress(
-                        "enriching",
-                        f"Enriched {enriched_count}/{total} candidates...",
-                    )
+                    on_progress("enriching", f"Enriched {enriched_count}/{total}...")
 
-                # Throttle to avoid rate limiting
                 await asyncio.sleep(sleep_time)
                 return candidate
 
-        # Run all enrichments
         tasks = [enrich_one(c) for c in need_enrichment]
         enriched = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Combine results
         result = already_enriched[:]
         for item in enriched:
             if isinstance(item, Exception):
@@ -388,8 +454,28 @@ class ScraperAdapter:
             elif isinstance(item, dict):
                 result.append(item)
 
-        log.info("Enrichment complete: %d/%d successful", enriched_count, total)
+        log.info("yt-dlp enrichment complete: %d/%d", enriched_count, total)
         return result
+    
+    def _extract_video_id(self, url: str) -> Optional[str]:
+        """Extract YouTube video ID from URL."""
+        import re
+        if not url:
+            return None
+        
+        # Match various YouTube URL formats
+        patterns = [
+            r"(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})",
+            r"(?:embed/)([a-zA-Z0-9_-]{11})",
+            r"(?:shorts/)([a-zA-Z0-9_-]{11})",
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, url)
+            if match:
+                return match.group(1)
+        
+        return None
 
     def _fetch_full_metadata(self, url: str) -> Optional[Dict[str, Any]]:
         """

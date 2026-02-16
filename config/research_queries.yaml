@@ -1,0 +1,114 @@
+# Research Query Configuration
+# Queries organized by content pillar — feeds 20+ YouTube channels
+# Each pillar has its own recency window and query pool
+
+pillars:
+  # --- Internet Culture & Streamer Drama ---
+  drama:
+    max_age_hours: 72
+    queries:
+      - "streamer drama"
+      - "streamer beef"
+      - "streamer cancelled"
+      - "youtube controversy today"
+      - "twitch ban drama"
+      - "twitter drama"
+      - "influencer exposed"
+      - "content creator drama"
+      - "youtube beef"
+      - "tiktok drama"
+
+  # --- Political Takes & Current Events ---
+  politics:
+    max_age_hours: 48
+    queries:
+      - "political controversy"
+      - "senate hearing viral"
+      - "political debate highlights"
+      - "trump news today"
+      - "congress hearing drama"
+      - "political hot take"
+      - "government scandal"
+      - "political viral moment"
+
+  # --- Finance & Money ---
+  finance:
+    max_age_hours: 168
+    queries:
+      - "stock market crash"
+      - "crypto scam exposed"
+      - "financial scandal"
+      - "housing market collapse"
+      - "wallstreetbets"
+      - "get rich quick scam"
+      - "ponzi scheme exposed"
+      - "investing gone wrong"
+      - "crypto drama"
+      - "money laundering exposed"
+
+  # --- Tech & AI ---
+  tech:
+    max_age_hours: 168
+    queries:
+      - "AI breakthrough news"
+      - "tech company drama"
+      - "apple vs samsung"
+      - "new tech release"
+      - "AI controversy"
+      - "tech layoffs"
+      - "startup scam"
+      - "cybersecurity breach"
+      - "tech billionaire drama"
+      - "AI replacing jobs"
+
+  # --- True Crime & Documentaries ---
+  documentary:
+    max_age_hours: 336
+    queries:
+      - "true crime documentary"
+      - "unsolved mystery"
+      - "cold case update"
+      - "criminal caught"
+      - "crime documentary"
+      - "serial killer documentary"
+      - "missing person found"
+      - "crime investigation update"
+
+  # --- Viral Moments & Internet Culture ---
+  viral:
+    max_age_hours: 72
+    queries:
+      - "viral moment"
+      - "this went viral"
+      - "internet reacts"
+      - "people are losing it"
+      - "you won't believe this"
+      - "caught on camera"
+      - "public freakout"
+      - "instant karma"
+      - "cringe compilation"
+      - "worst takes on the internet"
+
+  # --- Gaming ---
+  gaming:
+    max_age_hours: 168
+    queries:
+      - "gaming controversy"
+      - "game developer drama"
+      - "worst game launch"
+      - "gaming community outrage"
+      - "esports drama"
+      - "game studio exposed"
+      - "gaming hot takes"
+
+  # --- Social Commentary ---
+  commentary:
+    max_age_hours: 168
+    queries:
+      - "cultural shift"
+      - "society is broken"
+      - "unpopular opinion"
+      - "double standards exposed"
+      - "generation gap debate"
+      - "social media destroying"
+      - "cancel culture"

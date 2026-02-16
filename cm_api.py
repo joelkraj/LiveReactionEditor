@@ -1250,17 +1250,39 @@ def cmd_rename_all(workspace_path: str):
 # Research Commands
 # ---------------------------------------------------------------------------
 
+def _load_research_queries(workspace_path: str) -> dict:
+    """Load pillar queries from config/research_queries.yaml, fallback to defaults."""
+    import yaml
+    config_path = os.path.join(workspace_path, "config", "research_queries.yaml")
+    if os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        pillars = data.get("pillars", {})
+        return {name: cfg["queries"] for name, cfg in pillars.items() if "queries" in cfg}
+    # Fallback defaults
+    return {
+        "drama": ["streamer drama", "youtube controversy", "influencer exposed"],
+        "politics": ["political controversy", "political viral moment"],
+        "finance": ["stock market crash", "crypto scam exposed", "financial scandal"],
+        "tech": ["AI breakthrough news", "tech company drama", "tech layoffs"],
+        "viral": ["viral moment", "public freakout", "internet reacts"],
+    }
+
+def _load_pillar_recency(workspace_path: str) -> dict:
+    """Load per-pillar max_age_hours from config/research_queries.yaml."""
+    import yaml
+    config_path = os.path.join(workspace_path, "config", "research_queries.yaml")
+    if os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        pillars = data.get("pillars", {})
+        return {name: cfg.get("max_age_hours", 168) for name, cfg in pillars.items()}
+    return {}
+
 def cmd_research_pillared(workspace_path: str, mode: str, account_id: str = None, deep_search: bool = True, min_duration: int = None, max_duration: int = None, min_views: int = None):
     """Run research across all pillars with their specific time windows."""
     db = _get_db(workspace_path)
-    # Define standard queries per pillar if not provided by user
-    # Ideally these would come from a config or DB, for now using defaults
-    pillar_queries = {
-        "drama": ["twitter drama", "streamer beef", "youtube controversy", "allegations"],
-        "tech": ["new tech release", "apple vs samsung", "ai breakthrough", "crypto crash"],
-        "finance": ["stock market crash", "housing market", "inflation data", "crypto scams"],
-        "absurdity": ["weird tiktoks", "cringe compilation", "worst life hacks", "people dying inside"],
-    }
+    pillar_queries = _load_research_queries(workspace_path)
     _emit(_do_research_pillared(db, workspace_path, mode, pillar_queries, account_id, deep_search=deep_search, min_duration=min_duration, max_duration=max_duration, min_views=min_views))
 
 def cmd_research_run(workspace_path: str, mode: str, queries: str,
@@ -1416,6 +1438,22 @@ def cmd_research_blacklist_initialize(workspace_path: str):
     db = _get_db(workspace_path)
     count = db.initialize_blacklist()
     _emit({"success": True, "initialized": count})
+
+def cmd_research_feedback(workspace_path: str, days_back: int = 30, run_id: str = None):
+    """Get research feedback summary — source performance, VIP suggestions, recommendations."""
+    db = _get_db(workspace_path)
+    from core.content_manager.research_feedback import ResearchFeedback
+    fb = ResearchFeedback(db)
+    summary = fb.get_feedback_summary(run_id=run_id, days_back=days_back)
+    _emit({"success": True, "command": "research_feedback", **summary})
+
+def cmd_research_top_sources(workspace_path: str, min_candidates: int = 3, min_hit_rate: float = 0.2):
+    """Get top-performing source channels for VIP discovery."""
+    db = _get_db(workspace_path)
+    from core.content_manager.research_feedback import ResearchFeedback
+    fb = ResearchFeedback(db)
+    top = fb.get_top_sources(min_candidates=min_candidates, min_hit_rate=min_hit_rate)
+    _emit({"success": True, "command": "research_top_sources", "sources": top, "count": len(top)})
 
 def cmd_research_session_stop(
     workspace_path: str,

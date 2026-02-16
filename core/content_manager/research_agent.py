@@ -73,6 +73,7 @@ LONGFORM_DEFAULTS = {
     "min_duration_seconds": 180,    # 3 minutes minimum
     "max_duration_seconds": 2700,   # 45 minutes maximum
     "min_views": 1000,              # Minimum view gate
+    "max_age_hours": 48,            # 2 days - reject older videos
     "daily_target": 200,            # 50 → 200 winners for manual review
     "fallback_enabled": True,
     "fallback_outlier_multiplier": 1.0,
@@ -194,7 +195,7 @@ class ResearchAgent:
                 # ── HARD GATE: Recency filter ──
                 # Only reject if date IS KNOWN and too old.
                 # No date = allow through to enrichment (Phase 3 will enforce strict gate)
-                recency_limit = max_age_hours if max_age_hours else (MAX_AGE_DAYS * 24)
+                recency_limit = max_age_hours if max_age_hours is not None else self.longform_cfg.get("max_age_hours", MAX_AGE_DAYS * 24)
                 pub_date = v.get("source_published_at", "")
                 if pub_date and self._is_too_old(pub_date, recency_limit):
                     skipped_old += 1
@@ -223,6 +224,7 @@ class ResearchAgent:
                     likes=v.get("likes", 0),
                     comments=v.get("comments", 0),
                     trigger_score=trigger_score,
+                    category=pillar,
                 )
                 banked_count += 1
 
@@ -267,7 +269,7 @@ class ResearchAgent:
                         continue
 
                     # Post-enrichment recency gate: now we have the real date
-                    recency_limit = max_age_hours if max_age_hours else (MAX_AGE_DAYS * 24)
+                    recency_limit = max_age_hours if max_age_hours is not None else self.longform_cfg.get("max_age_hours", MAX_AGE_DAYS * 24)
                     pub_date = v.get("source_published_at", "")
                     # STRICT: No date after enrichment = reject
                     if not pub_date or self._is_too_old(pub_date, recency_limit):
@@ -348,6 +350,7 @@ class ResearchAgent:
                         comments=comments,
                         controversy_score=controversy,
                         trigger_score=trigger_result["trigger_score"],
+                        category=pillar,
                     )
 
                 log.info(
@@ -364,7 +367,7 @@ class ResearchAgent:
                 on_progress("filtering", msg)
 
             # Ensure max_age_hours is never None for the filter
-            filter_age = max_age_hours if max_age_hours else (MAX_AGE_DAYS * 24)
+            filter_age = max_age_hours if max_age_hours is not None else self.longform_cfg.get("max_age_hours", MAX_AGE_DAYS * 24)
             # Use passed params or config defaults for duration
             min_dur = min_duration if min_duration is not None else self.longform_cfg.get("min_duration_seconds", 180)
             max_dur = max_duration if max_duration is not None else self.longform_cfg.get("max_duration_seconds", 2700)
@@ -397,9 +400,37 @@ class ResearchAgent:
                     comments=w.get("comments", 0),
                     controversy_score=w.get("controversy_ratio", 0.0),
                     trigger_score=w.get("trigger_score", 0.0),
+                    category=pillar,
                 )
 
             log.info("Phase 4 complete: %d candidates scored for vibe check", len(winners))
+
+            # ── Phase 4b: Source Reputation Boost ─────────────────────
+            # Boost/penalize candidates based on their source channel's
+            # historical hit rate (from feedback loop)
+            try:
+                source_perf = self.db.get_source_performance(days_back=30)
+                if source_perf:
+                    perf_map = {s["source_name"]: s["hit_rate"] for s in source_perf}
+                    boosted = 0
+                    for w in winners:
+                        ch = w.get("source_channel", "")
+                        if ch in perf_map:
+                            hit_rate = perf_map[ch]
+                            # Boost high performers (>30% hit rate) by up to 1.5x
+                            # Penalize low performers (<5% hit rate) by 0.7x
+                            if hit_rate > 0.3:
+                                w["goldilocks_score"] = w.get("goldilocks_score", 0) * 1.5
+                                boosted += 1
+                            elif hit_rate < 0.05 and hit_rate >= 0:
+                                w["goldilocks_score"] = w.get("goldilocks_score", 0) * 0.7
+                                boosted += 1
+                    if boosted:
+                        # Re-sort by boosted scores
+                        winners.sort(key=lambda x: x.get("goldilocks_score", 0), reverse=True)
+                        log.info("Phase 4b: Adjusted %d candidates based on source reputation", boosted)
+            except Exception as e:
+                log.debug("Source reputation boost skipped: %s", e)
 
             # ── Phase 5: AI Vibe Check (Top 100 → 20-40 bangers) ──────
             vibe_checked = 0
@@ -460,6 +491,25 @@ class ResearchAgent:
                     f"({vibe_rejected} auto-rejected, {vibe_checked} AI-checked)"
                 )
 
+            # ── Phase 7: Auto-VIP Discovery ─────────────────────────
+            # Check if any source channels consistently produce bangers
+            # and suggest adding them to the VIP poll list
+            try:
+                top_sources = self.db.get_top_sources(min_candidates=5, min_hit_rate=0.3)
+                for src in top_sources:
+                    ch_name = src.get("source_name", "")
+                    ch_url = src.get("channel_url", "")
+                    if ch_name and ch_url:
+                        # Check if already a VIP
+                        existing = self.db.get_vip_channel_by_id(ch_url)
+                        if not existing:
+                            log.info(
+                                "Phase 7: VIP candidate found — %s (hit rate: %.0f%%, %d promoted)",
+                                ch_name, src["hit_rate"] * 100, src["promoted"],
+                            )
+            except Exception as e:
+                log.debug("Auto-VIP discovery skipped: %s", e)
+
             self.db.update_research_run(
                 run_id,
                 status="completed",
@@ -496,6 +546,7 @@ class ResearchAgent:
         queries: List[str],
         quota: Optional[int] = None,
         on_progress: Optional[callable] = None,
+        pillar: str = "shorts",
         run_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -611,6 +662,7 @@ class ResearchAgent:
                             likes=likes,
                             comments=comments,
                             controversy_score=controversy,
+                            category=pillar,
                         )
 
             # ── Phase 4: Auto-Select Winners ──────────────────────────
@@ -809,7 +861,8 @@ class ResearchAgent:
                         source_duration_seconds=dur,
                         trigger_score=triggers["trigger_score"],
                         status="discovered",
-                        source_channel_url=channel.get("channel_url", "")
+                        source_channel_url=channel.get("channel_url", ""),
+                        category="vip",
                     )
                     total_banked += 1
             except Exception as e:
@@ -834,6 +887,7 @@ class ResearchAgent:
     async def refresh_bank(
         self,
         mode: str = "longform",
+        pillar: str = "refresh",
         on_progress: Optional[callable] = None,
     ) -> Dict[str, Any]:
         """
@@ -903,6 +957,7 @@ class ResearchAgent:
                     comments=comments,
                     controversy_score=controversy,
                     trigger_score=trigger_result["trigger_score"],
+                    category=pillar,
                 )
                 refreshed += 1
 
@@ -957,13 +1012,30 @@ class ResearchAgent:
             log.info("Deep Search disabled: skipping keyword pillars.")
             return results
 
-        # Define time windows (hours)
+        # Define time windows (hours) — loaded from config/research_queries.yaml if available
         PILLAR_CONFIGS = {
-            "drama": 72,      # 3 days
-            "tech": 168,      # 7 days
-            "finance": 168,   # 7 days
-            "absurdity": 336, # 14 days (wide net)
+            "drama": 72,        # 3 days
+            "politics": 48,     # 2 days (news moves fast)
+            "tech": 168,        # 7 days
+            "finance": 168,     # 7 days
+            "documentary": 336, # 14 days (evergreen)
+            "viral": 72,        # 3 days
+            "gaming": 168,      # 7 days
+            "commentary": 168,  # 7 days
+            "absurdity": 336,   # 14 days (wide net)
         }
+        # Override from config file if available
+        try:
+            import yaml, os
+            config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "config", "research_queries.yaml")
+            if os.path.exists(config_path):
+                with open(config_path, "r", encoding="utf-8") as f:
+                    qdata = yaml.safe_load(f)
+                for pname, pcfg in qdata.get("pillars", {}).items():
+                    if "max_age_hours" in pcfg:
+                        PILLAR_CONFIGS[pname] = pcfg["max_age_hours"]
+        except Exception:
+            pass
 
         total_banked = vip_results["banked"]
         for pillar, queries in pillar_queries.items():
@@ -971,7 +1043,7 @@ class ResearchAgent:
             log.info("Running %s research for Pillar: %s (limit %dh)", mode, pillar, run_config)
 
             if mode == "shorts":
-                res = await self.run_shorts(queries, account_id=account_id, run_id=run_id)
+                res = await self.run_shorts(queries, account_id=account_id, pillar=pillar, run_id=run_id)
             else:
                 res = await self.run_longform(
                     queries,
@@ -1102,7 +1174,7 @@ No markdown, no explanation. Just the JSON."""
                 task="strategy",  # Routes via centralized config (ai_client → config.py)
                 prompt=prompt,
                 system=system_prompt,
-                max_tokens=200,
+                max_tokens=500,
                 temperature=0.3,
                 caller="vibe_check",
             )
@@ -1110,15 +1182,36 @@ No markdown, no explanation. Just the JSON."""
             if not response:
                 return None
 
-            # Parse JSON response
+            # Parse JSON response — robust extraction
             text = response.strip()
-            if text.startswith("```"):
-                text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
+            # Strip markdown fences
+            if "```" in text:
+                import re as _re
+                fence_match = _re.search(r'```(?:json)?\s*\n?(.*?)\n?\s*```', text, _re.DOTALL)
+                if fence_match:
+                    text = fence_match.group(1).strip()
+                else:
+                    text = text.replace("```json", "").replace("```", "").strip()
+            # Try to find JSON object in the text
+            brace_start = text.find("{")
+            brace_end = text.rfind("}")
+            if brace_start != -1 and brace_end != -1:
+                text = text[brace_start:brace_end + 1]
             text = text.strip()
 
-            result = json.loads(text)
+            try:
+                result = json.loads(text)
+            except json.JSONDecodeError:
+                # Fallback: try to extract score with regex
+                import re as _re
+                score_match = _re.search(r'"?reaction_potential"?\s*:\s*(\d+)', text)
+                if score_match:
+                    fallback_score = int(score_match.group(1))
+                    log.info("Vibe check JSON malformed, extracted score via regex: %d", fallback_score)
+                    result = {"reaction_potential": fallback_score, "angle": "parse error", "controversy_type": "unknown"}
+                else:
+                    log.warning("Failed to parse vibe check response: %s", text[:200])
+                    return None
             score = int(result.get("reaction_potential", 0))
 
             # Also update the gemini brief with the vibe check results
@@ -1282,8 +1375,26 @@ No markdown, no explanation. Just the JSON."""
                     candidate.get("source_views", 0),
                     dur)
                 
-                # Call briefing with pillar and transcript support
-                brief = await self._call_gemini_brief(candidate, model, pillar=pillar)
+                # Ensure target_account_id is set (assign if missing)
+                account_id = candidate.get("target_account_id")
+                account_info = None
+                if not account_id:
+                    # Round-robin assignment from available accounts
+                    accounts = self.db.list_accounts()
+                    if accounts:
+                        account_id = accounts[briefed % len(accounts)]["id"]
+                        self.db.update_research_candidate(candidate["id"], target_account_id=account_id)
+                
+                # Fetch account info for persona-aware brief
+                if account_id:
+                    account_info = self.db.get_account(account_id)
+                
+                # Fetch account info for persona-aware brief
+                if account_id:
+                    account_info = self.db.get_account(account_id)
+                
+                # Call briefing with pillar, transcript, and account support
+                brief = await self._call_gemini_brief(candidate, model, pillar=pillar, account_info=account_info)
                 
                 if brief:
                     # Use explicit reaction_potential from brief, or fallback to confidence * 10
@@ -1316,10 +1427,12 @@ No markdown, no explanation. Just the JSON."""
         candidate: Dict[str, Any],
         model: str,
         pillar: str = "general",
+        account_info: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Generate a reaction brief using Gemini Flash.
         Now includes transcript fetching and grading (Vibe Check).
+        Now includes channel-aware persona from target account.
         """
         from core.ai_client import get_client, get_models
         import json
@@ -1328,6 +1441,13 @@ No markdown, no explanation. Just the JSON."""
         models = get_models()
         actual_model = models.get("routine", "unknown")
         log.info("Briefing with model: %s (config routine=%s)", actual_model, models.get("routine"))
+
+        # Fetch Account Persona (Channel-aware)
+        channel_persona = ""
+        if account_info:
+            persona = account_info.get("description_append", "")
+            if persona:
+                channel_persona = f"\nTARGET CHANNEL PERSONA: {persona}\n"
 
         # Fetch Transcript (First 3 mins)
         transcript_text = ""
@@ -1353,6 +1473,7 @@ VIDEO DETAILS:
 - Views: {candidate.get('source_views', 0):,}
 - Duration: {candidate.get('source_duration_seconds', 0):.0f}s
 {transcript_section}
+{channel_persona}
 
 TASK: Grade this video's REACTION POTENTIAL (1-10) and write a brief.
 
@@ -1376,6 +1497,7 @@ VIDEO DETAILS:
 - Views: {candidate.get('source_views', 0):,}
 - Duration: {candidate.get('source_duration_seconds', 0):.0f}s
 {transcript_section}
+{channel_persona}
 
 TASK: Grade this video's REACTION POTENTIAL (1-10) and write a brief.
 

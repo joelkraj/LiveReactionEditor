@@ -373,6 +373,86 @@ def get_memories(db, memory_type: Optional[str] = None) -> List[Dict[str, Any]]:
     return mem.get_all_memories(memory_type)
 
 
+def generate_weekly_report(db) -> Dict[str, Any]:
+    """
+    Generate a weekly performance report using LLM analysis.
+    Returns dict with report_text and insights.
+    """
+    from datetime import timedelta
+    
+    # Query analytics from past 7 days
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    
+    # Get all analytics directly
+    with db._connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cm_analytics WHERE scraped_at >= ? ORDER BY scraped_at DESC",
+            (week_ago,)
+        ).fetchall()
+        recent_analytics = [dict(r) for r in rows]
+    
+    if not recent_analytics:
+        return {"report_text": "No analytics data available for the past week.", "insights": [], "summary": {}}
+    
+    # Build summary data
+    total_views = sum(a.get("views", 0) for a in recent_analytics)
+    total_watch_time = sum(a.get("watch_time_hours", 0) for a in recent_analytics)
+    avg_ctr = sum(a.get("ctr", 0) for a in recent_analytics) / len(recent_analytics) if recent_analytics else 0
+    avg_retention = sum(a.get("avg_percentage_viewed", 0) for a in recent_analytics) / len(recent_analytics) if recent_analytics else 0
+    
+    # Get content details
+    content_details = []
+    for a in recent_analytics[:10]:
+        content = db.get_content(a.get("content_id"))
+        if content:
+            content_details.append({
+                "title": content.get("title", "Unknown")[:60],
+                "views": a.get("views", 0),
+                "ctr": a.get("ctr", 0),
+                "retention": a.get("avg_percentage_viewed", 0),
+            })
+    
+    # Build prompt for LLM analysis
+    analysis_prompt = f"""Analyze this week's content performance and provide insights:
+
+PAST 7 DAYS SUMMARY:
+- Total Views: {total_views:,}
+- Total Watch Time: {total_watch_time:.1f} hours
+- Average CTR: {avg_ctr:.1f}%
+- Average Retention: {avg_retention:.1f}%
+
+TOP PERFORMING CONTENT:
+{chr(10).join([f"- {c['title']}: {c['views']:,} views, {c['ctr']:.1f}% CTR, {c['retention']:.1f}% retention" for c in content_details])}
+
+Provide:
+1. What's working well
+2. What's underperforming
+3. Specific recommendations for next week
+"""
+    
+    # Call LLM for analysis
+    client = get_client()
+    analysis = client.chat(
+        task="strategy",
+        prompt=analysis_prompt,
+        system="You are a data-driven content strategist. Provide specific, actionable insights.",
+        max_tokens=800,
+        caller="weekly_report",
+    )
+    
+    return {
+        "report_text": analysis or "Could not generate report.",
+        "insights": [],
+        "summary": {
+            "total_views": total_views,
+            "total_watch_time": total_watch_time,
+            "avg_ctr": avg_ctr,
+            "avg_retention": avg_retention,
+            "video_count": len(recent_analytics),
+        }
+    }
+
+
 def get_notifications(db, unread_only: bool = True) -> List[Dict[str, Any]]:
     """Get notifications."""
     mem = StrategyMemory(db)

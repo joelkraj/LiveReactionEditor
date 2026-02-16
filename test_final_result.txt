@@ -1,0 +1,7 @@
+Recency: 48h
+Banked: 509
+Enriched: 1032
+Vibe checked: 45
+Promoted: 4
+
+Result: PARTIAL

@@ -1,0 +1,461 @@
+﻿
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    3.32MiB/s (00:00:00)
+[K[download]   15.00KiB at    3.97MiB/s (00:00:00)
+[K[download]   31.00KiB at    7.61MiB/s (00:00:00)
+[K[download]   44.65KiB at   10.08MiB/s (00:00:00)
+[K[download] 100% of   44.65KiB in 00:00:00 at 571.24KiB/s
+python : Both GOOGLE_API_KEY and GEMINI_API_KEY are set. Using GOOGLE_API_KEY.
+At line:1 char:85
++ ... ian PC\Desktop\LiveReactionEditor\LiveReactionEditor-v3"; python -c "
++                                                               ~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Both GOOGLE_API...GOOGLE_API_KEY.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.66MiB/s (00:00:00)
+[K[download]   15.00KiB at   11.17MiB/s (00:00:00)
+[K[download]   31.00KiB at    9.03MiB/s (00:00:00)
+[K[download]   63.00KiB at   14.17MiB/s (00:00:00)
+[K[download]  100.02KiB at    5.20MiB/s (00:00:00)
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.56MiB/s (00:00:00)
+[K[download]    7.00KiB at    4.90MiB/s (00:00:00)
+[K[download] 100% of  100.02KiB in 00:00:00 at 1.40MiB/s
+[K
+[K[download]   15.00KiB at    1.34MiB/s (00:00:00)
+[K[download]   31.00KiB at    2.70MiB/s (00:00:00)
+[K[download]   63.00KiB at    5.33MiB/s (00:00:00)
+[K[download]   82.34KiB at    6.78MiB/s (00:00:00)
+[K[download] 100% of   82.34KiB in 00:00:00 at 681.44KiB/s
+[K
+[K[download]    1.00KiB at   35.97KiB/s (00:00:00)
+[K[download]    3.00KiB at  106.83KiB/s (00:00:00)
+[K[download]    7.00KiB at  247.27KiB/s (00:00:00)
+[K[download]   15.00KiB at  506.45KiB/s (00:00:00)
+[K[download]   31.00KiB at 1011.11KiB/s (00:00:00)
+[K[download]   63.00KiB at    1.97MiB/s (00:00:00)
+[K[download]  127.00KiB at    3.91MiB/s (00:00:00)
+[K[download]  255.00KiB at    6.13MiB/s (00:00:00)
+[K[download]  340.49KiB at    7.47MiB/s (00:00:00)
+[K[download] 100% of  340.49KiB in 00:00:00 at 2.43MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   10.10MiB/s (00:00:00)
+[K[download]   31.00KiB at   12.03MiB/s (00:00:00)
+[K[download]   63.00KiB at   18.90MiB/s (00:00:00)
+[K[download]  123.02KiB at   16.39MiB/s (00:00:00)
+[K[download] 100% of  123.02KiB in 00:00:00 at 1.89MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    4.20MiB/s (00:00:00)
+[K[download]   15.00KiB at    4.76MiB/s (00:00:00)
+[K[download]   31.00KiB at    8.93MiB/s (00:00:00)
+[K[download]   63.00KiB at   16.49MiB/s (00:00:00)
+[K[download]  127.00KiB at   13.11MiB/s (00:00:00)
+[K[download]  134.64KiB at   10.12MiB/s (00:00:00)
+[K[download] 100% of  134.64KiB in 00:00:00 at 1.89MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+  "reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.06MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.64MiB/s (00:00:00)
+[K[download]   15.00KiB at    5.86MiB/s (00:00:00)
+[K[download]   31.00KiB at   10.03MiB/s (00:00:00)
+[K[download]   63.00KiB at   14.59MiB/s (00:00:00)
+[K[download]  127.00KiB at    8.38MiB/s (00:00:00)
+[K[download]  213.50KiB at    9.86MiB/s (00:00:00)
+[K[download] 100% of  213.50KiB in 00:00:00 at 1.82MiB/s
+[K
+[K[download]    1.00KiB at  641.92KiB/s (00:00:00)
+[K[download]    3.00KiB at    1.61MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.45MiB/s (00:00:00)
+[K[download]   15.00KiB at    6.57MiB/s (00:00:00)
+[K[download]   31.00KiB at   12.32MiB/s (00:00:00)
+[K[download]   63.00KiB at   19.80MiB/s (00:00:00)
+[K[download]  125.12KiB at   10.86MiB/s (00:00:00)
+[K[download] 100% of  125.12KiB in 00:00:00 at 1.04MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   11.92MiB/s (00:00:00)
+[K[download]   21.93KiB at   10.40MiB/s (00:00:00)
+[K[download] 100% of   21.93KiB in 00:00:00 at 414.73KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   11.48MiB/s (00:00:00)
+[K[download]   31.00KiB at   15.65MiB/s (00:00:00)
+[K[download]   63.00KiB at   17.66MiB/s (00:00:00)
+[K[download]  127.00KiB at    7.53MiB/s (00:00:00)
+[K[download]  152.62KiB at    8.83MiB/s (00:00:00)
+[K[download] 100% of  152.62KiB in 00:00:00 at 1.79MiB/s
+Failed to parse vibe check response: {
+"reaction_potential
+Failed to parse vibe check response: {
+  "reaction_potential
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    5.67MiB/s (00:00:00)
+[K[download]   15.00KiB at    8.36MiB/s (00:00:00)
+[K[download]   31.00KiB at   14.44MiB/s (00:00:00)
+[K[download]   63.00KiB at   23.82MiB/s (00:00:00)
+[K[download]  127.00KiB at   24.92MiB/s (00:00:00)
+[K[download]  133.55KiB at   24.66MiB/s (00:00:00)
+[K[download] 100% of  133.55KiB in 00:00:00 at 1.71MiB/s
+[K
+[K[download]    1.00KiB at   58.91KiB/s (00:00:00)
+[K[download]    3.00KiB at  174.20KiB/s (00:00:00)
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  378.52KiB/s (00:00:00)
+[K[download]   15.00KiB at    4.82MiB/s (00:00:00)
+[K[download]   15.00KiB at  720.26KiB/s (00:00:00)
+[K[download]   31.00KiB at    8.29MiB/s (00:00:00)
+[K[download]   31.00KiB at    1.41MiB/s (00:00:00)
+[K[download]   36.64KiB at    8.80MiB/s (00:00:00)
+[K[download]   63.00KiB at    2.80MiB/s (00:00:00)
+[K[download] 100% of   36.64KiB in 00:00:00 at 653.73KiB/s
+[K
+[K[download]  127.00KiB at    4.17MiB/s (00:00:00)
+[K[download]  223.79KiB at    7.23MiB/s (00:00:00)
+[K[download] 100% of  223.79KiB in 00:00:00 at 2.24MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.42MiB/s (00:00:00)
+[K[download]    7.00KiB at    4.76MiB/s (00:00:00)
+[K[download]   15.00KiB at    8.43MiB/s (00:00:00)
+[K[download]   31.00KiB at   15.01MiB/s (00:00:00)
+[K[download]   63.00KiB at   20.34MiB/s (00:00:00)
+[K[download]  127.00KiB at   14.76MiB/s (00:00:00)
+[K[download]  172.50KiB at   15.47MiB/s (00:00:00)
+[K[download] 100% of  172.50KiB in 00:00:00 at 2.20MiB/s
+Failed to parse vibe check response: {"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.09MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.94MiB/s (00:00:00)
+[K[download]   15.00KiB at    6.70MiB/s (00:00:00)
+[K[download]   31.00KiB at   11.70MiB/s (00:00:00)
+[K[download]   63.00KiB at   12.70MiB/s (00:00:00)
+[K[download]  127.00KiB at   10.04MiB/s (00:00:00)
+[K[download]  175.63KiB at    8.92MiB/s (00:00:00)
+[K[download] 100% of  175.63KiB in 00:00:00 at 2.01MiB/s
+Failed to parse vibe check response: {
+"reaction_
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at  Unknown B/s (00:00:00)
+[K[download]   31.00KiB at   24.07MiB/s (00:00:00)
+[K[download]   63.00KiB at   12.37MiB/s (00:00:00)
+[K[download]  127.00KiB at   14.55MiB/s (00:00:00)
+[K[download]  244.65KiB at   12.69MiB/s (00:00:00)
+[K[download] 100% of  244.65KiB in 00:00:00 at 2.50MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.59MiB/s (00:00:00)
+[K[download]   15.00KiB at   11.28MiB/s (00:00:00)
+[K[download]   31.00KiB at   16.10MiB/s (00:00:00)
+[K[download]   63.00KiB at   15.95MiB/s (00:00:00)
+[K[download]  105.17KiB at    2.59MiB/s (00:00:00)
+[K[download] 100% of  105.17KiB in 00:00:00 at 896.54KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   11.41MiB/s (00:00:00)
+[K[download]   31.00KiB at   19.21MiB/s (00:00:00)
+[K[download]   63.00KiB at   31.22MiB/s (00:00:00)
+[K[download]  127.00KiB at   15.12MiB/s (00:00:00)
+[K[download]  175.32KiB at   13.30MiB/s (00:00:00)
+[K[download] 100% of  175.32KiB in 00:00:00 at 2.02MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.83MiB/s (00:00:00)
+[K[download]    7.00KiB at    5.23MiB/s (00:00:00)
+[K[download]   15.00KiB at    8.84MiB/s (00:00:00)
+[K[download]   31.00KiB at   11.67MiB/s (00:00:00)
+[K[download]   63.00KiB at   13.93MiB/s (00:00:00)
+[K[download]  127.00KiB at    8.45MiB/s (00:00:00)
+[K[download]  170.11KiB at    9.66MiB/s (00:00:00)
+[K[download] 100% of  170.11KiB in 00:00:00 at 1.99MiB/s
+Failed to parse vibe check response: {"reaction_potential":
+Gemini returned no candidates (finish_reason=EMPTY)
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   12.48MiB/s (00:00:00)
+[K[download]   31.00KiB at   16.38MiB/s (00:00:00)
+[K[download]   63.00KiB at   14.15MiB/s (00:00:00)
+[K[download]   87.88KiB at   13.86MiB/s (00:00:00)
+[K[download] 100% of   87.88KiB in 00:00:00 at 1.29MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.92MiB/s (00:00:00)
+[K[download]    7.00KiB at    5.53MiB/s (00:00:00)
+[K[download]   15.00KiB at    1.61MiB/s (00:00:00)
+[K[download]   31.00KiB at    3.22MiB/s (00:00:00)
+[K[download]   63.00KiB at    6.38MiB/s (00:00:00)
+[K[download]  127.00KiB at    9.45MiB/s (00:00:00)
+[K[download]  205.87KiB at    2.96MiB/s (00:00:00)
+[K[download] 100% of  205.87KiB in 00:00:00 at 1.34MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.09MiB/s (00:00:00)
+[K[download]   15.00KiB at   10.44MiB/s (00:00:00)
+[K[download]   23.02KiB at   13.58MiB/s (00:00:00)
+[K[download] 100% of   23.02KiB in 00:00:00 at 425.51KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    4.16MiB/s (00:00:00)
+[K[download]   15.00KiB at    7.22MiB/s (00:00:00)
+[K[download]   31.00KiB at    8.56MiB/s (00:00:00)
+[K[download]   63.00KiB at   11.14MiB/s (00:00:00)
+[K[download]  103.10KiB at   14.92MiB/s (00:00:00)
+[K[download] 100% of  103.10KiB in 00:00:00 at 1.55MiB/s
+Failed to parse vibe check response: {"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.25MiB/s (00:00:00)
+[K[download]    7.00KiB at    4.36MiB/s (00:00:00)
+[K[download]   15.00KiB at    7.65MiB/s (00:00:00)
+[K[download]   31.00KiB at   10.23MiB/s (00:00:00)
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   12.41MiB/s (00:00:00)
+[K[download]   31.00KiB at   12.88MiB/s (00:00:00)
+[K[download]   63.00KiB at    9.09MiB/s (00:00:00)
+[K[download]   63.00KiB at   13.61MiB/s (00:00:00)
+[K[download]  127.00KiB at    7.34MiB/s (00:00:00)
+[K[download]  127.00KiB at    8.97MiB/s (00:00:00)
+[K[download]  135.63KiB at    9.40MiB/s (00:00:00)
+[K[download] 100% of  135.63KiB in 00:00:00 at 942.30KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   14.40MiB/s (00:00:00)
+[K[download]   31.00KiB at   23.02MiB/s (00:00:00)
+[K[download]   63.00KiB at   21.18MiB/s (00:00:00)
+[K[download]  255.00KiB at    7.87MiB/s (00:00:00)
+[K[download]  281.21KiB at    7.58MiB/s (00:00:00)
+[K[download] 100% of  281.21KiB in 00:00:00 at 2.41MiB/s
+[K
+[K[download]   90.62KiB at    4.85MiB/s (00:00:00)
+[K[download] 100% of   90.62KiB in 00:00:00 at 730.79KiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.05MiB/s (00:00:00)
+[K[download]   15.00KiB at   10.08MiB/s (00:00:00)
+[K[download]   31.00KiB at   14.14MiB/s (00:00:00)
+[K[download]   63.00KiB at   20.05MiB/s (00:00:00)
+[K[download]   98.48KiB at   18.08MiB/s (00:00:00)
+[K[download] 100% of   98.48KiB in 00:00:00 at 1.45MiB/s
+Gemini returned no candidates (finish_reason=EMPTY)
+Failed to parse vibe check response: {"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential
+[K
+[K[download]    1.00KiB at  875.82KiB/s (00:00:00)
+[K[download]    3.00KiB at    1.79MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.51MiB/s (00:00:00)
+[K[download]   15.00KiB at    6.17MiB/s (00:00:00)
+[K[download]   31.00KiB at   10.90MiB/s (00:00:00)
+[K[download]   63.00KiB at   10.87MiB/s (00:00:00)
+[K[download]   74.12KiB at    4.13MiB/s (00:00:00)
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.21MiB/s (00:00:00)
+[K[download] 100% of   74.12KiB in 00:00:00 at 771.18KiB/s
+[K
+[K[download]   15.00KiB at    1.54MiB/s (00:00:00)
+[K[download]   23.28KiB at  634.03KiB/s (00:00:00)
+[K[download] 100% of   23.28KiB in 00:00:00 at 176.23KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.26MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.06MiB/s (00:00:00)
+[K[download]   15.00KiB at    5.75MiB/s (00:00:00)
+[K[download]   31.00KiB at   10.03MiB/s (00:00:00)
+[K[download]   63.00KiB at   10.43MiB/s (00:00:00)
+[K[download]  127.00KiB at    8.44MiB/s (00:00:00)
+[K[download]  128.12KiB at    8.27MiB/s (00:00:00)
+[K[download] 100% of  128.12KiB in 00:00:00 at 811.90KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   10.33MiB/s (00:00:00)
+[K[download]   31.00KiB at   14.94MiB/s (00:00:00)
+[K[download]   34.63KiB at   12.03MiB/s (00:00:00)
+[K[download] 100% of   34.63KiB in 00:00:00 at 622.67KiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    1.89MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.48MiB/s (00:00:00)
+[K[download]   15.00KiB at    5.61MiB/s (00:00:00)
+[K[download]   31.00KiB at    9.57MiB/s (00:00:00)
+[K[download]   63.00KiB at   16.95MiB/s (00:00:00)
+[K[download]  127.00KiB at   13.34MiB/s (00:00:00)
+[K[download]  255.00KiB at   10.36MiB/s (00:00:00)
+[K[download]  397.45KiB at   12.56MiB/s (00:00:00)
+[K[download] 100% of  397.45KiB in 00:00:00 at 3.57MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_
+Failed to parse vibe check response: {
+"reaction_potential
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   10.45MiB/s (00:00:00)
+[K[download]   31.00KiB at    9.22MiB/s (00:00:00)
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    6.03MiB/s (00:00:00)
+[K[download]   15.00KiB at    8.35MiB/s (00:00:00)
+[K[download]   31.00KiB at   10.97MiB/s (00:00:00)
+[K[download]   63.00KiB at    9.16MiB/s (00:00:00)
+[K[download]   63.00KiB at   14.08MiB/s (00:00:00)
+[K[download]   84.07KiB at   10.82MiB/s (00:00:00)
+[K[download] 100% of   84.07KiB in 00:00:00 at 749.02KiB/s
+[K
+[K[download]    1.00KiB at  979.06KiB/s (00:00:00)
+[K[download]    3.00KiB at    1.90MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.87MiB/s (00:00:00)
+[K[download]   15.00KiB at    7.03MiB/s (00:00:00)
+[K[download]  127.00KiB at    5.57MiB/s (00:00:00)
+[K[download]   31.00KiB at   11.38MiB/s (00:00:00)
+[K[download]   63.00KiB at   20.00MiB/s (00:00:00)
+[K[download]  127.00KiB at   10.87MiB/s (00:00:00)
+[K[download]  203.66KiB at    6.05MiB/s (00:00:00)
+[K[download] 100% of  203.66KiB in 00:00:00 at 1.50MiB/s
+[K
+[K[download]  255.00KiB at    3.02MiB/s (00:00:00)
+[K[download]  354.74KiB at    3.96MiB/s (00:00:00)
+[K[download] 100% of  354.74KiB in 00:00:00 at 2.06MiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   12.77MiB/s (00:00:00)
+[K[download]   31.00KiB at   20.21MiB/s (00:00:00)
+[K[download]   63.00KiB at   33.57MiB/s (00:00:00)
+[K[download]  127.00KiB at    4.63MiB/s (00:00:00)
+[K[download]  191.06KiB at    6.79MiB/s (00:00:00)
+[K[download] 100% of  191.06KiB in 00:00:00 at 1.65MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at    5.61MiB/s (00:00:00)
+[K[download]   15.00KiB at    9.44MiB/s (00:00:00)
+[K[download]   31.00KiB at   15.31MiB/s (00:00:00)
+[K[download]   63.00KiB at   17.24MiB/s (00:00:00)
+[K[download]  127.00KiB at   12.72MiB/s (00:00:00)
+[K[download]  255.00KiB at   10.27MiB/s (00:00:00)
+[K[download]  338.80KiB at   12.25MiB/s (00:00:00)
+[K[download] 100% of  338.80KiB in 00:00:00 at 2.39MiB/s
+Failed to parse vibe check response: {
+  "reaction_potential":
+Failed to parse vibe check response: {"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_
+Failed to parse vibe check response: {
+"reaction_potential
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   13.92MiB/s (00:00:00)
+[K[download]   31.00KiB at   23.19MiB/s (00:00:00)
+[K[download]   53.45KiB at   33.50MiB/s (00:00:00)
+[K[download] 100% of   53.45KiB in 00:00:00 at 993.05KiB/s
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at  Unknown B/s (00:00:00)
+[K[download]    7.00KiB at  Unknown B/s (00:00:00)
+[K[download]   15.00KiB at   11.80MiB/s (00:00:00)
+[K[download]   31.00KiB at   13.29MiB/s (00:00:00)
+[K[download]   63.00KiB at   13.54MiB/s (00:00:00)
+[K[download]  127.00KiB at    7.86MiB/s (00:00:00)
+[K[download]  155.56KiB at    8.60MiB/s (00:00:00)
+[K[download] 100% of  155.56KiB in 00:00:00 at 1.66MiB/s
+[K
+[K[download]    1.00KiB at  212.00KiB/s (00:00:00)
+[K[download]    3.00KiB at  599.73KiB/s (00:00:00)
+[K[download]    7.00KiB at    1.32MiB/s (00:00:00)
+[K[download]   15.00KiB at    2.71MiB/s (00:00:00)
+[K[download]   31.00KiB at    5.34MiB/s (00:00:00)
+[K[download]   63.00KiB at   10.40MiB/s (00:00:00)
+[K[download]   93.08KiB at   14.68MiB/s (00:00:00)
+[K[download] 100% of   93.08KiB in 00:00:00 at 1.07MiB/s
+Failed to parse vibe check response: {
+"reaction_
+[K
+[K[download]    1.00KiB at  Unknown B/s (00:00:00)
+[K[download]    3.00KiB at    2.36MiB/s (00:00:00)
+[K[download]    7.00KiB at    3.80MiB/s (00:00:00)
+[K[download]   15.00KiB at    6.70MiB/s (00:00:00)
+[K[download]   31.00KiB at   12.06MiB/s (00:00:00)
+[K[download]   63.00KiB at   19.65MiB/s (00:00:00)
+[K[download]  127.00KiB at    9.72MiB/s (00:00:00)
+[K[download]  222.59KiB at   10.00MiB/s (00:00:00)
+[K[download] 100% of  222.59KiB in 00:00:00 at 2.45MiB/s
+Failed to parse vibe check response: {
+"reaction_potential":
+Failed to parse vibe check response: {
+"reaction_potential":
