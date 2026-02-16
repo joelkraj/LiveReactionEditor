@@ -377,6 +377,35 @@ class CMDatabase:
         """Alias for get_all_accounts() for compatibility."""
         return self.get_all_accounts()
 
+    def get_source_mapping(self, source_channel: str) -> Optional[str]:
+        """Get preferred account_id for a source channel."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT preferred_account_id FROM cm_source_mappings WHERE source_channel = ?",
+                (source_channel,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def get_account_upload_count_today(self, account_id: str) -> int:
+        """Get number of uploads today for an account."""
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).date().isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM cm_content WHERE account_id = ? AND DATE(uploaded_at) = ?",
+                (account_id, today)
+            ).fetchone()
+        return row[0] if row else 0
+
+    def get_account_available_capacity(self, account_id: str) -> int:
+        """Get remaining upload capacity for today."""
+        account = self.get_account(account_id)
+        if not account:
+            return 0
+        daily_cap = account.get("daily_upload_cap", 10)
+        uploaded_today = self.get_account_upload_count_today(account_id)
+        return max(0, daily_cap - uploaded_today)
+
     def update_account(self, account_id: str, **kwargs):
         """Update account fields."""
         allowed = {

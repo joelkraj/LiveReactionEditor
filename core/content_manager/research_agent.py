@@ -1376,18 +1376,34 @@ No markdown, no explanation. Just the JSON."""
                     dur)
                 
                 # Ensure target_account_id is set (assign if missing)
+                # Smart routing: source mapping -> capacity check -> round-robin fallback
                 account_id = candidate.get("target_account_id")
                 account_info = None
                 if not account_id:
-                    # Round-robin assignment from available accounts
-                    accounts = self.db.list_accounts()
-                    if accounts:
+                    source_channel = candidate.get("source_channel", "")
+                    
+                    # 1. Check source mapping first
+                    mapped_account = None
+                    if source_channel:
+                        mapped_account = self.db.get_source_mapping(source_channel)
+                    
+                    # 2. Check if mapped account has capacity
+                    if mapped_account and self.db.get_account_available_capacity(mapped_account) > 0:
+                        account_id = mapped_account
+                    else:
+                        # 3. Fallback: find account with capacity (round-robin)
+                        accounts = self.db.list_accounts()
+                        for acc in accounts:
+                            if self.db.get_account_available_capacity(acc["id"]) > 0:
+                                account_id = acc["id"]
+                                break
+                        
+                    # 4. If still no account, just assign round-robin (will queue)
+                    if not account_id and accounts:
                         account_id = accounts[briefed % len(accounts)]["id"]
+                    
+                    if account_id:
                         self.db.update_research_candidate(candidate["id"], target_account_id=account_id)
-                
-                # Fetch account info for persona-aware brief
-                if account_id:
-                    account_info = self.db.get_account(account_id)
                 
                 # Fetch account info for persona-aware brief
                 if account_id:
