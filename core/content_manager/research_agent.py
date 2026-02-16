@@ -181,7 +181,7 @@ class ResearchAgent:
             for v in raw_videos:
                 # Duration pre-filter: reject if KNOWN and out of range (3-20 min)
                 # Unknown (0) still passes — Phase 3 post-enrichment will catch it
-                dur = v.get("source_duration_seconds", 0)
+                dur = v.get("source_duration_seconds") or 0
                 if dur > 0 and (dur < 180 or dur > 1200):
                     continue
 
@@ -273,7 +273,7 @@ class ResearchAgent:
                             continue
 
                         # Post-enrichment DURATION gate (real duration now known)
-                        real_dur = v.get("source_duration_seconds", 0)
+                        real_dur = v.get("source_duration_seconds") or 0
                         if real_dur < 180 or real_dur > 1200:
                             cid = self._get_candidate_id(v.get("source_url", ""))
                             if cid:
@@ -745,7 +745,7 @@ class ResearchAgent:
                         continue
 
                     # Duration gate (skip if duration unknown/0)
-                    dur = v.get("source_duration_seconds", 0)
+                    dur = v.get("source_duration_seconds") or 0
                     if dur > 0:
                         if min_duration and dur < min_duration:
                             log.debug("Skipping VIP video too short (%ds < %ds): %s", dur, min_duration, v.get("source_title"))
@@ -755,7 +755,7 @@ class ResearchAgent:
                             continue
 
                     # View gate (skip videos with fewer views than threshold)
-                    views = v.get("source_views", 0)
+                    views = v.get("source_views") or 0
                     if min_views and views < min_views:
                         log.debug("Skipping VIP video low views (%d < %d): %s", views, min_views, v.get("source_title"))
                         continue
@@ -779,6 +779,14 @@ class ResearchAgent:
                     total_banked += 1
             except Exception as e:
                 log.error("VIP Poll: failed to poll channel %s: %s", channel_id, e)
+
+        # Mark the run as completed
+        self.db.update_research_run(
+            run_id,
+            status="completed",
+            candidates_found=total_banked,
+            completed_at=datetime.now(timezone.utc).isoformat(),
+        )
 
         summary = {
             "channels_polled": len(vip_channels),
@@ -1216,7 +1224,7 @@ No markdown, no explanation. Just the JSON."""
         for candidate in candidates:
             try:
                 # Skip candidates that don't meet duration thresholds (stale DB junk)
-                dur = candidate.get("source_duration_seconds", 0)
+                dur = candidate.get("source_duration_seconds") or 0
                 if dur > 0 and dur < self.longform_cfg.get("min_duration_seconds", 180):
                     log.debug("Skipping brief for too-short video (%ds): %s", dur, candidate.get("source_title", "?")[:60])
                     skipped += 1

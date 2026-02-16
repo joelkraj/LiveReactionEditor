@@ -310,14 +310,14 @@ class ContentFilter:
                         continue  # Parse error → reject (no silent pass)
 
             # --- Duration filter ---
-            duration = c.get("source_duration_seconds", 0)
+            duration = c.get("source_duration_seconds") or 0
             if min_duration > 0 and duration < min_duration:
                 continue
             if max_duration > 0 and duration > max_duration:
                 continue
 
             # --- Stage 1: Friction Math ---
-            views = c.get("source_views", 0)
+            views = c.get("source_views") or 0
             likes = c.get("likes", 0) or 0
             comments = c.get("comments", 0) or 0
 
