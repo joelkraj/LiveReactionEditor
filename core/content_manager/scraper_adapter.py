@@ -14,6 +14,7 @@ Creator attribution is always preserved (uploader, uploader_url, channel_url).
 
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -46,10 +47,22 @@ class ScraperAdapter:
         max_results_per_query: int = 500,
         enrich_workers: int = 8,
         enrich_delay: float = 0.5,
+        cookies_from_browser: Optional[str] = None,
     ):
         self.max_results_per_query = max_results_per_query
         self.enrich_workers = enrich_workers
         self.enrich_delay = enrich_delay  # seconds between enrichment requests
+        # Cookie support: "chrome", "firefox", "edge", etc.
+        # Bypasses YouTube age-restriction + anti-bot checks
+        self.cookies_from_browser = cookies_from_browser or os.environ.get("YT_COOKIES_BROWSER")
+        if self.cookies_from_browser:
+            log.info("yt-dlp cookie support enabled: browser=%s", self.cookies_from_browser)
+
+    def _cookie_opts(self) -> dict:
+        """Return yt-dlp cookie options if configured."""
+        if self.cookies_from_browser:
+            return {"cookiesfrombrowser": (self.cookies_from_browser,)}
+        return {}
 
     # -------------------------------------------------------------------
     # Phase 1: Bulk Flat Search
@@ -154,6 +167,7 @@ class ScraperAdapter:
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
             },
+            **self._cookie_opts(),
         }
 
         try:
@@ -194,6 +208,7 @@ class ScraperAdapter:
             "ignoreerrors": True,
             "no_color": True,
             # Sort order is embedded in the search URL by yt-dlp
+            **self._cookie_opts(),
         }
 
         # Build search URL with sort parameter
@@ -397,6 +412,7 @@ class ScraperAdapter:
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
             },
+            **self._cookie_opts(),
         }
 
         try:

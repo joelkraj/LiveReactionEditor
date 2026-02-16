@@ -259,82 +259,101 @@ class ResearchAgent:
                         v.update(ev)
 
                 enrichment_rejected = 0
+                reject_reasons = {"not_enriched": 0, "too_old": 0, "no_duration": 0, "no_views": 0, "bad_duration": 0, "blocklist": 0}
+                enrichment_passed = 0
                 for v in enriched:
-                    if v.get("_enriched") and v.get("source_views", 0) > 0:
-                        # Post-enrichment recency gate: now we have the real date
-                        recency_limit = max_age_hours if max_age_hours else (MAX_AGE_DAYS * 24)
-                        pub_date = v.get("source_published_at", "")
-                        # STRICT: No date after enrichment = reject
-                        if not pub_date or self._is_too_old(pub_date, recency_limit):
-                            cid = self._get_candidate_id(v.get("source_url", ""))
-                            if cid:
-                                self.db.reject_research_candidate(cid)
-                            enrichment_rejected += 1
-                            continue
+                    if not (v.get("_enriched") and v.get("source_views", 0) > 0):
+                        reject_reasons["not_enriched"] += 1
+                        continue
 
-                        # Post-enrichment strict gate: reject if metadata still missing
-                        real_dur = v.get("source_duration_seconds") or 0
-                        real_views = v.get("source_views") or 0
+                    # Post-enrichment recency gate: now we have the real date
+                    recency_limit = max_age_hours if max_age_hours else (MAX_AGE_DAYS * 24)
+                    pub_date = v.get("source_published_at", "")
+                    # STRICT: No date after enrichment = reject
+                    if not pub_date or self._is_too_old(pub_date, recency_limit):
+                        cid = self._get_candidate_id(v.get("source_url", ""))
+                        if cid:
+                            self.db.reject_research_candidate(cid)
+                        enrichment_rejected += 1
+                        reject_reasons["too_old"] += 1
+                        continue
 
-                        if real_dur == 0:
-                            log.debug("Rejecting deep search candidate with missing duration: %s", v.get("source_title", "?")[:50])
-                            cid = self._get_candidate_id(v.get("source_url", ""))
-                            if cid:
-                                self.db.reject_research_candidate(cid)
-                            enrichment_rejected += 1
-                            continue
+                    # Post-enrichment strict gate: reject if metadata still missing
+                    real_dur = v.get("source_duration_seconds") or 0
+                    real_views = v.get("source_views") or 0
 
-                        if real_views == 0:
-                            log.debug("Rejecting deep search candidate with missing views: %s", v.get("source_title", "?")[:50])
-                            cid = self._get_candidate_id(v.get("source_url", ""))
-                            if cid:
-                                self.db.reject_research_candidate(cid)
-                            enrichment_rejected += 1
-                            continue
+                    if real_dur == 0:
+                        log.debug("Rejecting deep search candidate with missing duration: %s", v.get("source_title", "?")[:50])
+                        cid = self._get_candidate_id(v.get("source_url", ""))
+                        if cid:
+                            self.db.reject_research_candidate(cid)
+                        enrichment_rejected += 1
+                        reject_reasons["no_duration"] += 1
+                        continue
 
-                        # Post-enrichment DURATION gate (real duration now known)
-                        if real_dur < 180 or real_dur > 1200:
-                            cid = self._get_candidate_id(v.get("source_url", ""))
-                            if cid:
-                                self.db.reject_research_candidate(cid)
-                            enrichment_rejected += 1
-                            continue
+                    if real_views == 0:
+                        log.debug("Rejecting deep search candidate with missing views: %s", v.get("source_title", "?")[:50])
+                        cid = self._get_candidate_id(v.get("source_url", ""))
+                        if cid:
+                            self.db.reject_research_candidate(cid)
+                        enrichment_rejected += 1
+                        reject_reasons["no_views"] += 1
+                        continue
 
-                        # Post-enrichment blocklist (in case title changed during enrichment)
-                        title = v.get("source_title", "")
-                        if TITLE_BLOCKLIST.search(title):
-                            cid = self._get_candidate_id(v.get("source_url", ""))
-                            if cid:
-                                self.db.reject_research_candidate(cid)
-                            enrichment_rejected += 1
-                            continue
-                        # Compute Stage 1 metrics (use real_views already extracted)
-                        likes = v.get("likes") or 0
-                        comments = v.get("comments") or 0
-                        controversy = self.content_filter.calculate_controversy_ratio(comments, real_views)
-                        friction = self.content_filter.calculate_friction_score(real_views, likes, comments)
+                    # Post-enrichment DURATION gate (real duration now known)
+                    cfg_min_dur = min_duration if min_duration is not None else self.longform_cfg.get("min_duration_seconds", 180)
+                    cfg_max_dur = max_duration if max_duration is not None else self.longform_cfg.get("max_duration_seconds", 2700)
+                    if real_dur < cfg_min_dur or real_dur > cfg_max_dur:
+                        cid = self._get_candidate_id(v.get("source_url", ""))
+                        if cid:
+                            self.db.reject_research_candidate(cid)
+                        enrichment_rejected += 1
+                        reject_reasons["bad_duration"] += 1
+                        continue
 
-                        # Re-compute trigger score
-                        trigger_result = self.content_filter.score_title_triggers(
-                            v.get("source_title", "")
-                        )
+                    # Post-enrichment blocklist (in case title changed during enrichment)
+                    title = v.get("source_title", "")
+                    if TITLE_BLOCKLIST.search(title):
+                        cid = self._get_candidate_id(v.get("source_url", ""))
+                        if cid:
+                            self.db.reject_research_candidate(cid)
+                        enrichment_rejected += 1
+                        reject_reasons["blocklist"] += 1
+                        continue
 
-                        self.db.upsert_research_candidate(
-                            run_id=run_id,
-                            source_url=v["source_url"],
-                            source_platform=v["source_platform"],
-                            source_title=v["source_title"],
-                            source_channel=v.get("source_channel", ""),
-                            source_views=real_views,
-                            source_duration_seconds=real_dur,
-                            source_published_at=v.get("source_published_at", ""),
-                            channel_avg_views=v.get("channel_avg_views") or 0,
-                            source_channel_url=v.get("source_channel_url"),
-                            likes=likes,
-                            comments=comments,
-                            controversy_score=controversy,
-                            trigger_score=trigger_result["trigger_score"],
-                        )
+                    # ── Passed all gates — compute metrics and upsert ──
+                    enrichment_passed += 1
+                    likes = v.get("likes") or 0
+                    comments = v.get("comments") or 0
+                    controversy = self.content_filter.calculate_controversy_ratio(comments, real_views)
+                    friction = self.content_filter.calculate_friction_score(real_views, likes, comments)
+
+                    # Re-compute trigger score
+                    trigger_result = self.content_filter.score_title_triggers(
+                        v.get("source_title", "")
+                    )
+
+                    self.db.upsert_research_candidate(
+                        run_id=run_id,
+                        source_url=v["source_url"],
+                        source_platform=v["source_platform"],
+                        source_title=v["source_title"],
+                        source_channel=v.get("source_channel", ""),
+                        source_views=real_views,
+                        source_duration_seconds=real_dur,
+                        source_published_at=v.get("source_published_at", ""),
+                        channel_avg_views=v.get("channel_avg_views") or 0,
+                        source_channel_url=v.get("source_channel_url"),
+                        likes=likes,
+                        comments=comments,
+                        controversy_score=controversy,
+                        trigger_score=trigger_result["trigger_score"],
+                    )
+
+                log.info(
+                    "Phase 3 enrichment filter: %d passed, %d rejected (%s)",
+                    enrichment_passed, enrichment_rejected, reject_reasons,
+                )
 
             # ── Phase 4: Filter & Score Winners ───────────────────────
             # Pull ALL enriched candidates from the bank for scoring
@@ -1135,6 +1154,8 @@ No markdown, no explanation. Just the JSON."""
         """
         import asyncio
 
+        cookie_browser = getattr(self.scraper, "cookies_from_browser", None)
+
         def _fetch_sync():
             import yt_dlp
             import tempfile
@@ -1150,6 +1171,8 @@ No markdown, no explanation. Just the JSON."""
                 "subtitlesformat": "vtt",
                 "outtmpl": os.path.join(tempfile.gettempdir(), "lre_sub_%(id)s"),
             }
+            if cookie_browser:
+                ydl_opts["cookiesfrombrowser"] = (cookie_browser,)
 
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
