@@ -272,8 +272,27 @@ class ResearchAgent:
                             enrichment_rejected += 1
                             continue
 
-                        # Post-enrichment DURATION gate (real duration now known)
+                        # Post-enrichment strict gate: reject if metadata still missing
                         real_dur = v.get("source_duration_seconds") or 0
+                        real_views = v.get("source_views") or 0
+
+                        if real_dur == 0:
+                            log.debug("Rejecting deep search candidate with missing duration: %s", v.get("source_title", "?")[:50])
+                            cid = self._get_candidate_id(v.get("source_url", ""))
+                            if cid:
+                                self.db.reject_research_candidate(cid)
+                            enrichment_rejected += 1
+                            continue
+
+                        if real_views == 0:
+                            log.debug("Rejecting deep search candidate with missing views: %s", v.get("source_title", "?")[:50])
+                            cid = self._get_candidate_id(v.get("source_url", ""))
+                            if cid:
+                                self.db.reject_research_candidate(cid)
+                            enrichment_rejected += 1
+                            continue
+
+                        # Post-enrichment DURATION gate (real duration now known)
                         if real_dur < 180 or real_dur > 1200:
                             cid = self._get_candidate_id(v.get("source_url", ""))
                             if cid:
@@ -289,12 +308,11 @@ class ResearchAgent:
                                 self.db.reject_research_candidate(cid)
                             enrichment_rejected += 1
                             continue
-                        # Compute Stage 1 metrics
-                        views = v.get("source_views", 0)
-                        likes = v.get("likes", 0)
-                        comments = v.get("comments", 0)
-                        controversy = self.content_filter.calculate_controversy_ratio(comments, views)
-                        friction = self.content_filter.calculate_friction_score(views, likes, comments)
+                        # Compute Stage 1 metrics (use real_views already extracted)
+                        likes = v.get("likes") or 0
+                        comments = v.get("comments") or 0
+                        controversy = self.content_filter.calculate_controversy_ratio(comments, real_views)
+                        friction = self.content_filter.calculate_friction_score(real_views, likes, comments)
 
                         # Re-compute trigger score
                         trigger_result = self.content_filter.score_title_triggers(
@@ -307,10 +325,10 @@ class ResearchAgent:
                             source_platform=v["source_platform"],
                             source_title=v["source_title"],
                             source_channel=v.get("source_channel", ""),
-                            source_views=views,
-                            source_duration_seconds=v.get("source_duration_seconds", 0),
+                            source_views=real_views,
+                            source_duration_seconds=real_dur,
                             source_published_at=v.get("source_published_at", ""),
-                            channel_avg_views=v.get("channel_avg_views", 0),
+                            channel_avg_views=v.get("channel_avg_views") or 0,
                             source_channel_url=v.get("source_channel_url"),
                             likes=likes,
                             comments=comments,
@@ -744,7 +762,7 @@ class ResearchAgent:
                         log.debug("Skipping old VIP video: %s (%s)", v.get("source_title"), pub_at)
                         continue
 
-                    # Duration gate (skip if duration unknown/0)
+                    # Duration gate (VIP: lenient — unknown duration is OK)
                     dur = v.get("source_duration_seconds") or 0
                     if dur > 0:
                         if min_duration and dur < min_duration:
@@ -754,11 +772,9 @@ class ResearchAgent:
                             log.debug("Skipping VIP video too long (%ds > %ds): %s", dur, max_duration, v.get("source_title"))
                             continue
 
-                    # View gate (skip videos with fewer views than threshold)
+                    # View gate (VIP: lenient — 0 views OK, trusted source)
                     views = v.get("source_views") or 0
-                    if min_views and views < min_views:
-                        log.debug("Skipping VIP video low views (%d < %d): %s", views, min_views, v.get("source_title"))
-                        continue
+                    # Skip min_views check for VIP — these are qualified candidates
 
                     # Title triggers
                     triggers = self.content_filter.score_title_triggers(v.get("source_title", ""))

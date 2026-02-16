@@ -50,6 +50,9 @@ logs/
 .DS_Store
 Thumbs.db
 
+# SQLite databases
+*.db
+
 # Whisper models (downloaded on first run)
 models/
 
