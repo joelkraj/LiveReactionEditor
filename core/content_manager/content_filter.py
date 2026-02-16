@@ -316,6 +316,31 @@ class ContentFilter:
             if max_duration > 0 and duration > max_duration:
                 continue
 
+            # --- Reaction content filter: Skip videos that are themselves reactions ---
+            title = (c.get("source_title") or "").lower()
+            channel = (c.get("source_channel") or "").lower()
+            combined = title + " " + channel
+            
+            # Skip if title/channel indicates this is a reaction video (not source content)
+            reaction_patterns = [
+                r"\breact(?:s|ing|ion)?\s+(to|on|with|at)",
+                r"\breaction\s+(to|on|video|post|clip)",
+                r"\bmy\s+reaction",
+                r"\bwatching\s+my\s+",
+                r"\breacted\s+to",
+                r"\breacting\s+to",
+                r"\breviewer\b",
+                r"\breview\s+reactor\b",
+                r"\breact\s+compilation\b",
+            ]
+            is_reaction = False
+            for pattern in reaction_patterns:
+                if re.search(pattern, combined):
+                    is_reaction = True
+                    break
+            if is_reaction:
+                continue  # Skip reaction content
+
             # --- Stage 1: Friction Math ---
             views = c.get("source_views") or 0
             likes = c.get("likes", 0) or 0

@@ -378,10 +378,11 @@ class CMDatabase:
         return self.get_all_accounts()
 
     def get_source_mapping(self, source_channel: str) -> Optional[str]:
-        """Get preferred account_id for a source channel."""
+        """Get preferred account_id for a source channel (case-insensitive partial match)."""
         with self._connect() as conn:
+            # Case-insensitive partial match (e.g., "Corey Eyring" matches "Corey Eyrings")
             row = conn.execute(
-                "SELECT preferred_account_id FROM cm_source_mappings WHERE source_channel = ?",
+                "SELECT preferred_account_id FROM cm_source_mappings WHERE LOWER(?) LIKE '%' || LOWER(source_channel) || '%'",
                 (source_channel,)
             ).fetchone()
         return row[0] if row else None

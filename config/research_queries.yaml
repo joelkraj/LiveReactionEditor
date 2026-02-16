@@ -1,114 +1,119 @@
 # Research Query Configuration
 # Queries organized by content pillar — feeds 20+ YouTube channels
 # Each pillar has its own recency window and query pool
+# Note: Adding US/UK modifiers to reduce India-heavy results
 
 pillars:
   # --- Internet Culture & Streamer Drama ---
   drama:
     max_age_hours: 72
     queries:
-      - "streamer drama"
-      - "streamer beef"
-      - "streamer cancelled"
-      - "youtube controversy today"
-      - "twitch ban drama"
-      - "twitter drama"
-      - "influencer exposed"
-      - "content creator drama"
-      - "youtube beef"
-      - "tiktok drama"
+      - "streamer drama USA"
+      - "twitch streamer controversy"
+      - "youtube controversy USA"
+      - "influencer exposed scandal"
+      - "content creator beef"
+      - "american streamer drama"
+      - "uk streamer controversy"
+      - "twitter x drama"
+      - "tiktok ban news"
+      - "internet culture war"
 
   # --- Political Takes & Current Events ---
   politics:
     max_age_hours: 48
     queries:
-      - "political controversy"
-      - "senate hearing viral"
-      - "political debate highlights"
+      - "USA political controversy"
+      - "congressman scandal"
       - "trump news today"
-      - "congress hearing drama"
-      - "political hot take"
-      - "government scandal"
-      - "political viral moment"
+      - "biden news controversy"
+      - "republican democrat debate"
+      - "capitol hill hearing"
+      - "political viral USA"
+      - "election controversy"
+      - "government scandal USA"
+      - "supreme court ruling"
 
   # --- Finance & Money ---
   finance:
     max_age_hours: 168
     queries:
-      - "stock market crash"
+      - "wall street scandal"
+      - "stock market crash USA"
       - "crypto scam exposed"
-      - "financial scandal"
-      - "housing market collapse"
-      - "wallstreetbets"
-      - "get rich quick scam"
-      - "ponzi scheme exposed"
-      - "investing gone wrong"
-      - "crypto drama"
-      - "money laundering exposed"
+      - "financial advisor fraud"
+      - "housing market 2024"
+      - "reddit wallstreetbets"
+      - "pyramid scheme exposed"
+      - "tech stock drama"
+      - "crypto influencer scam"
+      - " SEC investigation"
 
   # --- Tech & AI ---
   tech:
     max_age_hours: 168
     queries:
-      - "AI breakthrough news"
-      - "tech company drama"
-      - "apple vs samsung"
-      - "new tech release"
-      - "AI controversy"
-      - "tech layoffs"
-      - "startup scam"
+      - "silicon valley drama"
+      - "tech company scandal"
+      - "AI controversy USA"
+      - "tech layoff news"
+      - "startup failure"
       - "cybersecurity breach"
+      - "apple google microsoft"
+      - "elon musk news"
       - "tech billionaire drama"
-      - "AI replacing jobs"
+      - "ai job replacement"
 
   # --- True Crime & Documentaries ---
   documentary:
     max_age_hours: 336
     queries:
-      - "true crime documentary"
-      - "unsolved mystery"
+      - "true crime USA"
+      - "crime documentary netflix"
       - "cold case update"
-      - "criminal caught"
-      - "crime documentary"
       - "serial killer documentary"
-      - "missing person found"
-      - "crime investigation update"
+      - "murder investigation"
+      - "fbi case"
+      - "high profile crime"
+      - "court case documentary"
 
   # --- Viral Moments & Internet Culture ---
   viral:
     max_age_hours: 72
     queries:
-      - "viral moment"
-      - "this went viral"
-      - "internet reacts"
-      - "people are losing it"
-      - "you won't believe this"
-      - "caught on camera"
-      - "public freakout"
+      - "viral USA today"
+      - "this went viral america"
+      - "twitter trending"
+      - "reddit aita"
+      - "public freakout USA"
       - "instant karma"
-      - "cringe compilation"
-      - "worst takes on the internet"
+      - "cringe tiktok"
+      - "worst take twitter"
+      - "internet gone wild"
+      - "viral tiktok USA"
 
   # --- Gaming ---
   gaming:
     max_age_hours: 168
     queries:
-      - "gaming controversy"
-      - "game developer drama"
-      - "worst game launch"
+      - "gaming controversy USA"
+      - "twitch streamer drama"
+      - "game launch disaster"
+      - "esports scandal"
+      - "youtube gaming drama"
+      - "game developer exposed"
       - "gaming community outrage"
-      - "esports drama"
-      - "game studio exposed"
-      - "gaming hot takes"
+      - "twitch ban news"
 
   # --- Social Commentary ---
   commentary:
     max_age_hours: 168
     queries:
-      - "cultural shift"
-      - "society is broken"
-      - "unpopular opinion"
-      - "double standards exposed"
-      - "generation gap debate"
-      - "social media destroying"
-      - "cancel culture"
+      - "american culture war"
+      - "usa social issue"
+      - "political correctness debate"
+      - "cancel culture USA"
+      - "woke controversy"
+      - "generation gap USA"
+      - "social media debate"
+      - "freedom of speech"
