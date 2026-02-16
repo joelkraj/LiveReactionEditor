@@ -49,6 +49,12 @@ def _generate_research_queries(
 CONTEXT:
 {context}
 
+IMPORTANT GUIDELINES:
+- Focus on US/UK content sources and creators (avoid India-heavy queries unless specifically requested)
+- Use geographic modifiers like "USA", "America", "UK", "Britain" in queries when appropriate
+- Prioritize queries that match your channel's best-performing content (check the context)
+- Avoid generic/vague queries that pull low-quality or irrelevant content
+
 TASK:
 1. Generate 5 queries for EACH Longform Pillar:
    - Finance/Business
@@ -58,6 +64,8 @@ TASK:
    - Satisfying/Oddly Satisfying
    - Funny/Fails
    - Mind-blowing Facts/Stories
+
+Use modifiers like "USA", "America", "UK", "American", "British" to focus on English-speaking content.
 
 OUTPUT JSON ONLY:
 {
@@ -99,16 +107,17 @@ OUTPUT JSON ONLY:
         return _get_fallback_queries()
 
 def _get_fallback_queries() -> Dict[str, Any]:
+    """Fallback queries if strategist fails — US-focused defaults."""
     return {
         "longform": {
-            "Finance": ["money tips", "business news"],
-            "Tech": ["new ai tools", "tech review"],
-            "Drama": ["youtuber drama", "internet news"]
+            "Finance": ["USA stock market", "american business scandal", "crypto fraud exposed"],
+            "Tech": ["silicon valley drama", "AI controversy USA", "tech company news"],
+            "Drama": ["youtuber scandal USA", "twitch streamer controversy", "american influencer drama"]
         },
         "shorts": {
-            "Satisfying": ["oddly satisfying", "asmr"],
-            "Funny": ["funny fails", "try not to laugh"],
-            "Facts": ["crazy facts", "did you know"]
+            "Satisfying": ["oddly satisfying USA", "satisfying viral"],
+            "Funny": ["funny fails USA", "try not to laugh american"],
+            "Facts": ["crazy facts viral USA", "mind blowing facts"]
         }
     }
 
