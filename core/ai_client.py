@@ -1,11 +1,8 @@
 """
 BodaAIClient — Unified AI client with Gemini-first, OpenRouter-fallback architecture.
 
-Task-based model routing:
-  - strategy:   gemini-3-pro-preview   → anthropic/claude-4.6-opus
-  - multimodal: gemini-3-flash-preview → anthropic/claude-4.5-sonnet
-  - routine:    gemini-2.5-flash-lite  → google/gemini-2.5-flash-lite
-  - image_gen:  gemini-2.5-flash-image → keyframe fallback
+Model routing is centralized in core.config (AiModelsConfig / AiFallbackModelsConfig).
+This module reads those settings at init time so upgrading models is a one-file change.
 
 Uses google-genai SDK for Gemini Direct, httpx for OpenRouter fallback.
 """
@@ -30,16 +27,42 @@ import httpx
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Model routing tables
+# Centralized model routing — built from core.config
 # ---------------------------------------------------------------------------
 
-TASK_MODELS: Dict[str, Tuple[str, str]] = {
-    "strategy":  ("gemini-3-pro-preview",   "anthropic/claude-4.6-opus"),
-    "multimodal": ("gemini-3-flash-preview", "anthropic/claude-4.5-sonnet"),
-    "routine":   ("gemini-2.5-flash-lite",   "google/gemini-2.5-flash-lite"),
-}
+def _load_model_tables():
+    """Build TASK_MODELS, IMAGE_MODEL, and COST_PER_1M from core.config."""
+    try:
+        from core.config import load_config
+        cfg = load_config()
+        m = cfg.ai.models
+        fb = cfg.ai.fallback_models
+    except Exception:
+        # Fallback defaults if config can't load
+        log.warning("Could not load config — using hardcoded model defaults")
+        from types import SimpleNamespace
+        m = SimpleNamespace(
+            strategy="gemini-3-pro-preview",
+            multimodal="gemini-3-flash-preview",
+            routine="gemini-2.5-flash-lite",
+            image_gen="gemini-2.5-flash-image",
+        )
+        fb = SimpleNamespace(
+            strategy="anthropic/claude-3-7-sonnet",
+            multimodal="anthropic/claude-3-5-sonnet",
+            routine="google/gemini-2.5-flash-lite",
+        )
 
-IMAGE_MODEL = "gemini-2.5-flash-image"
+    task_models = {
+        "strategy":   (m.strategy,   fb.strategy),
+        "multimodal": (m.multimodal, fb.multimodal),
+        "routine":    (m.routine,    fb.routine),
+    }
+    image_model = m.image_gen
+    return task_models, image_model
+
+
+TASK_MODELS, IMAGE_MODEL = _load_model_tables()
 
 # Thinking levels per task
 THINKING_LEVELS: Dict[str, Optional[str]] = {
@@ -49,20 +72,30 @@ THINKING_LEVELS: Dict[str, Optional[str]] = {
 }
 
 # Cost per 1M tokens (USD) for usage estimation
+# These are best-effort estimates; add new models as they are released.
 COST_PER_1M: Dict[str, Tuple[float, float]] = {
-    # model: (input_cost, output_cost)
+    # Gemini Direct
     "gemini-3-pro-preview":   (1.25, 10.00),
     "gemini-3-flash-preview": (0.15, 0.60),
     "gemini-2.5-flash-lite":  (0.075, 0.30),
-    "gemini-2.5-flash-image": (0.15, 0.60),
+    "gemini-2.5-flash":       (0.10, 0.40),
+    "gemini-2.5-flash-image": (0.10, 0.40),
     # OpenRouter fallbacks
-    "anthropic/claude-4.6-opus":  (15.00, 75.00),
-    "anthropic/claude-4.5-sonnet": (3.00, 15.00),
+    "anthropic/claude-3-7-sonnet": (3.00, 15.00),
+    "anthropic/claude-3-5-sonnet": (3.00, 15.00),
     "google/gemini-2.5-flash-lite": (0.075, 0.30),
 }
 
 # Error codes that trigger fallback
 FALLBACK_CODES = {429, 500, 503}
+
+
+def get_models() -> Dict[str, str]:
+    """Return a flat dict of task→primary_model for downstream files to reference.
+
+    Example: get_models()["strategy"] → "gemini-3-pro-preview"
+    """
+    return {task: primary for task, (primary, _) in TASK_MODELS.items()}
 
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 
@@ -347,6 +380,20 @@ class BodaAIClient:
             response_mime_type = "application/json"
             schema = response_schema
 
+        # Safety: BLOCK_NONE for all categories to allow research on controversial topics
+        safety_settings = [
+            types.SafetySetting(
+                category=category,
+                threshold=types.HarmBlockThreshold.BLOCK_NONE,
+            )
+            for category in [
+                types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+            ]
+        ]
+
         return types.GenerateContentConfig(
             system_instruction=system,
             max_output_tokens=max_tokens,
@@ -355,6 +402,7 @@ class BodaAIClient:
             tools=tools,
             response_mime_type=response_mime_type,
             response_schema=schema,
+            safety_settings=safety_settings,
         )
 
     @staticmethod
@@ -362,9 +410,15 @@ class BodaAIClient:
         """Extract text from Gemini response, skipping thought parts."""
         texts = []
         if resp.candidates:
-            for part in resp.candidates[0].content.parts:
-                if not getattr(part, "thought", False) and part.text:
-                    texts.append(part.text)
+            cand = resp.candidates[0]
+            if cand.content and cand.content.parts:
+                for part in cand.content.parts:
+                    if not getattr(part, "thought", False) and part.text:
+                        texts.append(part.text)
+        else:
+            log.warning("Gemini returned no candidates (finish_reason=%s)", 
+                        resp.candidates[0].finish_reason if resp.candidates else "EMPTY")
+
         return "\n".join(texts) if texts else None
 
     # ------------------------------------------------------------------

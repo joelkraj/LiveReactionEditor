@@ -24,8 +24,9 @@ class APIResponse:
     finish_reason: str = ""
 
 
-# Kept for backward compat (generator.py imports these)
-DEFAULT_MODEL = "gemini-2.5-flash-lite"
+# Model pulled from centralized config (core.config → ai_client)
+from core.ai_client import get_models
+DEFAULT_MODEL = get_models().get("routine", "gemini-2.5-flash-lite")
 FALLBACK_MODELS = []
 
 

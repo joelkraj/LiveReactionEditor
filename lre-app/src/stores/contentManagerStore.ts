@@ -173,6 +173,7 @@ export interface ResearchCandidate {
   source_published_at: string | null;
   median_views: number;
   outlier_multiplier: number;
+  reaction_potential: number | null;
   goldilocks_score: number | null;
   gemini_brief: Record<string, any> | null;
   status: string;
@@ -192,6 +193,7 @@ export interface ResearchRun {
   total_new: number;
   status: string;
   created_at: string;
+  platform_results?: Record<string, { count?: number; error?: string }>;
 }
 
 export interface ResearchSession {
@@ -209,8 +211,36 @@ export interface ResearchSession {
   created_at: string;
 }
 
+export interface Reactor {
+  id: string;
+  handle: string;
+  name: string;
+  pillar: string;
+  status: string;
+  last_scanned_at: string | null;
+  created_at: string;
+}
+
+export interface VipChannel {
+  id: string;
+  channel_id: string;
+  channel_name: string;
+  channel_url: string | null;
+  discovered_via: string | null;
+  hit_count: number;
+  last_hit_at: string | null;
+  created_at: string;
+}
+
+export interface BlacklistEntry {
+  source_url: string;
+  source_channel: string;
+  reason: string;
+  created_at: string;
+}
+
 // Sub-view within the Content Manager tab
-export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist' | 'research' | 'swipe_file';
+export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist' | 'research' | 'swipe_file' | 'vip_management';
 
 // ---------------------------------------------------------------------------
 // Store
@@ -230,6 +260,15 @@ interface ContentManagerState {
   researchRuns: ResearchRun[];
   researchSessions: ResearchSession[];
   researchLoading: boolean;
+  researchProgress: { stage: string; message: string; updated_at: string } | null;
+
+  // VIP Management
+  reactors: Reactor[];
+  vipChannels: VipChannel[];
+  blacklist: BlacklistEntry[];
+  vipLoading: boolean;
+  interceptRunning: boolean;
+  deepSearchEnabled: boolean;
 
   // Strategist
   chatMessages: CMChatMessage[];
@@ -310,6 +349,24 @@ interface ContentManagerState {
   startResearchRecording: (workspacePath: string, sessionType: string, queueFile?: string) => Promise<void>;
   stopResearchRecording: (workspacePath?: string) => Promise<void>;
   checkResearchRecordingStatus: () => Promise<void>;
+  runResearchPillared: (workspacePath: string, mode: string, accountId?: string, deepSearch?: boolean, minDuration?: string, maxDuration?: string, minViews?: string) => Promise<void>;
+  setDeepSearchEnabled: (enabled: boolean) => void;
+  deleteCandidate: (workspacePath: string, candidateId: string) => Promise<void>;
+
+  // VIP Management
+  loadReactors: (workspacePath: string) => Promise<void>;
+  addReactor: (workspacePath: string, handle: string, name: string, pillar: string) => Promise<void>;
+  deleteReactor: (workspacePath: string, reactorId: string) => Promise<void>;
+  loadVipChannels: (workspacePath: string) => Promise<void>;
+  addVipChannel: (workspacePath: string, channelId: string, channelName: string, channelUrl?: string) => Promise<void>;
+  deleteVipChannel: (workspacePath: string, vipId: string) => Promise<void>;
+  purgeCandidates: (workspacePath: string, maxAgeDays?: number) => Promise<{ purged: number }>;
+  runIntercept: (workspacePath: string) => Promise<{ reactors_scanned: number; channels_discovered: number; channels_bumped: number } | null>;
+  
+  // Blacklist Management
+  loadBlacklist: (workspacePath: string) => Promise<void>;
+  addBlacklistEntry: (workspacePath: string, sourceUrl: string, sourceChannel?: string, reason?: string) => Promise<boolean>;
+  removeBlacklistEntry: (workspacePath: string, sourceUrl: string) => Promise<boolean>;
 
   // Strategist
   sendChat: (workspacePath: string, message: string) => Promise<string>;
@@ -360,6 +417,13 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   researchRuns: [],
   researchSessions: [],
   researchLoading: false,
+  researchProgress: null,
+  reactors: [],
+  vipChannels: [],
+  blacklist: [],
+  vipLoading: false,
+  interceptRunning: false,
+  deepSearchEnabled: false,
   chatMessages: [],
   memories: [],
   notifications: [],
@@ -411,7 +475,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ uploadJobs: result.jobs || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   loadStats: async (workspacePath) => {
@@ -420,7 +484,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ stats: result as CMStats });
       }
-    } catch {}
+    } catch { }
   },
 
   loadAll: async (workspacePath) => {
@@ -441,7 +505,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
         await get().loadStats(workspacePath);
         return result.new_items || 0;
       }
-    } catch {} finally {
+    } catch { } finally {
       set({ isLoading: false });
     }
     return 0;
@@ -452,14 +516,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       await callCMApi(workspacePath, 'delete_content', { 'content-id': contentId });
       await get().loadContent(workspacePath);
       await get().loadUploadJobs(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   classifyContent: async (workspacePath, contentId) => {
     try {
       await callCMApi(workspacePath, 'classify', { 'content-id': contentId });
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   classifyAll: async (workspacePath) => {
@@ -467,7 +531,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'classify_all');
       await get().loadContent(workspacePath);
-    } catch {} finally {
+    } catch { } finally {
       set({ isLoading: false });
     }
   },
@@ -476,7 +540,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'generate_metadata', { 'content-id': contentId });
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   scheduleContent: async (workspacePath, contentId, accountId) => {
@@ -485,7 +549,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (accountId) args['account-id'] = accountId;
       await callCMApi(workspacePath, 'schedule', args);
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   autoSchedule: async (workspacePath) => {
@@ -493,7 +557,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'auto_schedule');
       await get().loadContent(workspacePath);
-    } catch {} finally {
+    } catch { } finally {
       set({ isLoading: false });
     }
   },
@@ -503,7 +567,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'run_cycle');
       await get().loadAll(workspacePath);
-    } catch {} finally {
+    } catch { } finally {
       set({ isLoading: false });
     }
   },
@@ -514,14 +578,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (channelUrl) args['channel-url'] = channelUrl;
       await callCMApi(workspacePath, 'add_account', args);
       await get().loadAccounts(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   deleteAccount: async (workspacePath, accountId) => {
     try {
       await callCMApi(workspacePath, 'delete_account', { 'account-id': accountId });
       await get().loadAccounts(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   connectAccount: async (workspacePath, accountId) => {
@@ -542,14 +606,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'update_account', { 'account-id': accountId, ...fields });
       await get().loadAccounts(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   updateScheduleRules: async (workspacePath, accountId, fields) => {
     try {
       await callCMApi(workspacePath, 'update_schedule_rules', { 'account-id': accountId, ...fields });
       await get().loadAccounts(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   testTelegram: async (workspacePath) => {
@@ -583,14 +647,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'resume_job', { 'job-id': jobId });
       await get().loadUploadJobs(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   cancelJob: async (workspacePath, jobId) => {
     try {
       await callCMApi(workspacePath, 'cancel_job', { 'job-id': jobId });
       await get().loadUploadJobs(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   getInsights: async (workspacePath) => {
@@ -599,14 +663,14 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ insights: result.insights || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   scrapeAnalytics: async (workspacePath) => {
     try {
       await callCMApi(workspacePath, 'scrape_analytics');
       await get().loadChannelAnalytics(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   loadChannelAnalytics: async (workspacePath) => {
@@ -615,28 +679,28 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ channelAnalytics: result.channel_analytics || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   reassignContent: async (workspacePath, contentId, accountId) => {
     try {
       await callCMApi(workspacePath, 'reassign', { 'content-id': contentId, 'account-id': accountId });
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   generateMetadataAll: async (workspacePath) => {
     try {
       await callCMApi(workspacePath, 'generate_metadata_all');
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   rescheduleContent: async (workspacePath, contentId, scheduledAt) => {
     try {
       await callCMApi(workspacePath, 'reschedule', { 'content-id': contentId, 'scheduled-at': scheduledAt });
       await get().loadContent(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   uploadNow: async (workspacePath, contentId) => {
@@ -644,7 +708,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       await callCMApi(workspacePath, 'upload_now', { 'content-id': contentId });
       await get().loadContent(workspacePath);
       await get().loadUploadJobs(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   // Operations — service control
@@ -718,7 +782,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
         telegramBotRunning: tgBot,
         researchRecording: researchRec,
       });
-    } catch {}
+    } catch { }
   },
 
   // Research
@@ -735,7 +799,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
         });
         set({ researchCandidates: candidates });
       }
-    } catch {} finally {
+    } catch { } finally {
       set({ researchLoading: false });
     }
   },
@@ -746,7 +810,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ researchRuns: result.runs || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   loadResearchSessions: async (workspacePath) => {
@@ -755,21 +819,66 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ researchSessions: result.sessions || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   runResearch: async (workspacePath, mode, queries, accountId) => {
-    set({ researchLoading: true });
+    set({ researchLoading: true, researchProgress: null });
+
+    // Start polling for progress
+    const pollInterval = setInterval(async () => {
+      try {
+        const res = await callCMApi(workspacePath, 'read_file', { path: 'research_progress.json' });
+        if (res.success && res.content) {
+          set({ researchProgress: res.content });
+        }
+      } catch { }
+    }, 1000);
+
     try {
       const args: Record<string, string> = { mode, queries };
       if (accountId) args['account-id'] = accountId;
       await callCMApi(workspacePath, 'research_run', args);
       await get().loadResearchCandidates(workspacePath);
       await get().loadResearchRuns(workspacePath);
-    } catch {} finally {
-      set({ researchLoading: false });
+    } catch { } finally {
+      clearInterval(pollInterval);
+      set({ researchLoading: false, researchProgress: null });
     }
   },
+
+  runResearchPillared: async (workspacePath, mode, accountId, deepSearch, minDuration, maxDuration, minViews) => {
+    set({ researchLoading: true, researchProgress: null });
+
+    // Start polling for progress
+    const pollInterval = setInterval(async () => {
+      try {
+        const res = await callCMApi(workspacePath, 'read_file', { path: 'research_progress.json' });
+        if (res.success && res.content) {
+          set({ researchProgress: res.content });
+        }
+      } catch { }
+    }, 1000);
+
+    try {
+      const args: Record<string, string> = { mode };
+      if (accountId) args['account-id'] = accountId;
+      if (deepSearch === false) {
+        args['no-deep'] = 'true';
+      }
+      if (minDuration) args['min-duration'] = minDuration;
+      if (maxDuration) args['max-duration'] = maxDuration;
+      if (minViews) args['min-views'] = minViews;
+      await callCMApi(workspacePath, 'research_pillared', args);
+      await get().loadResearchCandidates(workspacePath);
+      await get().loadResearchRuns(workspacePath);
+    } catch { } finally {
+      clearInterval(pollInterval);
+      set({ researchLoading: false, researchProgress: null });
+    }
+  },
+
+  setDeepSearchEnabled: (enabled) => set({ deepSearchEnabled: enabled }),
 
   generateBriefs: async (workspacePath, runId) => {
     set({ researchLoading: true });
@@ -778,7 +887,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (runId) args['run-id'] = runId;
       await callCMApi(workspacePath, 'research_briefs', args);
       await get().loadResearchCandidates(workspacePath);
-    } catch {} finally {
+    } catch { } finally {
       set({ researchLoading: false });
     }
   },
@@ -787,7 +896,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       await callCMApi(workspacePath, 'research_approve', { 'candidate-id': candidateId });
       await get().loadResearchCandidates(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   rejectCandidate: async (workspacePath, candidateId, notes) => {
@@ -796,7 +905,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (notes) args['notes'] = notes;
       await callCMApi(workspacePath, 'research_reject', args);
       await get().loadResearchCandidates(workspacePath);
-    } catch {}
+    } catch { }
   },
 
   queueCandidate: async (workspacePath, candidateId, queueStatus) => {
@@ -805,8 +914,19 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (queueStatus) args['queue-status'] = queueStatus;
       await callCMApi(workspacePath, 'research_queue', args);
       await get().loadResearchCandidates(workspacePath);
-    } catch {}
+    } catch { }
   },
+
+  deleteCandidate: async (workspacePath, candidateId) => {
+    try {
+      await callCMApi(workspacePath, 'research_delete', { 'delete-id': candidateId });
+      // update list locally immediately or reload
+      const current = get().researchCandidates;
+      set({ researchCandidates: current.filter(c => c.id !== candidateId) });
+    } catch { }
+  },
+
+  // VIP Management
 
   buildResearchQueue: async (workspacePath, sessionType, limit = 100) => {
     try {
@@ -820,7 +940,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
         set({ researchQueueFile: queueFile, researchQueueCount: count });
         return { queueFile, count };
       }
-    } catch {}
+    } catch { }
     set({ researchQueueFile: null, researchQueueCount: 0 });
     return { queueFile: null, count: 0 };
   },
@@ -894,7 +1014,55 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
     try {
       const running = await invoke<boolean>('research_hotkey_is_running');
       set({ researchRecording: running });
-    } catch {}
+    } catch { }
+  },
+
+  purgeCandidates: async (workspacePath, maxAgeDays = 14) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_purge', { 'max-age-days': String(maxAgeDays) });
+      await get().loadResearchCandidates(workspacePath);
+      return { purged: (result as any)?.purged || 0 };
+    } catch { }
+    return { purged: 0 };
+  },
+
+  loadBlacklist: async (workspacePath) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_blacklist_list', { limit: '100' });
+      set({ blacklist: (result as any)?.entries || [] });
+      
+      // If blacklist is empty, initialize with defaults
+      if (!(result as any)?.entries || (result as any).entries.length === 0) {
+        await callCMApi(workspacePath, 'research_blacklist_initialize', {});
+        // Reload after initialization
+        const initResult = await callCMApi(workspacePath, 'research_blacklist_list', { limit: '100' });
+        set({ blacklist: (initResult as any)?.entries || [] });
+      }
+    } catch { }
+  },
+
+  addBlacklistEntry: async (workspacePath, sourceUrl, sourceChannel = '', reason = '') => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_blacklist_add', {
+        'source-url': sourceUrl,
+        'source-channel': sourceChannel,
+        'reason': reason,
+      });
+      await get().loadBlacklist(workspacePath);
+      return (result as any)?.success || false;
+    } catch { }
+    return false;
+  },
+
+  removeBlacklistEntry: async (workspacePath, sourceUrl) => {
+    try {
+      const result = await callCMApi(workspacePath, 'research_blacklist_remove', {
+        'source-url': sourceUrl,
+      });
+      await get().loadBlacklist(workspacePath);
+      return (result as any)?.success || false;
+    } catch { }
+    return false;
   },
 
   // Strategist
@@ -951,7 +1119,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
         }
         return result.response;
       }
-    } catch {} finally {
+    } catch { } finally {
       set({ chatLoading: false });
     }
     return '';
@@ -963,7 +1131,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ chatMessages: result.messages || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   loadMemories: async (workspacePath) => {
@@ -972,7 +1140,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ memories: result.memories || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   loadNotifications: async (workspacePath) => {
@@ -981,7 +1149,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success) {
         set({ notifications: result.notifications || [] });
       }
-    } catch {}
+    } catch { }
   },
 
   markNotificationRead: async (workspacePath, notifId) => {
@@ -992,7 +1160,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
           n.id === notifId ? { ...n, read: 1 } : n
         ),
       }));
-    } catch {}
+    } catch { }
   },
 
   proactiveCheck: async (workspacePath) => {
@@ -1001,6 +1169,83 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
       if (result.success && result.count > 0) {
         await get().loadNotifications(workspacePath);
       }
-    } catch {}
+    } catch { }
+  },
+
+  // VIP Management
+  loadReactors: async (workspacePath) => {
+    set({ vipLoading: true });
+    try {
+      const result = await callCMApi(workspacePath, 'vip_list_reactors');
+      if (result.success) {
+        set({ reactors: result.reactors || [] });
+      }
+    } catch { }
+    set({ vipLoading: false });
+  },
+
+  addReactor: async (workspacePath, handle, name, pillar) => {
+    try {
+      await callCMApi(workspacePath, 'vip_add_reactor', { handle, name, pillar });
+      await get().loadReactors(workspacePath);
+    } catch { }
+  },
+
+  deleteReactor: async (workspacePath, reactorId) => {
+    try {
+      await callCMApi(workspacePath, 'vip_delete_reactor', { 'reactor-id': reactorId });
+      set((s) => ({ reactors: s.reactors.filter((r) => r.id !== reactorId) }));
+    } catch { }
+  },
+
+  loadVipChannels: async (workspacePath) => {
+    set({ vipLoading: true });
+    try {
+      const result = await callCMApi(workspacePath, 'vip_list_channels');
+      if (result.success) {
+        set({ vipChannels: result.channels || [] });
+      }
+    } catch { }
+    set({ vipLoading: false });
+  },
+
+  addVipChannel: async (workspacePath, channelId, channelName, channelUrl) => {
+    try {
+      await callCMApi(workspacePath, 'vip_add_channel', {
+        'channel-id': channelId,
+        'channel-name': channelName,
+        ...(channelUrl ? { 'channel-url': channelUrl } : {}),
+      });
+      await get().loadVipChannels(workspacePath);
+    } catch { }
+  },
+
+  deleteVipChannel: async (workspacePath, vipId) => {
+    try {
+      await callCMApi(workspacePath, 'vip_delete_channel', { 'vip-id': vipId });
+      set((s) => ({ vipChannels: s.vipChannels.filter((c) => c.id !== vipId) }));
+    } catch { }
+  },
+
+  runIntercept: async (workspacePath) => {
+    set({ interceptRunning: true });
+    try {
+      const result = await callCMApi(workspacePath, 'vip_run_intercept');
+      if (result.success) {
+        // Reload both lists after intercept
+        await get().loadReactors(workspacePath);
+        await get().loadVipChannels(workspacePath);
+        return {
+          reactors_scanned: result.reactors_scanned || 0,
+          channels_discovered: result.channels_discovered || 0,
+          channels_bumped: result.channels_bumped || 0,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      set({ interceptRunning: false });
+    }
   },
 }));

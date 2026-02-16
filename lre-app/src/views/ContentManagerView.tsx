@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useContentManagerStore, type CMSubView, type CMContent, type CMAccount, type ResearchCandidate } from "../stores/contentManagerStore";
 
 const SUB_VIEWS: { id: CMSubView; label: string; icon: string }[] = [
@@ -11,6 +12,7 @@ const SUB_VIEWS: { id: CMSubView; label: string; icon: string }[] = [
   { id: "accounts", label: "Accounts", icon: "📺" },
   { id: "research", label: "Research", icon: "🔬" },
   { id: "swipe_file", label: "Swipe File", icon: "📱" },
+  { id: "vip_management", label: "VIP Channels", icon: "👑" },
 ];
 
 const STATUS_COLORS: Record<string, string> = {
@@ -88,6 +90,7 @@ export default function ContentManagerView() {
         {store.activeSubView === "strategist" && <StrategistView />}
         {store.activeSubView === "research" && <ResearchView />}
         {store.activeSubView === "swipe_file" && <SwipeFileView />}
+        {store.activeSubView === "vip_management" && <VipManagementView />}
       </div>
     </div>
   );
@@ -1081,7 +1084,7 @@ function AccountsView() {
       'channel-url': editUrl,
       'description-append': editDescAppend,
     });
-    
+
     // Update schedule rules separately
     if (editMaxLongs || editMaxShorts) {
       const rulesFields: Record<string, string> = {};
@@ -1089,7 +1092,7 @@ function AccountsView() {
       if (editMaxShorts) rulesFields['max-shorts-per-day'] = editMaxShorts;
       await updateScheduleRules(WORKSPACE, editingId, rulesFields);
     }
-    
+
     setEditingId(null);
   };
 
@@ -1158,7 +1161,7 @@ function AccountsView() {
                   style={inputStyle}
                 />
               </div>
-              
+
               <div>
                 <label style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "block", marginBottom: "0.25rem" }}>
                   Description Footer (appended to all uploads for this account)
@@ -1244,7 +1247,7 @@ function AccountsView() {
           )}
         </div>
       ))}
-      
+
       {accounts.length === 0 && (
         <div style={{ textAlign: "center", color: "var(--text-secondary)", padding: "2rem" }}>
           <p>No accounts yet. Add your first YouTube channel above.</p>
@@ -1364,7 +1367,8 @@ function StrategistView() {
               fontSize: "0.85rem", lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word",
             }}>
               {msg.content}
-              <div style={{ fontSize: "0.65rem", marginTop: "0.25rem", opacity: 0.5,
+              <div style={{
+                fontSize: "0.65rem", marginTop: "0.25rem", opacity: 0.5,
                 textAlign: msg.role === "user" ? "right" : "left",
               }}>{new Date(msg.created_at).toLocaleTimeString()}</div>
             </div>
@@ -1466,23 +1470,28 @@ function StrategistView() {
 
 function ResearchView() {
   const {
-    researchCandidates, researchRuns, researchSessions, researchLoading,
-    loadResearchCandidates, loadResearchRuns, loadResearchSessions, runResearch,
-    generateBriefs, accounts,
-    researchRecording, researchMarkerPath, researchSessionId,
-    researchQueueCount, researchQueueFile,
-    buildResearchQueue,
-    startResearchRecording, stopResearchRecording,
+    researchCandidates, researchRuns, researchSessions, researchLoading, researchProgress,
+    loadResearchCandidates, loadResearchRuns, loadResearchSessions,
+    runResearchPillared, generateBriefs, buildResearchQueue, startResearchRecording,
+    stopResearchRecording, accounts, researchQueueFile, researchQueueCount,
+    researchSessionId, researchMarkerPath, researchRecording, deepSearchEnabled,
+    setDeepSearchEnabled, purgeCandidates
   } = useContentManagerStore();
 
-  const [modeFilter, setModeFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [modeFilter, setModeFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [showBanked, setShowBanked] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showRunForm, setShowRunForm] = useState(false);
+  const [sortBy, setSortBy] = useState("published_at");
+  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
   const [runMode, setRunMode] = useState("longform");
   const [runQueries, setRunQueries] = useState("");
   const [runAccountId, setRunAccountId] = useState("");
   const [recSessionType, setRecSessionType] = useState("research_longform");
+  const [runMinDuration, setRunMinDuration] = useState("180");
+  const [runMaxDuration, setRunMaxDuration] = useState("2700");
+  const [runMinViews, setRunMinViews] = useState("1000");
 
   useEffect(() => {
     loadResearchCandidates(WORKSPACE);
@@ -1493,7 +1502,32 @@ function ResearchView() {
   const filtered = researchCandidates.filter((c) => {
     if (modeFilter !== "all" && c.mode !== modeFilter) return false;
     if (statusFilter !== "all" && c.status !== statusFilter) return false;
+    if (!showBanked && c.status === "banked" && statusFilter === "all") return false;
     return true;
+  }).sort((a, b) => {
+    let valA, valB;
+    if (sortBy === "published_at") {
+      valA = a.source_published_at || "";
+      valB = b.source_published_at || "";
+    } else if (sortBy === "reaction_potential") {
+      valA = a.reaction_potential || 0;
+      valB = b.reaction_potential || 0;
+    } else if (sortBy === "source_views") {
+      valA = a.source_views || 0;
+      valB = b.source_views || 0;
+    } else if (sortBy === "source_duration_seconds") {
+      valA = a.source_duration_seconds || 0;
+      valB = b.source_duration_seconds || 0;
+    } else {
+      valA = a.source_published_at || "";
+      valB = b.source_published_at || "";
+    }
+
+    if (sortDirection === "asc") {
+      return valA > valB ? 1 : valA < valB ? -1 : 0;
+    } else {
+      return valA < valB ? 1 : valA > valB ? -1 : 0;
+    }
   });
 
   const statusCounts: Record<string, number> = {};
@@ -1502,8 +1536,7 @@ function ResearchView() {
   }
 
   const handleRunResearch = async () => {
-    if (!runQueries.trim()) return;
-    await runResearch(WORKSPACE, runMode, runQueries, runAccountId || undefined);
+    await runResearchPillared(WORKSPACE, runMode, runAccountId || undefined, deepSearchEnabled, runMinDuration, runMaxDuration, runMinViews);
     setShowRunForm(false);
     setRunQueries("");
   };
@@ -1511,8 +1544,8 @@ function ResearchView() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
       {/* Stats row */}
-      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-        {Object.entries(statusCounts).map(([status, count]) => (
+      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+        {["briefed", "discovered", "approved", "queued", "new"].map((status) => (
           <div key={status} style={{
             padding: "0.35rem 0.75rem", borderRadius: "6px",
             background: (CAND_STATUS_COLORS[status] || "#555") + "18",
@@ -1520,10 +1553,53 @@ function ResearchView() {
             fontSize: "0.8rem", cursor: "pointer",
             fontWeight: statusFilter === status ? 700 : 400,
             color: CAND_STATUS_COLORS[status] || "#888",
+            opacity: statusFilter === status || statusFilter === "all" ? 1 : 0.5,
           }} onClick={() => setStatusFilter(statusFilter === status ? "all" : status)}>
-            {count} {status}
+            {statusCounts[status] || 0} {status}
           </div>
         ))}
+
+        <div style={{ width: "1px", height: "20px", background: "#333", margin: "0 0.5rem" }} />
+
+        <div style={{
+          padding: "0.35rem 0.75rem", borderRadius: "6px",
+          background: showBanked ? "#333" : "transparent",
+          border: "1px solid #444",
+          fontSize: "0.8rem", cursor: "pointer",
+          color: showBanked ? "#ddd" : "#666",
+        }} onClick={() => { setShowBanked(!showBanked); setStatusFilter("all"); }}>
+          {showBanked ? "Hide Banked" : "Show Banked"} ({statusCounts["banked"] || 0})
+        </div>
+
+        <div style={{ width: "1px", height: "20px", background: "#333", margin: "0 0.5rem" }} />
+
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value)}
+          style={{
+            padding: "0.35rem 0.75rem", borderRadius: "6px",
+            background: "#1e1e2e", border: "1px solid #444",
+            fontSize: "0.8rem", color: "#ddd",
+          }}
+          title="Sort by"
+        >
+          <option value="published_at">Date</option>
+          <option value="reaction_potential">AI Score</option>
+          <option value="source_views">Views</option>
+          <option value="source_duration_seconds">Duration</option>
+        </select>
+
+        <button
+          onClick={() => setSortDirection(sortDirection === "asc" ? "desc" : "asc")}
+          style={{
+            padding: "0.35rem 0.75rem", borderRadius: "6px",
+            background: "#1e1e2e", border: "1px solid #444",
+            fontSize: "0.8rem", color: "#ddd", cursor: "pointer",
+          }}
+          title={`Sort ${sortDirection === "asc" ? "Ascending" : "Descending"}`}
+        >
+          {sortDirection === "asc" ? "↑" : "↓"}
+        </button>
       </div>
 
       {/* Session Recording Panel */}
@@ -1595,8 +1671,29 @@ function ResearchView() {
       {/* Action bar */}
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
         <ActionButton label="Run Research" icon="🔬" onClick={() => setShowRunForm(!showRunForm)} accent />
+        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", padding: "0 0.5rem", cursor: "pointer" }}
+          onClick={() => setDeepSearchEnabled(!deepSearchEnabled)}>
+          <div style={{
+            width: "34px", height: "18px", borderRadius: "10px",
+            background: deepSearchEnabled ? "var(--accent-color, #3b82f6)" : "#444",
+            position: "relative", transition: "0.2s"
+          }}>
+            <div style={{
+              width: "14px", height: "14px", borderRadius: "50%", background: "#fff",
+              position: "absolute", top: "2px", left: deepSearchEnabled ? "18px" : "2px",
+              transition: "0.2s"
+            }} />
+          </div>
+          <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)", fontWeight: 500 }}>Deep Search</span>
+        </div>
         <ActionButton label="Generate Briefs" icon="📝" onClick={() => generateBriefs(WORKSPACE)} disabled={researchLoading} />
         <ActionButton label="Refresh" icon="🔄" onClick={() => loadResearchCandidates(WORKSPACE)} disabled={researchLoading} />
+        <ActionButton
+          label="Purge Old"
+          icon="🧹"
+          onClick={() => purgeCandidates(WORKSPACE)}
+          disabled={researchLoading}
+        />
         <div style={{ flex: 1 }} />
         <select value={modeFilter} onChange={(e) => setModeFilter(e.target.value)} style={{
           ...inputStyle, fontSize: "0.8rem", padding: "0.35rem 0.6rem",
@@ -1625,10 +1722,10 @@ function ResearchView() {
         <div style={{
           padding: "1rem", borderRadius: "8px",
           background: "var(--card-bg, #1e1e2e)", border: "1px solid var(--accent-color, #3b82f6)",
-          display: "flex", flexDirection: "column", gap: "0.5rem",
+          display: "flex", flexDirection: "column", gap: "0.75rem",
         }}>
           <strong style={{ fontSize: "0.9rem" }}>Run Research Pipeline</strong>
-          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
             <select value={runMode} onChange={(e) => setRunMode(e.target.value)} style={inputStyle}>
               <option value="longform">Longform</option>
               <option value="shorts">Shorts</option>
@@ -1643,7 +1740,52 @@ function ResearchView() {
               <option value="">Any channel</option>
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select>
-            <ActionButton label="Run" icon="▶️" onClick={handleRunResearch} accent disabled={researchLoading || !runQueries.trim()} />
+          </div>
+          {/* Filter Gates */}
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)", fontWeight: 600 }}>Filters:</span>
+            <label style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
+              Min Duration (sec)
+              <input
+                type="number"
+                value={runMinDuration}
+                onChange={(e) => setRunMinDuration(e.target.value)}
+                style={{ ...inputStyle, width: "80px", marginLeft: "4px" }}
+                title="Minimum video duration in seconds (default: 180 = 3 min)"
+              />
+            </label>
+            <label style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
+              Max Duration (sec)
+              <input
+                type="number"
+                value={runMaxDuration}
+                onChange={(e) => setRunMaxDuration(e.target.value)}
+                style={{ ...inputStyle, width: "80px", marginLeft: "4px" }}
+                title="Maximum video duration in seconds (default: 2700 = 45 min)"
+              />
+            </label>
+            <label style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
+              Min Views
+              <input
+                type="number"
+                value={runMinViews}
+                onChange={(e) => setRunMinViews(e.target.value)}
+                style={{ ...inputStyle, width: "90px", marginLeft: "4px" }}
+                title="Minimum view count gate (default: 1000)"
+              />
+            </label>
+            <span style={{ fontSize: "0.7rem", color: "var(--text-secondary)", opacity: 0.7 }}>
+              ({Math.floor(Number(runMinDuration) / 60)}–{Math.floor(Number(runMaxDuration) / 60)} min, {Number(runMinViews).toLocaleString()}+ views)
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: "0.5rem" }}>
+            <ActionButton
+              label="Run"
+              icon="▶️"
+              onClick={handleRunResearch}
+              accent
+              disabled={researchLoading || (deepSearchEnabled && !runQueries.trim())}
+            />
           </div>
         </div>
       )}
@@ -1654,6 +1796,17 @@ function ResearchView() {
           {researchRuns.slice(0, 5).map((r) => (
             <span key={r.id} style={{ padding: "2px 8px", borderRadius: "4px", background: "var(--bg-color, #111)" }}>
               {r.mode} · {r.total_new} new · {new Date(r.created_at).toLocaleDateString()}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Platform results for last run */}
+      {researchRuns.length > 0 && researchRuns[0].platform_results && (
+        <div style={{ fontSize: "0.7rem", color: "var(--text-secondary)", display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          {Object.entries(researchRuns[0].platform_results).map(([platform, data]: [string, any]) => (
+            <span key={platform} style={{ padding: "2px 6px", borderRadius: "3px", background: data.error ? "#ef444422" : "#10b98122" }}>
+              {platform.charAt(0).toUpperCase() + platform.slice(1)}: {data.error ? `❌ ${data.error.substring(0, 40)}...` : `${data.count} videos`}
             </span>
           ))}
         </div>
@@ -1678,7 +1831,7 @@ function ResearchView() {
               <th style={thStyle}>Title</th>
               <th style={thStyle}>Channel</th>
               <th style={thStyle}>Views</th>
-              <th style={thStyle}>Outlier</th>
+              <th style={thStyle}>AI Score</th>
               <th style={thStyle}>Mode</th>
               <th style={{ ...thStyle, width: "160px" }}>Actions</th>
             </tr>
@@ -1702,25 +1855,36 @@ function ResearchView() {
       </div>
 
       {researchLoading && (
-        <div style={{ textAlign: "center", color: "var(--text-secondary)", padding: "0.5rem" }}>Loading...</div>
+        <div style={{ textAlign: "center", color: "var(--text-secondary)", padding: "1rem", background: "var(--card-bg)", borderRadius: "8px", margin: "1rem" }}>
+          <div style={{ marginBottom: "0.5rem" }}>⏳ Research in progress...</div>
+          {researchProgress && (
+            <div style={{ fontSize: "0.9rem", color: "var(--accent-color, #3b82f6)" }}>
+              <span style={{ fontWeight: 600, textTransform: "uppercase", fontSize: "0.75rem", marginRight: "0.5rem" }}>
+                {researchProgress.stage}
+              </span>
+              {researchProgress.message}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
 function CandidateRow({ cand, expanded, onToggle }: { cand: ResearchCandidate; expanded: boolean; onToggle: () => void }) {
-  const { approveCandidate, rejectCandidate, queueCandidate } = useContentManagerStore();
+  const { approveCandidate, deleteCandidate, queueCandidate } = useContentManagerStore();
 
   const views = cand.source_views >= 1_000_000
     ? (cand.source_views / 1_000_000).toFixed(1) + "M"
     : cand.source_views >= 1_000
-    ? (cand.source_views / 1_000).toFixed(1) + "K"
-    : String(cand.source_views);
+      ? (cand.source_views / 1_000).toFixed(1) + "K"
+      : String(cand.source_views);
 
-  const outlierColor = cand.outlier_multiplier >= 10 ? "#10b981" : cand.outlier_multiplier >= 5 ? "#f59e0b" : "#6b7280";
+  const rpScore = cand.reaction_potential;
+  const rpColor = rpScore != null && rpScore >= 8 ? "#10b981" : rpScore != null && rpScore >= 6 ? "#f59e0b" : "#6b7280";
 
-  const canApprove = ["new", "discovered", "briefed"].includes(cand.status);
-  const canReject = ["new", "discovered", "briefed", "approved"].includes(cand.status);
+  const canApprove = ["new", "discovered", "briefed", "banked"].includes(cand.status);
+  const canDelete = true;
   const canQueue = cand.status === "approved";
   const queueStatus = cand.mode === "shorts" ? "swipe_file_ready" : "queued";
   const queueLabel = cand.mode === "shorts" ? "Queue SF" : "Queue";
@@ -1746,8 +1910,8 @@ function CandidateRow({ cand, expanded, onToggle }: { cand: ResearchCandidate; e
         </td>
         <td style={tdStyle}>{views}</td>
         <td style={tdStyle}>
-          <span style={{ color: outlierColor, fontWeight: 600 }}>
-            {cand.outlier_multiplier.toFixed(1)}x
+          <span style={{ color: rpColor, fontWeight: 600 }}>
+            {rpScore != null ? `${rpScore}/10` : "—"}
           </span>
         </td>
         <td style={tdStyle}>
@@ -1765,13 +1929,14 @@ function CandidateRow({ cand, expanded, onToggle }: { cand: ResearchCandidate; e
                 style={{ background: "#8b5cf622", color: "#8b5cf6", border: "1px solid #8b5cf644", borderRadius: "4px", padding: "2px 8px", cursor: "pointer", fontSize: "0.7rem", fontWeight: 600 }}
               >{queueLabel}</button>
             )}
-            {canReject && (
-              <button onClick={() => rejectCandidate(WORKSPACE, cand.id)}
+            {canDelete && (
+              <button onClick={() => deleteCandidate(WORKSPACE, cand.id)}
                 style={{ background: "#ef444422", color: "#ef4444", border: "1px solid #ef444444", borderRadius: "4px", padding: "2px 8px", cursor: "pointer", fontSize: "0.7rem", fontWeight: 600 }}
-              >Reject</button>
+                title="Permanently Delete"
+              >🗑️ Delete</button>
             )}
             {cand.source_url && (
-              <button onClick={() => window.open(cand.source_url, "_blank")}
+              <button onClick={() => openUrl(cand.source_url)}
                 style={{ background: "none", border: "1px solid #555", color: "#aaa", borderRadius: "4px", padding: "2px 6px", cursor: "pointer", fontSize: "0.7rem" }}
                 title="Open source video"
               >🔗</button>
@@ -1854,16 +2019,16 @@ function CandidateBriefPanel({ cand }: { cand: ResearchCandidate }) {
             <div><span style={{ color: "var(--text-secondary)" }}>Channel:</span> {cand.source_channel}</div>
             <div><span style={{ color: "var(--text-secondary)" }}>Duration:</span> {durationMin}min</div>
             <div><span style={{ color: "var(--text-secondary)" }}>Views:</span> {cand.source_views.toLocaleString()}</div>
-            <div><span style={{ color: "var(--text-secondary)" }}>Outlier:</span> <span style={{ color: cand.outlier_multiplier >= 10 ? "#10b981" : "#f59e0b", fontWeight: 600 }}>{cand.outlier_multiplier.toFixed(1)}x</span></div>
+            <div><span style={{ color: "var(--text-secondary)" }}>AI Score:</span> <span style={{ color: (cand.reaction_potential ?? 0) >= 8 ? "#10b981" : "#f59e0b", fontWeight: 600 }}>{cand.reaction_potential != null ? `${cand.reaction_potential}/10` : "—"}</span></div>
             {cand.goldilocks_score != null && (
               <div><span style={{ color: "var(--text-secondary)" }}>Goldilocks:</span> {cand.goldilocks_score.toFixed(1)}</div>
             )}
             <div><span style={{ color: "var(--text-secondary)" }}>ID:</span> <code style={{ fontSize: "0.7rem" }}>{cand.id}</code></div>
             {cand.source_url && (
-              <a href={cand.source_url} target="_blank" rel="noopener noreferrer"
-                style={{ color: "var(--accent-color, #3b82f6)", fontSize: "0.75rem", marginTop: "4px" }}>
+              <button onClick={() => openUrl(cand.source_url)}
+                style={{ background: "none", border: "none", color: "var(--accent-color, #3b82f6)", fontSize: "0.75rem", marginTop: "4px", cursor: "pointer", padding: 0, textDecoration: "underline" }}>
                 Open source video →
-              </a>
+              </button>
             )}
           </div>
         </div>
@@ -1894,7 +2059,7 @@ function SwipeFileView() {
   const {
     researchCandidates, researchLoading,
     loadResearchCandidates,
-    approveCandidate, rejectCandidate, queueCandidate,
+    approveCandidate, deleteCandidate, queueCandidate,
   } = useContentManagerStore();
 
   const [currentIdx, setCurrentIdx] = useState(0);
@@ -1920,7 +2085,7 @@ function SwipeFileView() {
   const handleAction = async (action: "approve" | "reject" | "queue") => {
     if (!current) return;
     if (action === "approve") await approveCandidate(WORKSPACE, current.id);
-    else if (action === "reject") await rejectCandidate(WORKSPACE, current.id);
+    else if (action === "reject") await deleteCandidate(WORKSPACE, current.id);
     else if (action === "queue") await queueCandidate(WORKSPACE, current.id, "swipe_file_ready");
     // Auto-advance after action (reload will shift indices, stay at same idx)
     await loadResearchCandidates(WORKSPACE, { mode: "shorts" });
@@ -1989,10 +2154,10 @@ function SwipeFileView() {
                 <span style={{ fontSize: "2rem" }}>🔗</span>
                 <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>No embeddable player</span>
                 {current?.source_url && (
-                  <a href={current.source_url} target="_blank" rel="noopener noreferrer"
-                    style={{ color: "var(--accent-color, #3b82f6)", fontSize: "0.8rem" }}>
+                  <button onClick={() => openUrl(current.source_url)}
+                    style={{ background: "none", border: "none", color: "var(--accent-color, #3b82f6)", fontSize: "0.8rem", cursor: "pointer", padding: 0, textDecoration: "underline" }}>
                     Open in browser →
-                  </a>
+                  </button>
                 )}
               </div>
             )}
@@ -2035,7 +2200,7 @@ function SwipeFileView() {
                   <div style={{ color: "var(--text-secondary)", fontSize: "0.78rem" }}>
                     {(current.source_views || 0).toLocaleString()} views
                     {" · "}
-                    {current.outlier_multiplier.toFixed(1)}x outlier
+                    {current.reaction_potential != null ? `${current.reaction_potential}/10 AI score` : "not scored"}
                     {current.goldilocks_score != null && ` · ${current.goldilocks_score.toFixed(1)} goldilocks`}
                   </div>
                 </div>
@@ -2043,7 +2208,7 @@ function SwipeFileView() {
                 {/* Brief panel if available */}
                 {current.gemini_brief && (() => {
                   let brief: any = {};
-                  try { brief = typeof current.gemini_brief === "string" ? JSON.parse(current.gemini_brief) : current.gemini_brief; } catch {}
+                  try { brief = typeof current.gemini_brief === "string" ? JSON.parse(current.gemini_brief) : current.gemini_brief; } catch { }
                   return Object.keys(brief).length > 0 ? (
                     <div style={{
                       padding: "0.75rem", borderRadius: "8px",
@@ -2148,3 +2313,347 @@ const inputStyle: React.CSSProperties = {
   color: "var(--text-primary, #e0e0e0)",
   fontSize: "0.85rem",
 };
+
+// ---------------------------------------------------------------------------
+// VIP Management View
+// ---------------------------------------------------------------------------
+
+const PILLAR_COLORS: Record<string, string> = {
+  generalist: "#3b82f6",
+  drama: "#ef4444",
+  tech: "#10b981",
+  culture: "#f59e0b",
+};
+
+function VipManagementView() {
+  const store = useContentManagerStore();
+  const [tab, setTab] = useState<"reactors" | "channels" | "blacklist">("reactors");
+
+  // Add Reactor form
+  const [newHandle, setNewHandle] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newPillar, setNewPillar] = useState("generalist");
+
+  // Add Channel form
+  const [newChId, setNewChId] = useState("");
+  const [newChName, setNewChName] = useState("");
+  const [newChUrl, setNewChUrl] = useState("");
+
+  // Add Blacklist form
+  const [newBlUrl, setNewBlUrl] = useState("");
+  const [newBlChannel, setNewBlChannel] = useState("");
+  const [newBlReason, setNewBlReason] = useState("");
+
+  // Intercept result
+  const [interceptResult, setInterceptResult] = useState<{
+    reactors_scanned: number; channels_discovered: number; channels_bumped: number;
+  } | null>(null);
+
+  useEffect(() => {
+    store.loadReactors(WORKSPACE);
+    store.loadVipChannels(WORKSPACE);
+    store.loadBlacklist(WORKSPACE);
+  }, []);
+
+  const handleAddReactor = async () => {
+    if (!newHandle || !newName) return;
+    await store.addReactor(WORKSPACE, newHandle, newName, newPillar);
+    setNewHandle(""); setNewName("");
+  };
+
+  const handleAddChannel = async () => {
+    if (!newChId || !newChName) return;
+    await store.addVipChannel(WORKSPACE, newChId, newChName, newChUrl);
+    setNewChId(""); setNewChName(""); setNewChUrl("");
+  };
+
+  const handleAddBlacklist = async () => {
+    if (!newBlChannel && !newBlUrl) return;
+    await store.addBlacklistEntry(WORKSPACE, newBlUrl || `blacklist:${newBlChannel}`, newBlChannel, newBlReason);
+    setNewBlUrl(""); setNewBlChannel(""); setNewBlReason("");
+  };
+
+  const handleRemoveBlacklist = async (sourceUrl: string) => {
+    await store.removeBlacklistEntry(WORKSPACE, sourceUrl);
+  };
+
+  const handleRunIntercept = async () => {
+    setInterceptResult(null);
+    const result = await store.runIntercept(WORKSPACE);
+    if (result) setInterceptResult(result);
+  };
+
+  const pillarBadge = (pillar: string) => (
+    <span style={{
+      padding: "2px 8px", borderRadius: "12px", fontSize: "0.75rem", fontWeight: 600,
+      background: (PILLAR_COLORS[pillar] || "#6b7280") + "22",
+      color: PILLAR_COLORS[pillar] || "#6b7280",
+      border: `1px solid ${PILLAR_COLORS[pillar] || "#6b7280"}44`,
+    }}>{pillar}</span>
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+      {/* Header */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h3 style={{ margin: 0, fontSize: "1.1rem" }}>👑 VIP Channel Management</h3>
+        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <span style={{
+            padding: "4px 12px", borderRadius: "12px", fontSize: "0.8rem", fontWeight: 600,
+            background: "#3b82f622", color: "#3b82f6",
+          }}>{store.reactors.length} Reactors</span>
+          <span style={{
+            padding: "4px 12px", borderRadius: "12px", fontSize: "0.8rem", fontWeight: 600,
+            background: "#10b98122", color: "#10b981",
+          }}>{store.vipChannels.length} VIP Channels</span>
+          <button
+            onClick={handleRunIntercept}
+            disabled={store.interceptRunning}
+            style={{
+              padding: "0.4rem 1rem", border: "none", borderRadius: "6px", cursor: "pointer",
+              background: store.interceptRunning ? "#555" : "linear-gradient(135deg, #8b5cf6, #6d28d9)",
+              color: "#fff", fontWeight: 600, fontSize: "0.85rem",
+              opacity: store.interceptRunning ? 0.7 : 1,
+            }}
+          >
+            {store.interceptRunning ? "⏳ Scanning…" : "🔍 Run Intercept"}
+          </button>
+        </div>
+      </div>
+
+      {/* Intercept result banner */}
+      {interceptResult && (
+        <div style={{
+          padding: "0.5rem 1rem", borderRadius: "8px",
+          background: interceptResult.channels_discovered > 0 ? "#10b98122" : "rgba(255,255,255,0.04)",
+          border: `1px solid ${interceptResult.channels_discovered > 0 ? "#10b98144" : "transparent"}`,
+          display: "flex", gap: "1rem", alignItems: "center", fontSize: "0.85rem",
+        }}>
+          <span>✅ Scanned <b>{interceptResult.reactors_scanned}</b> reactors</span>
+          <span style={{ color: "#10b981" }}>🆕 <b>{interceptResult.channels_discovered}</b> new channels</span>
+          <span style={{ color: "#f59e0b" }}>🔄 <b>{interceptResult.channels_bumped}</b> bumped</span>
+          <button onClick={() => setInterceptResult(null)} style={{
+            marginLeft: "auto", padding: "2px 8px", border: "none",
+            background: "transparent", color: "#888", cursor: "pointer",
+          }}>✕</button>
+        </div>
+      )}
+
+      {/* Inner tabs */}
+      <div style={{ display: "flex", gap: "0.5rem" }}>
+        {(["reactors", "channels", "blacklist"] as const).map((t) => (
+          <button key={t} onClick={() => setTab(t)} style={{
+            padding: "0.4rem 1rem", border: "none", borderRadius: "6px", cursor: "pointer",
+            background: tab === t ? "var(--accent-color, #3b82f6)" : "rgba(255,255,255,0.06)",
+            color: tab === t ? "#fff" : "var(--text-primary, #ccc)",
+            fontWeight: tab === t ? 600 : 400, fontSize: "0.85rem",
+          }}>{t === "reactors" ? "🎙️ Reactor Watchlist" : t === "channels" ? "📺 VIP Source Channels" : "🚫 Blacklist"}</button>
+        ))}
+      </div>
+
+      {/* Reactor Watchlist */}
+      {tab === "reactors" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+          {/* Add form */}
+          <div style={{
+            display: "flex", gap: "0.5rem", alignItems: "center",
+            padding: "0.75rem", borderRadius: "8px", background: "rgba(255,255,255,0.03)",
+          }}>
+            <input placeholder="@handle" value={newHandle} onChange={(e) => setNewHandle(e.target.value)} style={{ ...inputStyle, width: "140px" }} />
+            <input placeholder="Display name" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+            <select value={newPillar} onChange={(e) => setNewPillar(e.target.value)} style={{ ...inputStyle }}>
+              <option value="generalist">Generalist</option>
+              <option value="drama">Drama</option>
+              <option value="tech">Tech</option>
+              <option value="culture">Culture</option>
+            </select>
+            <button onClick={handleAddReactor} style={{
+              padding: "0.4rem 1rem", border: "none", borderRadius: "6px", cursor: "pointer",
+              background: "#3b82f6", color: "#fff", fontWeight: 600, fontSize: "0.85rem",
+            }}>+ Add</button>
+          </div>
+
+          {/* Table */}
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr style={{ background: "rgba(255,255,255,0.04)", textAlign: "left" }}>
+                <th style={thStyle}>Handle</th>
+                <th style={thStyle}>Name</th>
+                <th style={thStyle}>Pillar</th>
+                <th style={thStyle}>Status</th>
+                <th style={thStyle}>Last Scanned</th>
+                <th style={thStyle}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {store.reactors.map((r) => (
+                <tr key={r.id}>
+                  <td style={tdStyle}><code style={{ color: "#8b5cf6" }}>{r.handle}</code></td>
+                  <td style={tdStyle}>{r.name}</td>
+                  <td style={tdStyle}>{pillarBadge(r.pillar)}</td>
+                  <td style={tdStyle}>
+                    <span style={{ color: r.status === "active" ? "#10b981" : "#6b7280" }}>
+                      {r.status === "active" ? "🟢" : "⬜"} {r.status}
+                    </span>
+                  </td>
+                  <td style={{ ...tdStyle, color: "#888", fontSize: "0.8rem" }}>
+                    {r.last_scanned_at ? new Date(r.last_scanned_at).toLocaleDateString() : "Never"}
+                  </td>
+                  <td style={tdStyle}>
+                    <button onClick={() => store.deleteReactor(WORKSPACE, r.id)} style={{
+                      padding: "2px 8px", border: "1px solid #ef444444", borderRadius: "4px",
+                      background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: "0.75rem",
+                    }}>✕</button>
+                  </td>
+                </tr>
+              ))}
+              {store.reactors.length === 0 && (
+                <tr><td colSpan={6} style={{ ...tdStyle, textAlign: "center", color: "#666", padding: "2rem" }}>No reactors. Add one above.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* VIP Source Channels */}
+      {tab === "channels" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+          {/* Add form */}
+          <div style={{
+            display: "flex", gap: "0.5rem", alignItems: "center",
+            padding: "0.75rem", borderRadius: "8px", background: "rgba(255,255,255,0.03)",
+          }}>
+            <input placeholder="Channel ID (UC...)" value={newChId} onChange={(e) => setNewChId(e.target.value)} style={{ ...inputStyle, width: "200px" }} />
+            <input placeholder="Channel name" value={newChName} onChange={(e) => setNewChName(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+            <input placeholder="Channel URL (optional)" value={newChUrl} onChange={(e) => setNewChUrl(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+            <button onClick={handleAddChannel} style={{
+              padding: "0.4rem 1rem", border: "none", borderRadius: "6px", cursor: "pointer",
+              background: "#10b981", color: "#fff", fontWeight: 600, fontSize: "0.85rem",
+            }}>+ Add</button>
+          </div>
+
+          {/* Table */}
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr style={{ background: "rgba(255,255,255,0.04)", textAlign: "left" }}>
+                <th style={thStyle}>Channel</th>
+                <th style={thStyle}>Channel ID</th>
+                <th style={thStyle}>Discovered Via</th>
+                <th style={thStyle}>Hits</th>
+                <th style={thStyle}>Last Hit</th>
+                <th style={thStyle}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {store.vipChannels.map((ch) => (
+                <tr key={ch.id}>
+                  <td style={tdStyle}>
+                    {ch.channel_url ? (
+                      <a
+                        href="#"
+                        onClick={(e) => { e.preventDefault(); openUrl(ch.channel_url!); }}
+                        style={{ color: "#3b82f6", textDecoration: "none" }}
+                      >{ch.channel_name}</a>
+                    ) : ch.channel_name}
+                  </td>
+                  <td style={{ ...tdStyle, fontSize: "0.8rem", fontFamily: "monospace", color: "#888" }}>{ch.channel_id}</td>
+                  <td style={tdStyle}>
+                    {ch.discovered_via === "manual" ? (
+                      <span style={{ color: "#888" }}>Manual</span>
+                    ) : (
+                      <code style={{ color: "#8b5cf6" }}>{ch.discovered_via}</code>
+                    )}
+                  </td>
+                  <td style={tdStyle}>
+                    <span style={{
+                      padding: "2px 8px", borderRadius: "12px", fontSize: "0.75rem", fontWeight: 600,
+                      background: ch.hit_count > 3 ? "#f59e0b22" : "rgba(255,255,255,0.06)",
+                      color: ch.hit_count > 3 ? "#f59e0b" : "#ccc",
+                    }}>{ch.hit_count}×</span>
+                  </td>
+                  <td style={{ ...tdStyle, color: "#888", fontSize: "0.8rem" }}>
+                    {ch.last_hit_at ? new Date(ch.last_hit_at).toLocaleDateString() : "—"}
+                  </td>
+                  <td style={tdStyle}>
+                    <button onClick={() => store.deleteVipChannel(WORKSPACE, ch.id)} style={{
+                      padding: "2px 8px", border: "1px solid #ef444444", borderRadius: "4px",
+                      background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: "0.75rem",
+                    }}>✕</button>
+                  </td>
+                </tr>
+              ))}
+              {store.vipChannels.length === 0 && (
+                <tr><td colSpan={6} style={{ ...tdStyle, textAlign: "center", color: "#666", padding: "2rem" }}>
+                  No VIP channels yet. Add manually or run Interceptor to auto-discover.
+                </td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Blacklist */}
+      {tab === "blacklist" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+          {/* Add form */}
+          <div style={{
+            display: "flex", gap: "0.5rem", alignItems: "center",
+            padding: "0.75rem", borderRadius: "8px", background: "rgba(255,255,255,0.03)",
+          }}>
+            <input placeholder="Channel name (e.g., ludwig, joe bart)" value={newBlChannel} onChange={(e) => setNewBlChannel(e.target.value)} style={{ ...inputStyle, flex: 1 }} />
+            <input placeholder="URL (optional)" value={newBlUrl} onChange={(e) => setNewBlUrl(e.target.value)} style={{ ...inputStyle, width: "180px" }} />
+            <input placeholder="Reason (optional)" value={newBlReason} onChange={(e) => setNewBlReason(e.target.value)} style={{ ...inputStyle, width: "140px" }} />
+            <button onClick={handleAddBlacklist} style={{
+              padding: "0.4rem 1rem", border: "none", borderRadius: "6px", cursor: "pointer",
+              background: "#ef4444", color: "#fff", fontWeight: 600, fontSize: "0.85rem",
+            }}>+ Block</button>
+          </div>
+
+          {/* Table */}
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr style={{ background: "rgba(255,255,255,0.04)", textAlign: "left" }}>
+                <th style={thStyle}>Channel Name</th>
+                <th style={thStyle}>URL</th>
+                <th style={thStyle}>Reason</th>
+                <th style={thStyle}>Added</th>
+                <th style={thStyle}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {store.blacklist.map((bl) => (
+                <tr key={bl.source_url}>
+                  <td style={tdStyle}>{bl.source_channel || "—"}</td>
+                  <td style={tdStyle}>
+                    {bl.source_url && !bl.source_url.startsWith("blacklist:") ? (
+                      <a
+                        href="#"
+                        onClick={(e) => { e.preventDefault(); openUrl(bl.source_url); }}
+                        style={{ color: "#3b82f6", textDecoration: "none", fontSize: "0.85rem", maxWidth: "300px", overflow: "hidden", textOverflow: "ellipsis", display: "block" }}
+                      >{bl.source_url}</a>
+                    ) : bl.source_url || "—"}
+                  </td>
+                  <td style={tdStyle}>{bl.reason || "—"}</td>
+                  <td style={{ ...tdStyle, color: "#888", fontSize: "0.8rem" }}>
+                    {new Date(bl.created_at).toLocaleDateString()}
+                  </td>
+                  <td style={tdStyle}>
+                    <button onClick={() => handleRemoveBlacklist(bl.source_url)} style={{
+                      padding: "2px 8px", border: "1px solid #ef444444", borderRadius: "4px",
+                      background: "transparent", color: "#ef4444", cursor: "pointer", fontSize: "0.75rem",
+                    }}>✕</button>
+                  </td>
+                </tr>
+              ))}
+              {store.blacklist.length === 0 && (
+                <tr><td colSpan={5} style={{ ...tdStyle, textAlign: "center", color: "#666", padding: "2rem" }}>
+                  No blacklist entries yet.
+                </td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

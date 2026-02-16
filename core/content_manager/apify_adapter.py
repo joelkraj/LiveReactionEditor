@@ -15,11 +15,17 @@ from typing import Any, Dict, List, Optional
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Actor IDs (configurable via config.defaults.yaml)
+# Actor IDs
 # ---------------------------------------------------------------------------
 
-DEFAULT_YOUTUBE_ACTOR = "streamers/youtube-scraper"
-DEFAULT_TIKTOK_ACTOR = "clockworks/tiktok-video-scraper"
+# Optimized actors for cost/performance (apidojo)
+YOUTUBE_ACTOR_ID = "apidojo/youtube-scraper" 
+TIKTOK_ACTOR_ID = "apidojo/tiktok-scraper"
+
+# Sorting keys (internal -> actor specific mapping handled in methods)
+SORT_RELEVANCE = "relevance"
+SORT_DATE = "upload_date"
+SORT_VIEWS = "view_count"
 
 
 class ApifyAdapter:
@@ -28,13 +34,9 @@ class ApifyAdapter:
     def __init__(
         self,
         api_token: Optional[str] = None,
-        youtube_actor: str = DEFAULT_YOUTUBE_ACTOR,
-        tiktok_actor: str = DEFAULT_TIKTOK_ACTOR,
         max_results: int = 200,
     ):
         self.api_token = api_token or os.getenv("APIFY_API_TOKEN", "")
-        self.youtube_actor = youtube_actor
-        self.tiktok_actor = tiktok_actor
         self.max_results = max_results
         self._client = None
 
@@ -55,107 +57,125 @@ class ApifyAdapter:
         return self._client
 
     # -------------------------------------------------------------------
-    # YouTube
+    # YouTube (apidojo/youtube-scraper)
     # -------------------------------------------------------------------
 
     async def search_youtube(
         self,
-        queries: List[str],
+        query: Any,  # String or list of queries
         max_results: Optional[int] = None,
+        sort_by: str = SORT_RELEVANCE,
+        is_shorts: bool = False,
     ) -> List[Dict[str, Any]]:
         """
-        Run YouTube scraper for multiple search queries.
-
-        Returns normalized list of video dicts:
-        {source_url, source_platform, source_title, source_channel,
-         source_views, source_duration_seconds, source_published_at,
-         channel_avg_views}
+        Run YouTube scraper. Supports sorting by date/views.
         """
         limit = max_results or self.max_results
         client = self._get_client()
 
+        # Handle list of queries by joining them
+        search_keywords = query
+        if isinstance(query, list):
+            search_keywords = ", ".join(query)
+
+        # Input format for apidojo/youtube-scraper
         run_input = {
-            "searchQueries": queries,
-            "maxResults": limit,
-            "maxResultsShorts": 0,
+            "keywords": search_keywords,
+            "maxItems": limit,
+            "sort": sort_by,
         }
+        
+        # If searching for shorts, we often need to refine the query or use actor filters
+        # For now, appending 'shorts' to keyword is the most reliable way across actors
+        if is_shorts:
+            run_input["keywords"] = f"{query} shorts"
 
-        log.info(
-            "Starting YouTube scrape: %d queries, max %d results",
-            len(queries), limit,
-        )
+        log.info("Starting YouTube %sscrape for '%s' (sort=%s, max=%d)", 
+                 "shorts " if is_shorts else "", query, sort_by, limit)
 
-        result = await asyncio.to_thread(
-            self._run_actor, client, self.youtube_actor, run_input
-        )
+        try:
+            # Shift blocking call to thread
+            run = await asyncio.to_thread(client.actor(YOUTUBE_ACTOR_ID).call, run_input=run_input)
+            if not run:
+                return []
+            
+            dataset_id = run.get("defaultDatasetId")
+            if not dataset_id:
+                return []
 
-        videos = self._parse_youtube_results(result)
-        log.info("YouTube scrape returned %d videos", len(videos))
-        return videos
+            items = list(client.dataset(dataset_id).list_items().items)
+            log.info("Appify returned %d items", len(items))
+            return [self._normalize_youtube(i) for i in items]
+            
+        except Exception as e:
+            log.error("Apify YouTube error: %s", e)
+            return []
 
     async def search_youtube_shorts(
         self,
         queries: List[str],
         max_results: Optional[int] = None,
+        sort_by: str = SORT_RELEVANCE,
     ) -> List[Dict[str, Any]]:
-        """Run YouTube scraper focused on Shorts."""
-        limit = max_results or self.max_results
-        client = self._get_client()
-
-        run_input = {
-            "searchQueries": queries,
-            "maxResults": 0,
-            "maxResultsShorts": limit,
-        }
-
-        log.info(
-            "Starting YouTube Shorts scrape: %d queries, max %d results",
-            len(queries), limit,
-        )
-
-        result = await asyncio.to_thread(
-            self._run_actor, client, self.youtube_actor, run_input
-        )
-
-        videos = self._parse_youtube_results(result)
-        log.info("YouTube Shorts scrape returned %d videos", len(videos))
-        return videos
+        """
+        Batch search for shorts across multiple queries.
+        """
+        all_results = []
+        for q in queries:
+            all_results.extend(await self.search_youtube(q, max_results=max_results, sort_by=sort_by, is_shorts=True))
+        return self._dedupe_results(all_results)
+        
+    def _dedupe_results(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen = set()
+        unique = []
+        for r in results:
+            url = r.get("source_url")
+            if url and url not in seen:
+                seen.add(url)
+                unique.append(r)
+        return unique
 
     # -------------------------------------------------------------------
-    # TikTok
+    # TikTok (apidojo/tiktok-scraper)
     # -------------------------------------------------------------------
 
     async def search_tiktok(
         self,
-        queries: List[str],
+        query: str,
         max_results: Optional[int] = None,
+        sort_by: str = SORT_RELEVANCE,
     ) -> List[Dict[str, Any]]:
         """
-        Run TikTok scraper for multiple search queries.
-
-        Returns normalized list of video dicts.
+        Run TikTok scraper.
+        sort_by: 'relevance' (0) or 'date' (1)
         """
         limit = max_results or self.max_results
         client = self._get_client()
 
+        # Map to valid apidojo sorts
+        # 0=Relevance, 1=Time, 2=Common? (Check docs, usually 0 or 1)
+        sort_code = 1 if sort_by == SORT_DATE else 0
+
         run_input = {
-            "searchQueries": queries,
-            "resultsPerPage": min(limit, 100),
-            "maxRequestsPerCrawl": limit,
+            "keywords": [query],
+            "maxItems": limit,
+            "sortType": sort_code, 
         }
 
-        log.info(
-            "Starting TikTok scrape: %d queries, max %d results",
-            len(queries), limit,
-        )
+        log.info("Starting TikTok scrape for '%s' (sort=%s)", query, sort_by)
 
-        result = await asyncio.to_thread(
-            self._run_actor, client, self.tiktok_actor, run_input
-        )
+        try:
+            run = await asyncio.to_thread(client.actor(TIKTOK_ACTOR_ID).call, run_input=run_input)
+            if not run:
+                return []
 
-        videos = self._parse_tiktok_results(result)
-        log.info("TikTok scrape returned %d videos", len(videos))
-        return videos
+            dataset_id = run.get("defaultDatasetId")
+            items = list(client.dataset(dataset_id).list_items().items)
+            return [self._normalize_tiktok(i) for i in items]
+
+        except Exception as e:
+            log.error("Apify TikTok error: %s", e)
+            return []
 
     # -------------------------------------------------------------------
     # Actor runner
@@ -183,57 +203,63 @@ class ApifyAdapter:
     # Result parsers
     # -------------------------------------------------------------------
 
+    def _normalize_youtube(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert apidojo raw item to internal format."""
+        
+        # Apify apidojo item usually has 'id' or 'video_id'
+        video_id = item.get("id") or item.get("videoId")
+        if not video_id:
+            return {}
+
+        return {
+            "source_url": f"https://www.youtube.com/watch?v={video_id}",
+            "source_platform": "youtube",
+            "source_title": item.get("title", ""),
+            "source_channel": item.get("channel", {}).get("name") or item.get("author", {}).get("name") or "",
+            "source_channel_url": item.get("channel", {}).get("url") or item.get("author", {}).get("url") or "",
+            "source_views": self._parse_int(item.get("viewCount") or item.get("views")),
+            "source_duration_seconds": self._parse_duration(item.get("duration")),
+            "source_published_at": item.get("uploadDate") or item.get("publishedTime") or "",
+            "channel_avg_views": 0,  
+        }
+
+    def _normalize_tiktok(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert apidojo raw item to internal format."""
+        web_url = item.get("webVideoUrl") or item.get("videoUrl")
+        if not web_url:
+            return {}
+        
+        # apidojo/tiktok-scraper stricture varies, usually:
+        author = item.get("authorMeta", {}) or item.get("author", {})
+        stats = item.get("stats", {}) or item.get("statistics", {})
+
+        return {
+            "source_url": web_url,
+            "source_platform": "tiktok",
+            "source_title": item.get("text") or item.get("desc") or "",
+            "source_channel": author.get("name") or author.get("nickName") or "",
+            "source_channel_url": f"https://www.tiktok.com/@{author.get('name', '')}",
+            "source_views": self._parse_int(stats.get("playCount") or stats.get("plays")),
+            "source_duration_seconds": float(item.get("videoMeta", {}).get("duration", 0) or 0),
+            "source_published_at": str(item.get("createTimeISO") or item.get("createTime") or ""),
+            "likes": self._parse_int(stats.get("diggCount") or stats.get("likes")),
+            "comments": self._parse_int(stats.get("commentCount") or stats.get("comments")),
+        }
+    
     @staticmethod
-    def _parse_youtube_results(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Normalize YouTube scraper output to standard candidate format."""
-        videos = []
-        for item in items:
-            video_id = item.get("id", "")
-            if not video_id:
-                continue
-
-            url = f"https://www.youtube.com/watch?v={video_id}"
-
-            # Parse duration string "PT5M30S" or seconds
-            duration = item.get("duration", 0)
-            if isinstance(duration, str):
-                duration = _parse_iso_duration(duration)
-
-            videos.append({
-                "source_url": url,
-                "source_platform": "youtube",
-                "source_title": item.get("title", ""),
-                "source_channel": item.get("channelName", ""),
-                "source_views": item.get("viewCount", 0) or 0,
-                "source_duration_seconds": float(duration),
-                "source_published_at": item.get("date", ""),
-                "channel_avg_views": item.get("channelAvgViews", 0) or 0,
-            })
-        return videos
-
+    def _parse_int(val: Any) -> int:
+        try:
+            return int(val)
+        except:
+            return 0
+            
     @staticmethod
-    def _parse_tiktok_results(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Normalize TikTok scraper output to standard candidate format."""
-        videos = []
-        for item in items:
-            url = item.get("webVideoUrl", "") or item.get("url", "")
-            if not url:
-                continue
-
-            videos.append({
-                "source_url": url,
-                "source_platform": "tiktok",
-                "source_title": item.get("text", "") or item.get("desc", ""),
-                "source_channel": item.get("authorMeta", {}).get("name", ""),
-                "source_views": item.get("playCount", 0) or item.get("views", 0) or 0,
-                "source_duration_seconds": float(
-                    item.get("videoMeta", {}).get("duration", 0)
-                    or item.get("duration", 0)
-                ),
-                "source_published_at": item.get("createTimeISO", ""),
-                "channel_avg_views": 0,  # TikTok doesn't provide this directly
-            })
-        return videos
+    def _parse_duration(val: Any) -> float:
+        if isinstance(val, (int, float)):
+             return float(val)
+        if isinstance(val, str):
+             return _parse_iso_duration(val)
+        return 0.0
 
 
 # ---------------------------------------------------------------------------

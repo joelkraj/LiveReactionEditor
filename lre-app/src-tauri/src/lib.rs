@@ -24,6 +24,9 @@ struct TelegramBotProcess(Mutex<Option<Child>>);
 /// Holds the Research hotkey logger Python process
 struct ResearchHotkeyProcess(Mutex<Option<Child>>);
 
+/// Holds the Scheduled Jobs Python process
+struct ScheduledJobsProcess(Mutex<Option<Child>>);
+
 /// Get the project root directory (parent of lre-app)
 fn get_project_root() -> PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
@@ -1220,10 +1223,66 @@ fn research_stop_hotkey_logger(research_hotkey_state: State<'_, ResearchHotkeyPr
     }
 }
 
-/// Check if research hotkey logger is running
+/// Check if Research hotkey logger is running
 #[tauri::command]
 fn research_hotkey_is_running(research_hotkey_state: State<'_, ResearchHotkeyProcess>) -> bool {
     let guard = research_hotkey_state.0.lock().unwrap();
+    guard.is_some()
+}
+
+/// Start the Scheduled Jobs service (nightly research, etc.)
+#[tauri::command]
+fn scheduled_jobs_start(
+    scheduled_jobs_state: State<'_, ScheduledJobsProcess>,
+    workspace_path: String,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut guard = scheduled_jobs_state.0.lock().map_err(|e| e.to_string())?;
+    if guard.is_some() {
+        return Err("Scheduled jobs service already running".into());
+    }
+
+    let mut child = Command::new("python")
+        .args(["-m", "core.content_manager.scheduled_jobs", &workspace_path])
+        .current_dir(get_project_root())
+        .env("PATH", get_ffmpeg_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start scheduled jobs service: {}", e))?;
+
+    let stderr = child.stderr.take();
+    std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                eprintln!("[scheduled_jobs] {}", line);
+            }
+        }
+    });
+
+    *guard = Some(child);
+    Ok("Scheduled jobs service started".into())
+}
+
+/// Stop the Scheduled Jobs service
+#[tauri::command]
+fn scheduled_jobs_stop(scheduled_jobs_state: State<'_, ScheduledJobsProcess>) -> Result<String, String> {
+    let mut guard = scheduled_jobs_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.take() {
+        child.kill().map_err(|e| format!("Failed to kill scheduled jobs service: {}", e))?;
+        Ok("Scheduled jobs service stopped".into())
+    } else {
+        Ok("No scheduled jobs service was running".into())
+    }
+}
+
+/// Check if Scheduled Jobs service is running
+#[tauri::command]
+fn scheduled_jobs_is_running(scheduled_jobs_state: State<'_, ScheduledJobsProcess>) -> bool {
+    let guard = scheduled_jobs_state.0.lock().unwrap();
     guard.is_some()
 }
 
@@ -1540,6 +1599,7 @@ pub fn run() {
         .manage(CMUploadProcess(Mutex::new(None)))
         .manage(TelegramBotProcess(Mutex::new(None)))
         .manage(ResearchHotkeyProcess(Mutex::new(None)))
+        .manage(ScheduledJobsProcess(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             start_live_chat,
             stop_live_chat,
@@ -1589,6 +1649,9 @@ pub fn run() {
             research_start_hotkey_logger,
             research_stop_hotkey_logger,
             research_hotkey_is_running,
+            scheduled_jobs_start,
+            scheduled_jobs_stop,
+            scheduled_jobs_is_running,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

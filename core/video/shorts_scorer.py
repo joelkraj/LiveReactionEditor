@@ -15,10 +15,11 @@ from typing import List, Dict, Any, Optional
 
 log = logging.getLogger(__name__)
 
-# Model routing handled by BodaAIClient (task="multimodal")
-# These constants kept for reference only
-SCORING_MODEL = "gemini-3-flash-preview"
-FALLBACK_MODEL = "gemini-2.5-flash-lite"
+# Models pulled from centralized config (core.config → ai_client)
+from core.ai_client import get_models
+_models = get_models()
+SCORING_MODEL = _models.get("multimodal", "gemini-3-flash-preview")
+FALLBACK_MODEL = _models.get("routine", "gemini-2.5-flash-lite")
 
 # Duration constraints
 MIN_SHORT_DURATION = 15.0   # seconds

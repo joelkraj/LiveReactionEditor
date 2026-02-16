@@ -24,8 +24,9 @@ from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
-# Model routing handled by BodaAIClient (task="multimodal")
-VISION_MODEL = "gemini-3-flash-preview"
+# Model pulled from centralized config (core.config → ai_client)
+from core.ai_client import get_models
+VISION_MODEL = get_models().get("multimodal", "gemini-3-flash-preview")
 
 
 def _extract_frame_base64(video_path: str, timestamp: float, max_width: int = 720) -> Optional[str]:

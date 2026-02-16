@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Optional, Any
@@ -146,6 +147,14 @@ CREATE TABLE IF NOT EXISTS cm_system_logs (
     details TEXT
 );
 
+
+CREATE TABLE IF NOT EXISTS cm_research_blacklist (
+    source_url TEXT PRIMARY KEY,
+    source_channel TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cm_research_runs (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,                  -- 'longform' or 'shorts'
@@ -211,14 +220,35 @@ CREATE TABLE IF NOT EXISTS cm_research_sessions (
     completed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cm_reactor_watchlist (
+    id TEXT PRIMARY KEY,
+    handle TEXT NOT NULL UNIQUE,              -- e.g. @penguinz0
+    name TEXT NOT NULL,
+    pillar TEXT NOT NULL,                     -- generalist, drama, tech, culture
+    status TEXT DEFAULT 'active',             -- active, paused
+    last_scanned_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cm_vip_source_channels (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL UNIQUE,          -- YouTube channel ID
+    channel_name TEXT NOT NULL,
+    channel_url TEXT,
+    discovered_via TEXT,                      -- reactor handle or 'manual'
+    hit_count INTEGER DEFAULT 1,
+    last_hit_at TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 
 class CMDatabase:
     """SQLite-backed storage for Content Manager."""
 
-    def __init__(self, db_path: str):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or os.getenv("LRE_DB_PATH", "lre.db")
         self._ensure_schema()
 
     def _ensure_schema(self):
@@ -262,6 +292,26 @@ class CMDatabase:
             for col, typedef in new_cols.items():
                 if col not in ca_columns:
                     conn.execute(f"ALTER TABLE cm_channel_analytics ADD COLUMN {col} {typedef}")
+            # Migration: add advanced metrics to candidate bank
+            cursor = conn.execute("PRAGMA table_info(cm_research_candidates)")
+            rc_columns = [row[1] for row in cursor.fetchall()]
+            rc_new_cols = {
+                "category": "TEXT",
+                "last_seen_at": "TEXT",
+                "source_channel_url": "TEXT",
+                "likes": "INTEGER DEFAULT 0",
+                "comments": "INTEGER DEFAULT 0",
+                "controversy_score": "REAL DEFAULT 0",
+                "trigger_score": "REAL DEFAULT 0",
+                "reaction_potential": "INTEGER DEFAULT 0",
+            }
+            for col, typedef in rc_new_cols.items():
+                if col not in rc_columns:
+                    conn.execute(f"ALTER TABLE cm_research_candidates ADD COLUMN {col} {typedef}")
+
+        # Seed Tier-1 reactors if watchlist is empty
+        self._seed_tier1_reactors()
+
         log.info("Content Manager database ready at %s", self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
@@ -932,7 +982,7 @@ class CMDatabase:
     # Research Candidates
     # -------------------------------------------------------------------
 
-    def add_research_candidate(
+    def upsert_research_candidate(
         self,
         run_id: str,
         source_url: str,
@@ -946,54 +996,132 @@ class CMDatabase:
         outlier_multiplier: float = 1.0,
         goldilocks_score: float = 0.0,
         target_account_id: Optional[str] = None,
-    ) -> Optional[str]:
-        """Insert a research candidate. Returns ID or None if duplicate URL in same run."""
-        candidate_id = str(uuid.uuid4())[:8]
+        category: Optional[str] = None,
+        source_channel_url: Optional[str] = None,
+        likes: int = 0,
+        comments: int = 0,
+        controversy_score: float = 0.0,
+        trigger_score: float = 0.0,
+        status: str = "discovered",
+    ) -> str:
+        """Insert or update a research candidate. Returns candidate ID."""
         now = datetime.now(timezone.utc).isoformat()
-        try:
-            with self._connect() as conn:
+        with self._connect() as conn:
+            # Check for existing URL
+            existing = conn.execute(
+                "SELECT id, status FROM cm_research_candidates WHERE source_url = ?",
+                (source_url,)
+            ).fetchone()
+
+            if not existing:
+                # Check Blacklist before inserting new
+                blacklisted = conn.execute(
+                    "SELECT 1 FROM cm_research_blacklist WHERE source_url = ?",
+                    (source_url,)
+                ).fetchone()
+                if blacklisted:
+                    return "blacklisted" # Special signal or just return None
+
+            if existing:
+                # If already rejected (legacy soft-delete check), DO NOT resurrect it.
+                if existing["status"] == "rejected":
+                    return existing["id"]
+
+                # Update existing record
+                candidate_id = existing["id"]
+                conn.execute(
+                    """UPDATE cm_research_candidates SET
+                        source_views = ?,
+                        outlier_multiplier = ?,
+                        goldilocks_score = ?,
+                        last_seen_at = ?,
+                        category = COALESCE(?, category),
+                        source_channel_url = COALESCE(?, source_channel_url),
+                        likes = ?,
+                        comments = ?,
+                        controversy_score = ?,
+                        trigger_score = ?,
+                        status = CASE WHEN status = 'discovered' THEN ? ELSE status END
+                    WHERE id = ?""",
+                    (source_views, outlier_multiplier, goldilocks_score, now,
+                     category, source_channel_url,
+                     likes, comments, controversy_score, trigger_score,
+                     status, candidate_id)
+                )
+                return candidate_id
+            else:
+                # Insert new record
+                candidate_id = str(uuid.uuid4())[:8]
                 conn.execute(
                     """INSERT INTO cm_research_candidates
                        (id, run_id, source_url, source_platform, source_title,
                         source_channel, source_views, source_duration_seconds,
                         source_published_at, channel_avg_views, outlier_multiplier,
-                        goldilocks_score, target_account_id, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?)""",
+                        goldilocks_score, target_account_id, status, created_at,
+                        last_seen_at, category, source_channel_url,
+                        likes, comments, controversy_score, trigger_score)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         candidate_id, run_id, source_url, source_platform,
                         source_title, source_channel, source_views,
                         source_duration_seconds, source_published_at,
                         channel_avg_views, outlier_multiplier, goldilocks_score,
-                        target_account_id, now,
+                        target_account_id, status, now, now, category, source_channel_url,
+                        likes, comments, controversy_score, trigger_score
                     ),
                 )
-            return candidate_id
-        except sqlite3.IntegrityError:
-            return None
+                return candidate_id
 
-    def add_research_candidates_bulk(
-        self, run_id: str, candidates: List[Dict[str, Any]]
-    ) -> int:
-        """Insert multiple candidates. Returns count of successfully inserted."""
-        count = 0
-        for c in candidates:
-            cid = self.add_research_candidate(
-                run_id=run_id,
-                source_url=c.get("source_url", ""),
-                source_platform=c.get("source_platform", "youtube"),
-                source_title=c.get("source_title", ""),
-                source_channel=c.get("source_channel", ""),
-                source_views=c.get("source_views", 0),
-                source_duration_seconds=c.get("source_duration_seconds", 0.0),
-                source_published_at=c.get("source_published_at", ""),
-                channel_avg_views=c.get("channel_avg_views", 0),
-                outlier_multiplier=c.get("outlier_multiplier", 1.0),
-                goldilocks_score=c.get("goldilocks_score", 0.0),
-                target_account_id=c.get("target_account_id"),
+    def purge_stale_candidates(self, max_age_days: int = 14, max_unseen_days: int = 7) -> int:
+        """
+        Hard Delete candidates that are old or haven't been seen in recent scrapes.
+        Purges ALL candidates regardless of status.
+        """
+        with self._connect() as conn:
+            # Simple Hard Delete
+            cursor = conn.execute(
+                """DELETE FROM cm_research_candidates
+                   WHERE (
+                       julianday('now') - julianday(created_at) > ?
+                       OR
+                       julianday('now') - julianday(COALESCE(last_seen_at, created_at)) > ?
+                   )""",
+                (max_age_days, max_unseen_days)
             )
-            if cid:
-                count += 1
+            count = cursor.rowcount
+
+        if count > 0:
+            log.info("Purged %d stale research candidates", count)
         return count
+
+    def get_stale_candidates(
+        self,
+        mode: str = "longform",
+        stale_hours: int = 24,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """
+        Get candidates whose metrics are stale (last_seen_at older than stale_hours).
+        Used by refresh_bank() to re-enrich and re-score.
+        """
+        with self._connect() as conn:
+            # Determine duration range based on mode
+            if mode == "shorts":
+                dur_min, dur_max = 0, 65
+            else:
+                dur_min, dur_max = 180, 1200
+
+            rows = conn.execute(
+                """SELECT * FROM cm_research_candidates
+                   WHERE status IN ('discovered', 'briefed')
+                   AND source_duration_seconds BETWEEN ? AND ?
+                   AND julianday('now') - julianday(COALESCE(last_seen_at, created_at)) > ?
+                   ORDER BY source_views DESC
+                   LIMIT ?""",
+                (dur_min, dur_max, stale_hours / 24.0, limit)
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_research_candidate(self, candidate_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -1016,10 +1144,12 @@ class CMDatabase:
         status: Optional[str] = None,
         target_account_id: Optional[str] = None,
         min_outlier: Optional[float] = None,
+        min_views: Optional[int] = None,
+        max_age_days: Optional[int] = None,
         mode: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
-        """List candidates with optional filters."""
+        """List candidates with optional filters including recency."""
         sql = "SELECT c.* FROM cm_research_candidates c"
         joins = []
         where = ["1=1"]
@@ -1036,16 +1166,41 @@ class CMDatabase:
         if status:
             where.append("c.status = ?")
             params.append(status)
+        else:
+            # Default: Hide rejected and skipped unless specifically requested
+            where.append("c.status NOT IN ('rejected', 'skipped')")
         if target_account_id:
             where.append("c.target_account_id = ?")
             params.append(target_account_id)
         if min_outlier is not None:
             where.append("c.outlier_multiplier >= ?")
             params.append(min_outlier)
+        if min_views is not None:
+            where.append("c.source_views >= ?")
+            params.append(min_views)
+        if max_age_days is not None:
+            # Filter by source_published_at (publication date of the video)
+            # Handle both YYYY-MM-DD and YYYYMMDD formats
+            # ALso include NULL/Empty dates so we don't hide enriched candidates awaiting metadata
+            where.append("""(
+                (c.source_published_at IS NULL OR c.source_published_at = '')
+                OR
+                (julianday('now') - julianday(
+                    CASE 
+                        WHEN instr(c.source_published_at, '-') > 0 THEN c.source_published_at
+                        WHEN length(c.source_published_at) = 8 THEN 
+                            substr(c.source_published_at, 1, 4) || '-' || 
+                            substr(c.source_published_at, 5, 2) || '-' || 
+                            substr(c.source_published_at, 7, 2)
+                        ELSE c.source_published_at
+                    END
+                ) <= ?)
+            )""")
+            params.append(max_age_days)
 
         sql += " " + " ".join(joins) if joins else ""
         sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY c.goldilocks_score DESC, c.outlier_multiplier DESC LIMIT ?"
+        sql += " ORDER BY c.source_views DESC, c.goldilocks_score DESC LIMIT ?"
         params.append(limit)
 
         with self._connect() as conn:
@@ -1065,6 +1220,8 @@ class CMDatabase:
         allowed = {
             "status", "gemini_brief", "goldilocks_score",
             "outlier_multiplier", "content_id", "target_account_id",
+            "likes", "comments", "controversy_score", "trigger_score",
+            "reaction_potential",
         }
         fields, values = [], []
         for k, v in kwargs.items():
@@ -1097,17 +1254,68 @@ class CMDatabase:
         return False
 
     def reject_research_candidate(self, candidate_id: str, notes: str = "") -> bool:
-        """Move candidate to 'rejected' status. Returns True if updated."""
+        """
+        Reject candidate: Add to blacklist, then Hard Delete.
+        Keeps DB clean but prevents re-discovery.
+        """
         with self._connect() as conn:
+            # 1. Get candidate info to blacklist
+            row = conn.execute(
+                "SELECT source_url, source_channel FROM cm_research_candidates WHERE id = ?",
+                (candidate_id,)
+            ).fetchone()
+            
+            if row:
+                now = datetime.now(timezone.utc).isoformat()
+                # Insert into blacklist (ignore if already there)
+                conn.execute(
+                    """INSERT OR IGNORE INTO cm_research_blacklist 
+                       (source_url, source_channel, reason, created_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (row["source_url"], row["source_channel"], notes or "rejected", now)
+                )
+
+            # 2. Hard Delete
+            conn.execute("DELETE FROM cm_research_feedback WHERE candidate_id = ?", (candidate_id,))
             cursor = conn.execute(
-                """UPDATE cm_research_candidates SET status = 'rejected'
-                   WHERE id = ? AND status NOT IN ('rejected', 'reacted')""",
+                "DELETE FROM cm_research_candidates WHERE id = ?",
                 (candidate_id,),
             )
-        if cursor.rowcount > 0:
-            self.add_research_feedback(candidate_id, "rejected", notes=notes)
-            return True
-        return False
+            
+        return cursor.rowcount > 0
+
+    def delete_research_candidate(self, candidate_id: str) -> bool:
+        """Permanently delete a candidate (Hard Delete)."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cm_research_feedback WHERE candidate_id = ?", (candidate_id,))
+            cursor = conn.execute(
+                "DELETE FROM cm_research_candidates WHERE id = ?",
+                (candidate_id,),
+            )
+        return cursor.rowcount > 0
+
+    def reject_unchecked_candidates(self, run_id: str) -> int:
+        """Delete all candidates from a run that are still 'discovered' (never AI-checked).
+        
+        Called after Phase 5 to ensure only AI-scored candidates remain in the UI.
+        Returns count of deleted candidates.
+        """
+        with self._connect() as conn:
+            # First delete feedback for those candidates
+            conn.execute(
+                """DELETE FROM cm_research_feedback 
+                   WHERE candidate_id IN (
+                       SELECT id FROM cm_research_candidates 
+                       WHERE run_id = ? AND status = 'discovered'
+                   )""",
+                (run_id,),
+            )
+            cursor = conn.execute(
+                """DELETE FROM cm_research_candidates 
+                   WHERE run_id = ? AND status = 'discovered'""",
+                (run_id,),
+            )
+        return cursor.rowcount
 
     def queue_research_candidate(self, candidate_id: str, queue_status: str = "queued") -> bool:
         """Move approved candidate to queued or swipe_file_ready. Returns True if updated."""
@@ -1133,6 +1341,86 @@ class CMDatabase:
                     (source_url,),
                 ).fetchone()
         return row is not None
+
+    # Blacklist Management
+    def add_blacklist_entry(self, source_url: str, source_channel: str = "", reason: str = "") -> bool:
+        """Add an entry to the research blacklist."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """INSERT INTO cm_research_blacklist (source_url, source_channel, reason, created_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (source_url, source_channel, reason, now),
+                )
+                return True
+            except Exception:
+                return False
+
+    def remove_blacklist_entry(self, source_url: str) -> bool:
+        """Remove an entry from the research blacklist."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM cm_research_blacklist WHERE source_url = ?",
+                (source_url,),
+            )
+        return cursor.rowcount > 0
+
+    def list_blacklist(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List all blacklist entries."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_research_blacklist ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def initialize_blacklist(self) -> int:
+        """Initialize blacklist with default alt account entries if empty."""
+        # Check if blacklist is empty
+        existing = self.list_blacklist(limit=1)
+        if existing:
+            return 0  # Already initialized
+
+        # Default alt account blacklist entries
+        default_entries = [
+            ("ludwig", "Alt account: Ludwig VODs/Clips"),
+            ("ludwig vods", "Alt account: Ludwig VODs"),
+            ("ludwig clips", "Alt account: Ludwig Clips"),
+            ("ludwig react", "Alt account: Ludwig React"),
+            ("joe bart", "Alt account: Joe Bart VODs/Clips"),
+            ("joe bart vods", "Alt account: Joe Bart VODs"),
+            ("joe bart clips", "Alt account: Joe Bart Clips"),
+            ("atrioc", "Alt account: Atrioc VODs/Clips"),
+            ("atrioc vods", "Alt account: Atrioc VODs"),
+            ("atrioc clips", "Alt account: Atrioc Clips"),
+            ("oompa", "Alt account: OompaTV"),
+            ("oompatv", "Alt account: OompaTV"),
+            ("oompa vods", "Alt account: Oompa VODs"),
+            ("oompa clips", "Alt account: Oompa Clips"),
+            ("sour boys", "Alt account: Sour Boys"),
+            ("sourboys", "Alt account: Sour Boys"),
+            ("sour boys vods", "Alt account: Sour Boys VODs"),
+            ("trilly", "Alt account: Trilly"),
+            ("trill", "Alt account: Trill"),
+            ("trill talks", "Alt account: Trill Talks"),
+            ("trilltalkseverything", "Alt account: TrillTalksEverything"),
+            ("trill vods", "Alt account: Trill VODs"),
+            ("trill clips", "Alt account: Trill Clips"),
+        ]
+
+        count = 0
+        now = datetime.now(timezone.utc).isoformat()
+        for source_channel, reason in default_entries:
+            self.add_blacklist_entry(
+                source_url=f"blacklist:{source_channel}",
+                source_channel=source_channel,
+                reason=reason,
+            )
+            count += 1
+
+        log.info("Initialized blacklist with %d default entries", count)
+        return count
 
     # -------------------------------------------------------------------
     # Research Feedback
@@ -1257,3 +1545,177 @@ class CMDatabase:
                 f"UPDATE cm_research_sessions SET {', '.join(fields)} WHERE id = ?",
                 values,
             )
+
+    def delete_research_candidate(self, candidate_id: str):
+        """Permanently delete a research candidate."""
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM cm_research_candidates WHERE id = ?",
+                (candidate_id,)
+            )
+
+    # -------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Reactor Watchlist
+    # ------------------------------------------------------------------
+
+    # Tier-1 reactors — seeded on first DB init
+    TIER1_REACTORS = [
+        # Pillar 1: Generalists & Absurdity
+        ("@penguinz0",        "MoistCr1TiKaL",         "generalist"),
+        ("@JoeBartolozzi",    "Joe Bartolozzi",         "generalist"),
+        ("@oompaville",       "Oompaville",             "generalist"),
+        ("@ChadChadd",        "Chad Chad",              "generalist"),
+        ("@2Danny2Furious",   "Danny Gonzalez (2nd)",   "generalist"),
+        # Pillar 2: Deep Dives, Drama & Documentaries
+        ("@AsmonTV",          "Asmongold",              "drama"),
+        ("@ludwigreacts3086", "Ludwig Reacts",          "drama"),
+        ("@iNabber",          "iNabber",                "drama"),
+        ("@xQcReacts",        "xQc Reacts",             "drama"),
+        # Pillar 3: Tech, Finance & Scams
+        ("@SomeOrdinaryGamers", "SomeOrdinaryGamers",   "tech"),
+        ("@CruelWorldHappyMind", "Cruel World Happy Mind", "tech"),
+        # Pillar 4: Culture & Social Friction
+        ("@AbaNPreach",       "Aba N Preach",           "culture"),
+        ("@agent00everything", "Agent 00",              "culture"),
+    ]
+
+    def _seed_tier1_reactors(self):
+        """Seed Tier-1 reactors if the watchlist is empty."""
+        with self._connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM cm_reactor_watchlist").fetchone()[0]
+            if count > 0:
+                return  # Already seeded
+            now = datetime.now(timezone.utc).isoformat()
+            for handle, name, pillar in self.TIER1_REACTORS:
+                conn.execute(
+                    """INSERT OR IGNORE INTO cm_reactor_watchlist
+                       (id, handle, name, pillar, status, created_at)
+                       VALUES (?, ?, ?, ?, 'active', ?)""",
+                    (str(uuid.uuid4()), handle, name, pillar, now),
+                )
+            log.info("Seeded %d Tier-1 reactors", len(self.TIER1_REACTORS))
+
+    def list_reactors(self, status: str = None) -> List[Dict]:
+        """List all reactors, optionally filtered by status."""
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM cm_reactor_watchlist WHERE status = ? ORDER BY pillar, name",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM cm_reactor_watchlist ORDER BY pillar, name"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_reactor(self, handle: str, name: str, pillar: str) -> str:
+        """Add a reactor to the watchlist. Returns ID."""
+        rid = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO cm_reactor_watchlist
+                   (id, handle, name, pillar, status, created_at)
+                   VALUES (?, ?, ?, ?, 'active', ?)""",
+                (rid, handle, name, pillar, now),
+            )
+        return rid
+
+    def update_reactor(self, reactor_id: str, **kwargs):
+        """Update reactor fields (name, handle, pillar, status, last_scanned_at)."""
+        allowed = {"name", "handle", "pillar", "status", "last_scanned_at"}
+        fields, values = [], []
+        for k, v in kwargs.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                values.append(v)
+        if not fields:
+            return
+        values.append(reactor_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cm_reactor_watchlist SET {', '.join(fields)} WHERE id = ?",
+                values,
+            )
+
+    def delete_reactor(self, reactor_id: str):
+        """Remove a reactor from the watchlist."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cm_reactor_watchlist WHERE id = ?", (reactor_id,))
+
+    # ------------------------------------------------------------------
+    # VIP Source Channels
+    # ------------------------------------------------------------------
+
+    def list_vip_channels(self, limit: int = 500) -> List[Dict]:
+        """List all VIP source channels, ordered by hit count descending."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cm_vip_source_channels ORDER BY hit_count DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_vip_channel(
+        self,
+        channel_id: str,
+        channel_name: str,
+        channel_url: str = "",
+        discovered_via: str = "manual",
+    ) -> Optional[str]:
+        """Add a VIP source channel. Returns ID or None if duplicate."""
+        now = datetime.now(timezone.utc).isoformat()
+        vid = str(uuid.uuid4())
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """INSERT INTO cm_vip_source_channels
+                       (id, channel_id, channel_name, channel_url, discovered_via, hit_count, last_hit_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, 1, ?, ?)""",
+                    (vid, channel_id, channel_name, channel_url, discovered_via, now, now),
+                )
+                return vid
+            except sqlite3.IntegrityError:
+                # Already exists — bump hit_count
+                conn.execute(
+                    """UPDATE cm_vip_source_channels
+                       SET hit_count = hit_count + 1, last_hit_at = ?
+                       WHERE channel_id = ?""",
+                    (now, channel_id),
+                )
+                return None
+
+    def update_vip_channel(self, vip_id: str, **kwargs):
+        """Update VIP channel fields."""
+        allowed = {"channel_name", "channel_url", "discovered_via", "hit_count", "last_hit_at"}
+        fields, values = [], []
+        for k, v in kwargs.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                values.append(v)
+        if not fields:
+            return
+        values.append(vip_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cm_vip_source_channels SET {', '.join(fields)} WHERE id = ?",
+                values,
+            )
+
+    def delete_vip_channel(self, vip_id: str):
+        """Remove a VIP source channel."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cm_vip_source_channels WHERE id = ?", (vip_id,))
+
+    def get_vip_channel_by_id(self, channel_id: str) -> Optional[Dict]:
+        """Look up a VIP channel by YouTube channel ID."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cm_vip_source_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        return dict(row) if row else None
+

@@ -137,7 +137,8 @@ class Config(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="LRE_",
         env_nested_delimiter="__",
-        case_sensitive=False
+        case_sensitive=False,
+        extra="ignore"
     )
 
 

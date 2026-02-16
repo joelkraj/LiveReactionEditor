@@ -34,6 +34,7 @@ STEPS = [
     "wait_processing",
     "fill_title",
     "fill_description",
+    "set_thumbnail",
     "set_not_for_kids",
     "advance_to_visibility",
     "set_visibility",
@@ -112,6 +113,9 @@ async def upload_video(
 
             elif step == "fill_description":
                 await _step_fill_description(page, description)
+
+            elif step == "set_thumbnail":
+                await _step_set_thumbnail(page, metadata, workspace_path, job_id)
 
             elif step == "set_not_for_kids":
                 await _step_set_not_for_kids(page)
@@ -476,6 +480,100 @@ async def _step_fill_description(page, description: str):
         log.warning("Could not fill description — continuing without it")
 
     await random_delay(0.5, 1.0)
+
+
+async def _step_set_thumbnail(page, metadata: Dict[str, Any], workspace_path: str, job_id: str):
+    """Upload a custom thumbnail for longform videos only.
+
+    Skips silently for shorts or if no thumbnail path is provided.
+    If thumbnail_path not in metadata but thumbnail generation fields exist,
+    generates thumbnails on the fly (longform only).
+    """
+    content_type = metadata.get("content_type", "").lower()
+
+    # Only longform gets thumbnails
+    if content_type != "longform":
+        log.info("Skipping thumbnail — content type is '%s' (longform only)", content_type)
+        return
+
+    thumbnail_path = metadata.get("thumbnail_path")
+
+    # Auto-generate if we have the fields but no pre-made thumbnail
+    if not thumbnail_path and metadata.get("thumbnail_visual_prompt") and metadata.get("thumbnail_text"):
+        log.info("No thumbnail_path — generating thumbnails on the fly...")
+        try:
+            from ...content_manager.thumbnail_generator import generate_thumbnails
+            result = generate_thumbnails(
+                content_id=metadata.get("content_id", job_id),
+                metadata=metadata,
+                video_path=metadata.get("video_path", ""),
+                workspace_path=workspace_path,
+                num_variants=1,  # just need one for upload
+            )
+            if result.get("success") and result.get("variants"):
+                thumbnail_path = result["variants"][0]["path"]
+                log.info("Generated thumbnail: %s", thumbnail_path)
+        except Exception as e:
+            log.warning("Thumbnail generation failed: %s — continuing without", e)
+
+    if not thumbnail_path or not os.path.isfile(thumbnail_path):
+        log.info("No thumbnail available — skipping")
+        return
+
+    log.info("Uploading custom thumbnail: %s", os.path.basename(thumbnail_path))
+
+    # YouTube Studio shows a "Upload thumbnail" button in the details page
+    upload_clicked = await _try_selectors(page, [
+        'button:has-text("Upload thumbnail")',
+        'ytcp-button:has-text("Upload thumbnail")',
+        '#still-picker-upload-button',
+        'button[aria-label*="Upload thumbnail" i]',
+        '#thumbnail-upload-button',
+        'ytcp-thumbnails-compact-editor-uploader button',
+        'ytcp-thumbnails-compact-editor-uploader ytcp-button',
+    ], action="click", label="Upload thumbnail button")
+
+    if not upload_clicked:
+        # Try finding the thumbnail file input directly (some UI versions)
+        thumb_file_selectors = [
+            'ytcp-thumbnails-compact-editor-uploader input[type="file"]',
+            '#thumbnail-upload-button input[type="file"]',
+            'input[type="file"][accept*="image"]',
+        ]
+        for selector in thumb_file_selectors:
+            try:
+                loc = page.locator(selector).first
+                if await loc.count() > 0:
+                    await loc.set_input_files(thumbnail_path)
+                    log.info("Thumbnail attached via direct file input")
+                    await random_delay(2.0, 3.0)
+                    return
+            except Exception:
+                continue
+
+        log.warning("Could not find thumbnail upload button — skipping")
+        return
+
+    await random_delay(0.5, 1.5)
+
+    # After clicking the button, a file input should appear
+    thumb_file_selectors = [
+        'input[type="file"][accept*="image"]',
+        'ytcp-thumbnails-compact-editor-uploader input[type="file"]',
+        'input[type="file"]',
+    ]
+    for selector in thumb_file_selectors:
+        try:
+            loc = page.locator(selector).last  # use last — video file input is first
+            if await loc.count() > 0:
+                await loc.set_input_files(thumbnail_path)
+                log.info("Thumbnail uploaded: %s", os.path.basename(thumbnail_path))
+                await random_delay(2.0, 4.0)
+                return
+        except Exception as e:
+            log.debug("Thumbnail file input %s failed: %s", selector, e)
+
+    log.warning("Thumbnail button clicked but file input not found — skipping")
 
 
 async def _step_set_not_for_kids(page):

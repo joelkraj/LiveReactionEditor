@@ -22,12 +22,12 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.ai_client import get_client
+from core.ai_client import get_client, get_models
 
 log = logging.getLogger(__name__)
 
-# Kept for backward compat (metadata.py, strategist.py reference DEFAULT_MODEL)
-DEFAULT_MODEL = "gemini-3-flash-preview"
+# Model pulled from centralized config (core.config → ai_client)
+DEFAULT_MODEL = get_models().get("multimodal", "gemini-3-flash-preview")
 MAX_TRANSCRIPT_CHARS = 3000  # truncate transcript sent to LLM
 
 # ---------------------------------------------------------------------------

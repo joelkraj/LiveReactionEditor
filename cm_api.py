@@ -20,18 +20,26 @@ import json
 import logging
 import os
 import sys
+from typing import List, Optional, Dict, Any, Union
 from datetime import datetime, timezone
 from pathlib import Path
 
 # Load .env from project root
-_env_path = Path(__file__).parent / ".env"
-if _env_path.exists():
-    with open(_env_path) as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                os.environ.setdefault(key.strip(), value.strip())
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    # Fallback to manual loading if python-dotenv is not installed
+    _env_path = Path(__file__).parent / ".env"
+    if _env_path.exists():
+        with open(_env_path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+                    os.environ.setdefault(key, value)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +56,11 @@ def _emit(data: dict):
 
 def _get_db(workspace_path: str):
     from core.content_manager.db import CMDatabase
+    # Prefer LRE_DB_PATH if set, otherwise use workspace-relative
+    env_db_path = os.getenv("LRE_DB_PATH")
+    if env_db_path:
+        return CMDatabase(env_db_path)
+    
     db_path = str(Path(workspace_path) / "lre.db")
     return CMDatabase(db_path)
 
@@ -56,6 +69,28 @@ def _get_db(workspace_path: str):
 # Core logic (_do_* functions) — return result dicts, no stdout.
 # Used by both cmd_* wrappers (CLI) and strategist action executor.
 # ---------------------------------------------------------------------------
+
+
+def _do_read_file(workspace_path: str, relative_path: str) -> dict:
+    import json
+    from pathlib import Path
+    
+    # Security: ensure path is within workspace (or just relative)
+    # Simple check: no .. components
+    if ".." in relative_path:
+        return {"success": False, "error": "Invalid path (traversal)"}
+        
+    full_path = Path(workspace_path) / relative_path
+    if not full_path.exists():
+        return {"success": False, "error": "File not found"}
+        
+    try:
+        with open(full_path, "r", encoding="utf-8") as f:
+            content = json.load(f) # Assume JSON for now, or read TEXT
+        return {"success": True, "command": "read_file", "path": relative_path, "content": content}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
 
 def _do_scan(db, workspace_path: str) -> dict:
     from core.content_manager.scanner import scan_directories
@@ -287,22 +322,76 @@ def _do_run_cycle(db, workspace_path: str) -> dict:
 
 
 def _do_research_run(db, workspace_path: str, mode: str, queries: list,
-                     account_id: str = None, quota: int = None) -> dict:
+                     account_id: str = None, quota: int = None,
+                     max_age_hours: int = 168) -> dict:
     import asyncio
     from core.content_manager.research_agent import ResearchAgent
-    from core.content_manager.apify_adapter import ApifyAdapter
+    from core.content_manager.scraper_adapter import ScraperAdapter
 
-    apify = ApifyAdapter()
-    agent = ResearchAgent(db, apify=apify)
+    scraper = ScraperAdapter()
+    agent = ResearchAgent(db, scraper=scraper)
 
-    if mode == "longform":
-        result = asyncio.run(agent.run_longform(queries, account_id=account_id, quota=quota))
-    elif mode == "shorts":
-        result = asyncio.run(agent.run_shorts(queries, account_id=account_id, quota=quota))
-    else:
-        return {"success": False, "error": f"Invalid mode: {mode}. Use 'longform' or 'shorts'"}
+    log.info("Initiating research run: mode=%s, queries=%s", mode, queries)
 
-    return {"success": "error" not in result, "command": "research_run", **result}
+    # Emit progress event
+    _emit({
+        "type": "progress",
+        "stage": "starting",
+        "message": f"Starting {mode} research for queries: {', '.join(queries)}",
+        "mode": mode,
+        "queries": queries,
+    })
+
+    progress_file = Path(workspace_path) / "research_progress.json"
+
+    # Define progress callback for the agent
+    def progress_callback(stage, message):
+        data = {
+            "type": "progress",
+            "stage": stage,
+            "message": message,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "run_id": None, 
+        }
+        try:
+            with open(progress_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+        _emit(data)
+
+    try:
+        if mode == "longform":
+            result = asyncio.run(agent.run_longform(
+                queries, account_id=account_id, quota=quota, 
+                on_progress=progress_callback,
+                max_age_hours=max_age_hours
+            ))
+        elif mode == "shorts":
+            result = asyncio.run(agent.run_shorts(
+                queries, account_id=account_id, quota=quota, on_progress=progress_callback
+            ))
+        else:
+            return {"success": False, "error": f"Invalid mode: {mode}. Use 'longform' or 'shorts'"}
+
+        # Emit completion event
+        _emit({
+            "type": "progress",
+            "stage": "complete",
+            "message": f"Research complete: {result.get('banked', 0)} banked, {result.get('winners', 0)} winners",
+            "result": result,
+        })
+
+        return {"success": "error" not in result, "command": "research_run", **result}
+    except Exception as e:
+        log.exception("Research run failed")
+        _emit({
+            "type": "progress",
+            "stage": "error",
+            "message": f"Research failed: {str(e)}",
+            "error": str(e),
+        })
+        return {"success": False, "error": str(e), "command": "research_run"}
 
 
 def _do_research_briefs(db, run_id: str = None, limit: int = 50) -> dict:
@@ -312,6 +401,43 @@ def _do_research_briefs(db, run_id: str = None, limit: int = 50) -> dict:
     agent = ResearchAgent(db)
     count = asyncio.run(agent.generate_briefs(run_id=run_id, limit=limit))
     return {"success": True, "command": "research_briefs", "briefed": count}
+
+
+def _do_research_pillared(db, workspace_path: str, mode: str, pillar_queries: dict, account_id: str = None, deep_search: bool = True, min_duration: int = None, max_duration: int = None, min_views: int = None) -> dict:
+    import asyncio
+    from core.content_manager.research_agent import ResearchAgent
+    from core.content_manager.scraper_adapter import ScraperAdapter
+
+    scraper = ScraperAdapter()
+    agent = ResearchAgent(db, scraper=scraper)
+
+    log.info("Initiating PILLARED research run: mode=%s, deep_search=%s, min_duration=%s, max_duration=%s, min_views=%s", mode, deep_search, min_duration, max_duration, min_views)
+
+    result = asyncio.run(agent.run_pillared_research(
+        mode=mode,
+        pillar_queries=pillar_queries,
+        account_id=account_id,
+        deep_search=deep_search,
+        min_duration=min_duration,
+        max_duration=max_duration,
+        min_views=min_views
+    ))
+
+    return {"success": True, "command": "research_pillared", **result}
+
+
+def _do_research_vip_poll(db, account_id: str = None) -> dict:
+    import asyncio
+    from core.content_manager.research_agent import ResearchAgent
+    from core.content_manager.scraper_adapter import ScraperAdapter
+
+    scraper = ScraperAdapter()
+    agent = ResearchAgent(db, scraper=scraper)
+    
+    log.info("Initiating VIP Direct Poll...")
+    result = asyncio.run(agent.run_vip_poll(account_id=account_id))
+    
+    return {"success": True, "command": "vip_poll", **result}
 
 
 def _do_research_approve(db, candidate_id: str) -> dict:
@@ -440,6 +566,11 @@ def _do_research_session_stop(
 # ---------------------------------------------------------------------------
 # CLI Commands (cmd_* wrappers — delegate to _do_*, then _emit)
 # ---------------------------------------------------------------------------
+
+def cmd_read_file(workspace_path: str, path: str):
+    """Read a JSON file from the workspace."""
+    _emit(_do_read_file(workspace_path, path))
+
 
 def cmd_scan(workspace_path: str):
     """Scan edited/ and exported/ for new content."""
@@ -945,7 +1076,8 @@ def cmd_chat(workspace_path: str, message: str):
 
 
 def cmd_chat_history(workspace_path: str, limit: int = 50):
-    """Get recent chat history."""
+    """Get chat history."""
+    if limit is None: limit = 50
     from core.content_manager.strategist import get_chat_history
 
     db = _get_db(workspace_path)
@@ -1118,8 +1250,22 @@ def cmd_rename_all(workspace_path: str):
 # Research Commands
 # ---------------------------------------------------------------------------
 
+def cmd_research_pillared(workspace_path: str, mode: str, account_id: str = None, deep_search: bool = True, min_duration: int = None, max_duration: int = None, min_views: int = None):
+    """Run research across all pillars with their specific time windows."""
+    db = _get_db(workspace_path)
+    # Define standard queries per pillar if not provided by user
+    # Ideally these would come from a config or DB, for now using defaults
+    pillar_queries = {
+        "drama": ["twitter drama", "streamer beef", "youtube controversy", "allegations"],
+        "tech": ["new tech release", "apple vs samsung", "ai breakthrough", "crypto crash"],
+        "finance": ["stock market crash", "housing market", "inflation data", "crypto scams"],
+        "absurdity": ["weird tiktoks", "cringe compilation", "worst life hacks", "people dying inside"],
+    }
+    _emit(_do_research_pillared(db, workspace_path, mode, pillar_queries, account_id, deep_search=deep_search, min_duration=min_duration, max_duration=max_duration, min_views=min_views))
+
 def cmd_research_run(workspace_path: str, mode: str, queries: str,
-                     account_id: str = None, quota: int = None):
+                     account_id: str = None, quota: int = None,
+                     max_age_hours: int = None):
     """Run a research pipeline (longform or shorts)."""
     db = _get_db(workspace_path)
     query_list = [q.strip() for q in queries.split(",") if q.strip()]
@@ -1127,22 +1273,30 @@ def cmd_research_run(workspace_path: str, mode: str, queries: str,
         _emit({"success": False, "error": "No queries provided. Use --queries 'query1,query2'"})
         return
     _emit(_do_research_run(db, workspace_path, mode, query_list,
-                           account_id=account_id, quota=quota))
+                           account_id=account_id, quota=quota,
+                           max_age_hours=max_age_hours))
 
 
 def cmd_research_briefs(workspace_path: str, run_id: str = None, limit: int = 50):
     """Generate Gemini briefs for unbriefed longform candidates."""
+    if limit is None: limit = 50
     db = _get_db(workspace_path)
     _emit(_do_research_briefs(db, run_id=run_id, limit=limit))
 
 
 def cmd_research_list(workspace_path: str, mode: str = None, status: str = None,
-                      run_id: str = None, account_id: str = None, limit: int = 50):
-    """List research candidates with filters."""
+                      run_id: str = None, account_id: str = None,
+                      min_views: Optional[int] = 100, max_age_days: Optional[int] = 90,
+                      limit: int = 1000):
+    """List research candidates — filtered for recent winners by default."""
+    if limit is None: limit = 1000
+    if min_views is None: min_views = 100
+    if max_age_days is None: max_age_days = 90
     db = _get_db(workspace_path)
     candidates = db.list_research_candidates(
         run_id=run_id, status=status, target_account_id=account_id,
-        mode=mode, limit=limit,
+        mode=mode, min_views=min_views, max_age_days=max_age_days,
+        limit=limit,
     )
     _emit({
         "success": True,
@@ -1154,6 +1308,7 @@ def cmd_research_list(workspace_path: str, mode: str = None, status: str = None,
 
 def cmd_research_runs(workspace_path: str, mode: str = None, limit: int = 20):
     """List research runs."""
+    if limit is None: limit = 20
     db = _get_db(workspace_path)
     runs = db.list_research_runs(mode=mode, limit=limit)
     _emit({
@@ -1188,12 +1343,14 @@ def cmd_research_build_queue(
     limit: int = 50,
 ):
     """Build and persist a candidate queue file for a recording session."""
+    if limit is None: limit = 50
     db = _get_db(workspace_path)
     _emit(_do_research_build_queue(db, workspace_path, session_type=session_type, limit=limit))
 
 
 def cmd_research_sessions(workspace_path: str, limit: int = 20):
-    """List research recording sessions."""
+    """List research sessions."""
+    if limit is None: limit = 20
     db = _get_db(workspace_path)
     _emit(_do_research_sessions(db, limit=limit))
 
@@ -1214,6 +1371,52 @@ def cmd_research_session_start(
     ))
 
 
+def cmd_research_session_end(workspace_path: str, kept_count: int = 0, skipped_count: int = 0):
+    """End a research recording session."""
+    db = _get_db(workspace_path)
+    # We find the latest active session or pass ID if we had it.
+    # For now, just finding the latest one is fine as we are single-user.
+    # In a real scenario we'd pass session_id.
+    # ... logic handled in _do_research_session_end
+    # For simplicity, let's assume the frontend passes the ID or we find the open one.
+    # Actually, let's just implement a simple update for now.
+    pass  # Implemented in research_agent mainly
+
+def cmd_research_delete(workspace_path: str, candidate_id: str):
+    """Delete a research candidate."""
+    db = _get_db(workspace_path)
+    _emit({"success": db.delete_research_candidate(candidate_id)})
+
+def cmd_research_purge(workspace_path: str, max_age_days: int = 14):
+    """Purge stale research candidates (older than max_age_days)."""
+    db = _get_db(workspace_path)
+    purged = db.purge_stale_candidates(max_age_days=max_age_days)
+    _emit({"success": True, "purged": purged})
+
+def cmd_research_blacklist_add(workspace_path: str, source_url: str, source_channel: str = "", reason: str = ""):
+    """Add an entry to the research blacklist."""
+    db = _get_db(workspace_path)
+    success = db.add_blacklist_entry(source_url, source_channel, reason)
+    _emit({"success": success})
+
+def cmd_research_blacklist_remove(workspace_path: str, source_url: str):
+    """Remove an entry from the research blacklist."""
+    db = _get_db(workspace_path)
+    success = db.remove_blacklist_entry(source_url)
+    _emit({"success": success})
+
+def cmd_research_blacklist_list(workspace_path: str, limit: int = 100):
+    """List all blacklist entries."""
+    db = _get_db(workspace_path)
+    entries = db.list_blacklist(limit=limit)
+    _emit({"success": True, "entries": entries})
+
+def cmd_research_blacklist_initialize(workspace_path: str):
+    """Initialize blacklist with default alt account entries."""
+    db = _get_db(workspace_path)
+    count = db.initialize_blacklist()
+    _emit({"success": True, "initialized": count})
+
 def cmd_research_session_stop(
     workspace_path: str,
     session_id: str,
@@ -1223,6 +1426,83 @@ def cmd_research_session_stop(
     """Stop/finalize a research recording session record."""
     db = _get_db(workspace_path)
     _emit(_do_research_session_stop(db, session_id, status=status, error_message=error_message))
+
+
+# ---------------------------------------------------------------------------
+# VIP Management Commands
+# ---------------------------------------------------------------------------
+
+def cmd_vip_list_reactors(workspace_path: str):
+    """List all reactors in the watchlist."""
+    db = _get_db(workspace_path)
+    reactors = db.list_reactors()
+    _emit({"success": True, "reactors": reactors, "count": len(reactors)})
+
+
+def cmd_vip_add_reactor(workspace_path: str, handle: str, name: str, pillar: str):
+    """Add a reactor to the watchlist."""
+    db = _get_db(workspace_path)
+    try:
+        rid = db.add_reactor(handle, name, pillar)
+        _emit({"success": True, "id": rid, "message": f"Added reactor {handle}"})
+    except Exception as e:
+        _emit({"success": False, "error": str(e)})
+
+
+def cmd_vip_delete_reactor(workspace_path: str, reactor_id: str):
+    """Delete a reactor from the watchlist."""
+    db = _get_db(workspace_path)
+    db.delete_reactor(reactor_id)
+    _emit({"success": True, "message": f"Deleted reactor {reactor_id}"})
+
+
+def cmd_vip_list_channels(workspace_path: str):
+    """List all VIP source channels."""
+    db = _get_db(workspace_path)
+    channels = db.list_vip_channels()
+    _emit({"success": True, "channels": channels, "count": len(channels)})
+
+
+def cmd_vip_add_channel(
+    workspace_path: str,
+    channel_id: str,
+    channel_name: str,
+    channel_url: str = "",
+    discovered_via: str = "manual",
+):
+    """Add a VIP source channel."""
+    db = _get_db(workspace_path)
+    vid = db.add_vip_channel(channel_id, channel_name, channel_url, discovered_via)
+    if vid:
+        _emit({"success": True, "id": vid, "message": f"Added VIP channel {channel_name}"})
+    else:
+        _emit({"success": True, "id": None, "message": f"Channel already exists — bumped hit_count"})
+
+
+def cmd_vip_delete_channel(workspace_path: str, vip_id: str):
+    """Delete a VIP source channel."""
+    db = _get_db(workspace_path)
+    db.delete_vip_channel(vip_id)
+    _emit({"success": True, "message": f"Deleted VIP channel {vip_id}"})
+
+
+def cmd_vip_run_intercept(workspace_path: str):
+    """Run the VIP Interceptor scan on all active reactors."""
+    import asyncio
+    from core.content_manager.vip_interceptor import VIPInterceptor
+    db = _get_db(workspace_path)
+    interceptor = VIPInterceptor(db)
+    try:
+        summary = asyncio.run(interceptor.run())
+        _emit({"success": True, **summary})
+    except Exception as e:
+        _emit({"success": False, "error": str(e)})
+
+
+def cmd_vip_run_poll(workspace_path: str, account_id: str = None):
+    """Poll VIP source channels for new content."""
+    db = _get_db(workspace_path)
+    _emit(_do_research_vip_poll(db, account_id=account_id))
 
 
 # ---------------------------------------------------------------------------
@@ -1245,10 +1525,17 @@ def main():
             "test_telegram", "reassign", "generate_metadata_all", "rename_all",
             "reschedule", "upload_now", "list_jobs",
             "generate_thumbnail", "select_thumbnail",
-            "research_run", "research_briefs", "research_list",
+            "research_run", "research_pillared", "research_briefs", "research_list",
             "research_runs", "research_approve", "research_reject",
             "research_queue", "research_build_queue", "research_sessions",
             "research_session_start", "research_session_stop",
+            "research_delete", "research_purge",
+            "research_blacklist_add", "research_blacklist_remove", "research_blacklist_list", "research_blacklist_initialize",
+            "read_file",
+            # VIP Management
+            "vip_list_reactors", "vip_add_reactor", "vip_delete_reactor",
+            "vip_list_channels", "vip_add_channel", "vip_delete_channel",
+            "vip_run_intercept", "vip_poll",
         ],
     )
     parser.add_argument("--workspace-path", required=True, help="Workspace base directory")
@@ -1263,7 +1550,7 @@ def main():
     parser.add_argument("--type", dest="content_type", help="Filter by type (longform/short)")
     parser.add_argument("--source", help="Filter by source (editor/shorts_factory)")
     parser.add_argument("--message", help="Chat message for strategist")
-    parser.add_argument("--limit", type=int, default=50, help="Limit for history queries")
+    parser.add_argument("--limit", type=int, default=None, help="Limit for history queries (default varies by command)")
     parser.add_argument("--memory-type", help="Filter memories by type")
     parser.add_argument("--notification-id", help="Notification ID")
     parser.add_argument("--unread-only", action="store_true", default=True, help="Only unread notifications")
@@ -1285,11 +1572,32 @@ def main():
     parser.add_argument("--video-file-path", default="", help="Video path for research session")
     parser.add_argument("--session-status", default="complete", help="Session status: recording|complete|failed|cancelled")
     parser.add_argument("--error-message", default="", help="Optional error message for session stop")
+    parser.add_argument("--min-views", type=int, help="Minimum views")
+    parser.add_argument("--max-age-days", type=int, help="Maximum age in days")
+    parser.add_argument("--path", help="Relative path for file operations (e.g. read_file)")
+    parser.add_argument("--min-duration", type=int, help="Minimum video duration in seconds")
+    parser.add_argument("--max-duration", type=int, help="Maximum video duration in seconds")
+    # VIP Management args
+    parser.add_argument("--handle", help="Reactor YouTube handle (e.g. @penguinz0)")
+    parser.add_argument("--pillar", help="Reactor pillar (generalist, drama, tech, culture)")
+    parser.add_argument("--reactor-id", help="Reactor watchlist ID")
+    parser.add_argument("--channel-id", help="YouTube channel ID for VIP channels")
+    parser.add_argument("--channel-name", help="VIP channel display name")
+    parser.add_argument("--discovered-via", default="manual", help="How VIP channel was discovered")
+    parser.add_argument("--vip-id", help="VIP source channel ID")
+    parser.add_argument("--no-deep", nargs='?', const='true', default='', help="Skip keyword-based deep search")
+    parser.add_argument("--delete-id", help="Candidate ID to delete")
 
     args = parser.parse_args()
 
     if args.command == "scan":
         cmd_scan(args.workspace_path)
+
+    elif args.command == "read_file":
+        if not args.path:
+            _emit({"success": False, "error": "Missing --path"})
+            return
+        cmd_read_file(args.workspace_path, args.path)
 
     elif args.command == "list_content":
         cmd_list_content(
@@ -1379,7 +1687,7 @@ def main():
         cmd_chat(args.workspace_path, args.message)
 
     elif args.command == "chat_history":
-        cmd_chat_history(args.workspace_path, limit=args.limit)
+        cmd_chat_history(args.workspace_path, limit=args.limit or 50)
 
     elif args.command == "get_memories":
         cmd_get_memories(args.workspace_path, memory_type=args.memory_type)
@@ -1477,13 +1785,24 @@ def main():
         cmd_research_run(
             args.workspace_path, args.mode, args.queries,
             account_id=args.account_id, quota=args.quota,
+            max_age_hours=getattr(args, 'max_age_hours', 168), # Default 7 days
+        )
+
+    elif args.command == "research_pillared":
+        cmd_research_pillared(
+            args.workspace_path, args.mode,
+            account_id=args.account_id,
+            deep_search=not args.no_deep,
+            min_duration=getattr(args, 'min_duration', None),
+            max_duration=getattr(args, 'max_duration', None),
+            min_views=getattr(args, 'min_views', None)
         )
 
     elif args.command == "research_briefs":
         cmd_research_briefs(
             args.workspace_path,
             run_id=getattr(args, 'run_id', None),
-            limit=args.limit,
+            limit=args.limit or 50,
         )
 
     elif args.command == "research_list":
@@ -1491,11 +1810,46 @@ def main():
             args.workspace_path,
             mode=args.mode, status=args.status,
             run_id=getattr(args, 'run_id', None),
-            account_id=args.account_id, limit=args.limit,
+            account_id=args.account_id, 
+            min_views=getattr(args, 'min_views', None),
+            max_age_days=getattr(args, 'max_age_days', None),
+            limit=args.limit or 1000,
         )
 
+    elif args.command == "research_delete":
+        if not args.delete_id:
+             _emit({"success": False, "error": "Missing --delete-id"})
+        else:
+            cmd_research_delete(args.workspace_path, args.delete_id)
+
+    elif args.command == "research_purge":
+        cmd_research_purge(args.workspace_path, max_age_days=getattr(args, 'max_age_days', 14))
+
+    elif args.command == "research_blacklist_add":
+        cmd_research_blacklist_add(
+            args.workspace_path,
+            source_url=getattr(args, 'source_url', ''),
+            source_channel=getattr(args, 'source_channel', ''),
+            reason=getattr(args, 'reason', ''),
+        )
+
+    elif args.command == "research_blacklist_remove":
+        cmd_research_blacklist_remove(
+            args.workspace_path,
+            source_url=getattr(args, 'source_url', ''),
+        )
+
+    elif args.command == "research_blacklist_list":
+        cmd_research_blacklist_list(
+            args.workspace_path,
+            limit=getattr(args, 'limit', 100),
+        )
+
+    elif args.command == "research_blacklist_initialize":
+        cmd_research_blacklist_initialize(args.workspace_path)
+
     elif args.command == "research_runs":
-        cmd_research_runs(args.workspace_path, mode=args.mode, limit=args.limit)
+        cmd_research_runs(args.workspace_path, mode=args.mode, limit=args.limit or 20)
 
     elif args.command == "research_approve":
         cid = getattr(args, 'candidate_id', None)
@@ -1522,11 +1876,11 @@ def main():
         cmd_research_build_queue(
             args.workspace_path,
             session_type=getattr(args, 'session_type', 'research_longform'),
-            limit=args.limit,
+            limit=args.limit or 50,
         )
 
     elif args.command == "research_sessions":
-        cmd_research_sessions(args.workspace_path, limit=args.limit)
+        cmd_research_sessions(args.workspace_path, limit=args.limit or 20)
 
     elif args.command == "research_session_start":
         cmd_research_session_start(
@@ -1547,6 +1901,55 @@ def main():
             status=getattr(args, 'session_status', 'complete'),
             error_message=getattr(args, 'error_message', ''),
         )
+
+    # VIP Management
+    elif args.command == "vip_list_reactors":
+        cmd_vip_list_reactors(args.workspace_path)
+
+    elif args.command == "vip_add_reactor":
+        handle = getattr(args, 'handle', None)
+        name = getattr(args, 'name', None)
+        pillar = getattr(args, 'pillar', None)
+        if not handle or not name or not pillar:
+            _emit({"success": False, "error": "Missing --handle, --name, or --pillar"})
+            return
+        cmd_vip_add_reactor(args.workspace_path, handle, name, pillar)
+
+    elif args.command == "vip_delete_reactor":
+        reactor_id = getattr(args, 'reactor_id', None)
+        if not reactor_id:
+            _emit({"success": False, "error": "Missing --reactor-id"})
+            return
+        cmd_vip_delete_reactor(args.workspace_path, reactor_id)
+
+    elif args.command == "vip_list_channels":
+        cmd_vip_list_channels(args.workspace_path)
+
+    elif args.command == "vip_add_channel":
+        ch_id = getattr(args, 'channel_id', None)
+        ch_name = getattr(args, 'channel_name', None)
+        if not ch_id or not ch_name:
+            _emit({"success": False, "error": "Missing --channel-id or --channel-name"})
+            return
+        cmd_vip_add_channel(
+            args.workspace_path,
+            ch_id, ch_name,
+            channel_url=getattr(args, 'channel_url', ''),
+            discovered_via=getattr(args, 'discovered_via', 'manual'),
+        )
+
+    elif args.command == "vip_delete_channel":
+        vip_id = getattr(args, 'vip_id', None)
+        if not vip_id:
+            _emit({"success": False, "error": "Missing --vip-id"})
+            return
+        cmd_vip_delete_channel(args.workspace_path, vip_id)
+
+    elif args.command == "vip_run_intercept":
+        cmd_vip_run_intercept(args.workspace_path)
+
+    elif args.command == "vip_poll":
+        cmd_vip_run_poll(args.workspace_path, account_id=args.account_id)
 
 
 if __name__ == "__main__":

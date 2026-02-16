@@ -128,6 +128,11 @@ class UploadWorker:
         if "visibility" not in metadata:
             metadata["visibility"] = "public"
 
+        # Inject content_type and video_path for thumbnail step
+        metadata["content_type"] = content.get("type", "")
+        metadata["video_path"] = content.get("file_path", "")
+        metadata["content_id"] = content_id
+
         # Update job status
         now = datetime.now(timezone.utc).isoformat()
         self.db.update_upload_job(job_id, status="running", started_at=now)

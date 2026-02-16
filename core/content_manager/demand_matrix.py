@@ -40,6 +40,7 @@ Return ONLY valid JSON array (no markdown, no code fences):
     "account_id": "<from system state>",
     "channel_name": "<channel name>",
     "mode": "longform|shorts",
+    "pillar": "drama|tech|finance|absurdity|general",
     "topic": "<specific topic/niche>",
     "keywords": ["keyword1", "keyword2", "keyword3"],
     "priority": "high|medium|low",
@@ -49,6 +50,11 @@ Return ONLY valid JSON array (no markdown, no code fences):
 
 Rules:
 - Generate 1-4 orders per channel (more for channels with empty schedules).
+- "pillar" determines recency strictness:
+  * drama: Very recent (72h) - news, beefs, drama.
+  * tech/finance: Recent (7 days) - gadget releases, market news.
+  * absurdity: Evergreen/Weird (14 days) - cringe, timeless weirdness.
+  * general: Standard (7 days).
 - Use account_id from the SYSTEM STATE below. Never guess IDs.
 - Keywords should be YouTube/TikTok search-friendly (2-4 words each, 3-5 keywords per order).
 - For shorts mode: keywords should target viral/trending content.
@@ -220,8 +226,21 @@ def execute_demand_matrix(
 
         try:
             if order_mode == "longform":
+                # Determine recency based on pillar
+                pillar = order.get("pillar", "general").lower()
+                # Import PILLAR_CONFIGS or define locally
+                # PILLAR_CONFIGS = {"drama": 72, "tech": 168, "finance": 168, "absurdity": 336}
+                max_age = 168 # default
+                if pillar == "drama": max_age = 72
+                elif pillar == "absurdity": max_age = 336
+                
                 result = asyncio.run(
-                    agent.run_longform(keywords, account_id=target_account)
+                    agent.run_longform(
+                        keywords, 
+                        account_id=target_account,
+                        pillar=pillar,
+                        max_age_hours=max_age 
+                    )
                 )
             elif order_mode == "shorts":
                 result = asyncio.run(
