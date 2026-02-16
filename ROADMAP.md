@@ -401,12 +401,101 @@ Based on your workflow:
 
 ---
 
-## Open Questions
+## The Bigger Vision: Fully Automated Online Brand
 
-1. **Shorts research:** Do we need it, or is browse-react enough?
-2. **Editing improvements:** How much is "good enough"?
-3. **TikTok/Instagram:** API or automation?
-4. **X/Reddit/Discord:** Which sources are worth the effort?
+**Your face everywhere. Guaranteed output.**
+
+| Platform | Count | Content |
+|----------|-------|---------|
+| YouTube | 20 channels | Longform + shorts |
+| TikTok | 20 accounts | Shorts |
+| Instagram | 20 accounts | Reels |
+| X (Twitter) | 1+ accounts | Tweets, retweets, commentary |
+
+**Daily output (on a bad day):**
+- 20+ longform videos
+- 100+ shorts
+- Cross-posted everywhere
+- X commentary to drive traffic
+
+**The circle is complete when:**
+1. Researcher finds content
+2. You react
+3. System edits, generates metadata, thumbnails
+4. Uploads to YouTube/TikTok/Instagram
+5. X account posts, retweets, comments
+6. Analytics feed back to researcher
+7. Strategist messages you: "This is trending, go react NOW"
+
+---
+
+## Decisions Made
+
+### 1. Shorts Research
+**Decision:** Browse-react workflow is sufficient. Solving shorts discovery is last priority.
+
+The Shorts Factory workflow (browse internet, mark reactions with hotkeys) works well. Shorts are hard to vet programmatically anyway.
+
+### 2. Longform Editing Improvements
+**Current problem:** Zooms feel robotic, not hand-edited.
+
+**Wanted:**
+- **Animated captions** at high-intensity webcam moments
+- **Better zoom flow** — more organic, less mechanical
+- Maybe: energy-matched zoom timing (faster during hype, slower during calm)
+
+**Low priority but desired:** Caption overlays would be high-impact for engagement.
+
+### 3. New Data Sources (X/Reddit/Discord)
+**Decision:** Not priority for now. Focus on refining what exists first.
+
+**Future vision:**
+- Monitor everything ("heartbeat for the internet")
+- Researcher + Strategist agents can proactively message on Telegram
+- Example: *"This drama is going crazy on X. 50K tweets in last hour. Let's make a reaction video to these tweets."*
+- You go react to a few tweets → becomes a short
+
+This requires:
+- X/Reddit/Discord monitoring infrastructure
+- Agent communication system
+- Proactive alerting
+
+### 4. TikTok/Instagram Cross-Posting
+**Decision:** Need to figure out — either Playwright automation or third-party API.
+
+### 5. X (Twitter) Automation
+**Decision:** This is part of the vision. Would complete the circle.
+
+**Wanted:**
+- Automated tweets
+- Retweets of relevant content
+- Automated commenting/replies
+- Cross-promote YouTube uploads
+- Drive traffic to channels
+
+**Challenge:** X has aggressive anti-bot. Options:
+- Official API (limited, expensive for write access)
+- Playwright automation (risky, could get banned)
+- Third-party scheduling tools (Buffer, Hootsuite APIs)
+
+---
+
+## Revised Priority Order
+
+Based on decisions:
+
+1. **Refine researcher** — Must work reliably first
+2. **Shared memory system** — Researcher + strategist learn from performance
+3. **Watched folder + auto-split** — Unblocks recording workflow
+4. **Metadata + thumbnails** — Reduces manual work
+5. **Analytics scraping** — Enables feedback loop
+6. **Playwright hardening (YouTube)** — Reliable uploads at scale
+7. **TikTok/Instagram cross-posting** — Figure out method, implement
+8. **Telegram bot + agent messaging** — Researcher can message you proactively
+9. **X automation** — Complete the brand presence
+10. **Longform editing polish** — Animated captions, organic zooms
+11. **Internet monitoring** — X/Reddit/Discord heartbeat
+12. **Shorts research** — If we ever solve it
 
 ---
 
