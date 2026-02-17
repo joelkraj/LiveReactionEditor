@@ -1475,7 +1475,7 @@ function ResearchView() {
     runResearchPillared, generateBriefs, buildResearchQueue, startResearchRecording,
     stopResearchRecording, accounts, researchQueueFile, researchQueueCount,
     researchSessionId, researchMarkerPath, researchRecording, deepSearchEnabled,
-    setDeepSearchEnabled, purgeCandidates, viralPredictions
+    setDeepSearchEnabled, purgeCandidates
   } = useContentManagerStore();
 
   const [modeFilter, setModeFilter] = useState("all");
@@ -1957,6 +1957,7 @@ function CandidateRow({ cand, expanded, onToggle }: { cand: ResearchCandidate; e
 
 function CandidateBriefPanel({ cand }: { cand: ResearchCandidate }) {
   const brief = cand.gemini_brief;
+  const { viralPredictions } = useContentManagerStore();
   const labelStyle: React.CSSProperties = { fontSize: "0.7rem", color: "var(--text-secondary, #888)", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "2px" };
   const valStyle: React.CSSProperties = { fontSize: "0.85rem", color: "var(--text-primary, #e0e0e0)" };
   const cardStyle: React.CSSProperties = { padding: "0.6rem", borderRadius: "6px", background: "var(--bg-color, #111)", border: "1px solid var(--border-color, #333)" };
