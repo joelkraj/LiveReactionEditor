@@ -17,6 +17,7 @@ export interface CMContent {
   transcript: string | null;
   classification: CMClassification | null;
   metadata: CMMetadata | null;
+  cross_post_results: string | null;  // JSON of cross-platform results
   account_id: string | null;
   scheduled_at: string | null;
   uploaded_at: string | null;
@@ -42,6 +43,13 @@ export interface CMMetadata {
   tags: string[];
   pinned_comment: string;
   category: string;
+  // Cross-platform posting
+  cross_post?: {
+    tiktok?: boolean;
+    tiktok_profile?: string;
+    instagram?: boolean;
+    instagram_profile?: string;
+  };
 }
 
 export interface CMScheduleRules {
@@ -176,6 +184,12 @@ export interface ResearchCandidate {
   reaction_potential: number | null;
   goldilocks_score: number | null;
   gemini_brief: Record<string, any> | null;
+  viral_prediction: {
+    score: number;
+    potential: string;
+    factors: string[];
+    recommendations: string[];
+  } | null;
   status: string;
   queue_position: number | null;
   target_account_id: string | null;
@@ -289,6 +303,7 @@ interface ContentManagerState {
   researchSessionId: string | null;
   researchQueueFile: string | null;
   researchQueueCount: number;
+  viralPredictions: Record<string, { score: number; potential: string; factors: string[]; recommendations: string[] }>;
 
   // Actions
   setSubView: (view: CMSubView) => void;
@@ -440,6 +455,7 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
   researchSessionId: null,
   researchQueueFile: null,
   researchQueueCount: 0,
+  viralPredictions: {},
 
   setSubView: (view) => set({ activeSubView: view }),
 
@@ -798,6 +814,21 @@ export const useContentManagerStore = create<ContentManagerState>((set, get) => 
           return c;
         });
         set({ researchCandidates: candidates });
+        
+        // Also load viral predictions
+        const predResult = await callCMApi(workspacePath, 'get_viral_predictions', {});
+        if (predResult.success && predResult.predictions) {
+          const predictions: Record<string, any> = {};
+          for (const p of predResult.predictions) {
+            predictions[p.candidate_id] = {
+              score: p.score,
+              potential: p.potential,
+              factors: p.factors || [],
+              recommendations: p.recommendations || []
+            };
+          }
+          set({ viralPredictions: predictions });
+        }
       }
     } catch { } finally {
       set({ researchLoading: false });

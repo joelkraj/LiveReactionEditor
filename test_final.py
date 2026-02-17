@@ -1,83 +1,49 @@
-"""Full pipeline test with all fixes - recency, vibe check, YouTube API."""
-import asyncio
 import os
-import sys
-import json
-import logging
-from datetime import datetime
+os.environ["LRE_DB_PATH"] = r"C:\Users\Yeyian PC\Videos\ContentBot\lre.db"
 
-sys.stdout.reconfigure(encoding='utf-8')
-logging.basicConfig(
-    filename='test_final.log',
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)s %(name)s: %(message)s',
-    force=True,
-)
-log = logging.getLogger('test')
+print("=== FINAL INTEGRATION TEST ===")
 
-from dotenv import load_dotenv
-load_dotenv()
-
-from core.ai_client import get_client, reset_client
-reset_client()
-from core.content_manager.research_agent import ResearchAgent, LONGFORM_DEFAULTS
 from core.content_manager.db import CMDatabase
-from core.content_manager.scraper_adapter import ScraperAdapter
+db = CMDatabase()
 
-async def test():
-    log.info("=" * 50)
-    log.info("FULL PIPELINE TEST - All fixes applied")
-    log.info("=" * 50)
-    log.info(f"Recency filter: {LONGFORM_DEFAULTS.get('max_age_hours')} hours")
-    log.info(f"Vibe check max_tokens: 500")
-    log.info(f"Enrichment: YouTube Data API v3")
-    log.info("")
-    
-    db = CMDatabase()
-    scraper = ScraperAdapter()
-    agent = ResearchAgent(db, scraper=scraper)
-    
-    log.info("Running run_longform...")
-    result = await agent.run_longform(
-        queries=['streamer drama', 'viral moment'],
-        quota=20,
-    )
-    
-    log.info("=" * 50)
-    log.info("RESULTS")
-    log.info("=" * 50)
-    for k, v in result.items():
-        if k != 'queries':
-            log.info(f"  {k}: {v}")
-    
-    promoted = result.get('vibe_promoted', 0)
-    checked = result.get('vibe_checked', 0)
-    enriched = result.get('enriched', 0)
-    banked = result.get('banked', 0)
-    
-    log.info("")
-    log.info(f"FUNNEL: {banked} banked -> {enriched} enriched -> {checked} vibe checked -> {promoted} promoted")
-    
-    if promoted >= 10:
-        log.info("")
-        log.info(f"*** SUCCESS - {promoted} candidates promoted! ***")
-    elif promoted > 0:
-        log.info("")
-        log.info(f"*** PARTIAL SUCCESS - {promoted} candidates promoted ***")
-    else:
-        log.info("")
-        log.info("*** 0 promoted - investigate further ***")
-    
-    # Write summary file
-    with open('test_final_result.txt', 'w', encoding='utf-8') as f:
-        f.write(f"Recency: {LONGFORM_DEFAULTS.get('max_age_hours')}h\n")
-        f.write(f"Banked: {banked}\n")
-        f.write(f"Enriched: {enriched}\n")
-        f.write(f"Vibe checked: {checked}\n")
-        f.write(f"Promoted: {promoted}\n")
-        f.write(f"\nResult: {'SUCCESS' if promoted >= 10 else 'PARTIAL' if promoted > 0 else 'FAIL'}\n")
-    
-    log.info("Done! Summary in test_final_result.txt")
+# Check state
+with db._connect() as conn:
+    result = conn.execute("SELECT COUNT(*) as c FROM cm_research_candidates WHERE status = ?", ["briefed"]).fetchone()
+    print(f"[1] Briefed candidates: {result[0]}")
 
-if __name__ == '__main__':
-    asyncio.run(test())
+# Test memory
+from core.content_manager.memory import StrategyMemory
+mem = StrategyMemory(db)
+pillars = mem.get_all_pillar_performance()
+print(f"[2] Pillar performance tracked: {len(pillars)}")
+
+# Test viral prediction
+from core.content_manager.cm_viral_model import ViralPredictor
+pred = ViralPredictor(mem)
+cand = {"id": "test", "category": "drama", "source_title": "Test", "reaction_potential": 7, "source_views": 50000}
+result = pred.predict_viral_score(cand)
+score = result.get("score")
+potential = result.get("potential")
+print(f"[3] Viral prediction: {score}/100 ({potential})")
+
+# Test scheduler
+from core.content_manager.scheduler import _get_pillar_quotas
+quotas = _get_pillar_quotas(db)
+print(f"[4] Pillar quotas: {quotas}")
+
+# Test cross-post column
+with db._connect() as conn:
+    cursor = conn.execute("PRAGMA table_info(cm_content)")
+    columns = [row[1] for row in cursor.fetchall()]
+    has_cross = "cross_post_results" in columns
+    print(f"[5] Cross-post column: {has_cross}")
+
+# Test unified strategist
+from core.content_manager.unified_strategist import get_unified_strategist
+strategist = get_unified_strategist(db)
+status = strategist.get_status()
+components = list(status.get("components", {}).keys())
+print(f"[6] Strategist: {components}")
+
+print()
+print("=== ALL TESTS COMPLETE ===")

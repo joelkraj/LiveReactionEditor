@@ -29,8 +29,53 @@ import re
 from .scraper_adapter import ScraperAdapter
 from .content_filter import ContentFilter
 from .db import CMDatabase
+from .memory import StrategyMemory
 
 log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Memory-Enhanced Scoring
+# ---------------------------------------------------------------------------
+
+def get_memory_bonus(db, pillar: str, topic: str = None) -> float:
+    """
+    Calculate a score bonus based on historical performance.
+    
+    Returns a float bonus (0.0 to 0.5) based on:
+    - Pillar historical performance
+    - Trend prediction confidence
+    - Optimal post time match
+    """
+    try:
+        memory = StrategyMemory(db)
+        bonus = 0.0
+        
+        # Pillar performance bonus
+        pillar_mem = memory.get_pillar_performance(pillar)
+        if pillar_mem and pillar_mem.get("avg_views"):
+            # More views = higher bonus (capped at 0.2)
+            views_bonus = min(pillar_mem["avg_views"] / 50000, 0.2)
+            bonus += views_bonus
+        
+        # Trend prediction bonus
+        if topic:
+            trend = memory.get_trend_prediction(topic)
+            if trend and trend.get("confidence"):
+                # Higher confidence = higher bonus (capped at 0.2)
+                trend_bonus = trend["confidence"] * 0.2
+                bonus += trend_bonus
+        
+        # Optimal post time bonus (always a small bonus for now)
+        optimal = memory.get_optimal_post_time(pillar)
+        if optimal:
+            bonus += 0.05  # Small bonus just for having data
+        
+        return min(bonus, 0.5)  # Cap at 0.5 (half a point)
+        
+    except Exception as e:
+        log.warning("Memory bonus calculation failed: %s", e)
+        return 0.0
 
 # ---------------------------------------------------------------------------
 # Content category blocklist — titles matching these are auto-rejected
@@ -92,8 +137,8 @@ FLAT_RESULTS_PER_QUERY = 500
 
 # Stage 3: AI Vibe Check thresholds
 VIBE_CHECK_BATCH = 400         # Max candidates to send to Gemini Pro
-VIBE_CHECK_PROMOTE = 7         # Score >= 7 → auto-promote to 'briefed'
-VIBE_CHECK_REJECT = 6          # Score < 6 → auto-delete (aggressive cull)
+VIBE_CHECK_PROMOTE = 6         # Score >= 6 → auto-promote to 'briefed'
+VIBE_CHECK_REJECT = 5          # Score < 5 → auto-delete (aggressive cull)
 VIBE_CHECK_MODEL = None  # Resolved lazily from centralized config (see _get_vibe_model)
 
 
@@ -614,6 +659,7 @@ class ResearchAgent:
                     likes=v.get("likes", 0),
                     comments=v.get("comments", 0),
                     trigger_score=trigger_result["trigger_score"],
+                    category=pillar,
                 )
                 banked_count += 1
 
@@ -1214,23 +1260,44 @@ No markdown, no explanation. Just the JSON."""
                     return None
             score = int(result.get("reaction_potential", 0))
 
+            # Add memory-based bonus for scoring
+            pillar = candidate.get("category", "drama")
+            topic = candidate.get("source_title", "")[:50]  # Use title as topic proxy
+            memory_bonus = get_memory_bonus(self.db, pillar, topic)
+            final_score = min(score + int(memory_bonus * 10), 10)  # Cap at 10
+            
+            if memory_bonus > 0:
+                log.info("Memory bonus applied: +%.1f (pillar: %s)", memory_bonus * 10, pillar)
+
             # Also update the gemini brief with the vibe check results
             cid = candidate.get("_db_id") or self._get_candidate_id(
                 candidate.get("source_url", "")
             )
-            if cid and score >= VIBE_CHECK_PROMOTE:
-                self.db.update_research_candidate(
-                    cid,
-                    reaction_potential=score,
-                    gemini_brief=result,
-                    status="briefed",
-                )
+            if cid:
+                # Auto-approve high-scoring candidates
+                if final_score >= 8:
+                    # Score 8+ = auto-approve (high confidence)
+                    self.db.update_research_candidate(
+                        cid,
+                        reaction_potential=final_score,
+                        gemini_brief=result,
+                        status="approved",
+                    )
+                    log.info("Auto-approved candidate: %s (score: %d)", title[:30], final_score)
+                elif final_score >= VIBE_CHECK_PROMOTE:
+                    # Score 6-7 = brief for review
+                    self.db.update_research_candidate(
+                        cid,
+                        reaction_potential=final_score,
+                        gemini_brief=result,
+                        status="briefed",
+                    )
 
             log.info(
-                "Vibe check: %s → %d/10 (%s)",
-                title[:50], score, result.get("controversy_type", "?")
+                "Vibe check: %s → %d/10 (%s) [base: %d + memory: %.1f]",
+                title[:50], final_score, result.get("controversy_type", "?"), score, memory_bonus * 10
             )
-            return score
+            return final_score
 
         except json.JSONDecodeError as e:
             log.warning("Failed to parse vibe check JSON: %s", e)

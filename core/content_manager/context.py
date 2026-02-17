@@ -206,7 +206,9 @@ def _build_channel_profile(
 
     # Recent uploads
     if account_video_analytics:
-        recent = sorted(account_video_analytics, key=lambda x: x.get("uploaded_at", ""), reverse=True)[:max_recent]
+        # Filter out None values and sort
+        valid_analytics = [x for x in account_video_analytics if x.get("uploaded_at")]
+        recent = sorted(valid_analytics, key=lambda x: x.get("uploaded_at", ""), reverse=True)[:max_recent]
         if recent:
             recent_parts = []
             for v in recent:
@@ -331,11 +333,13 @@ def _build_uploaded_content(
 
     for aid, items in by_account.items():
         channel_name = acct_names.get(aid, aid)
-        items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
+        # Filter out None values before sorting
+        valid_items = [x for x in items if x.get("uploaded_at")]
+        valid_items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
 
-        lines.append(f"\n-- {channel_name} ({len(items)} posted) --")
+        lines.append(f"\n-- {channel_name} ({len(valid_items)} posted) --")
 
-        for item in items[:max_per_channel]:
+        for item in valid_items[:max_per_channel]:
             cid = item["id"]
             fname = _short_name(item.get("file_name", "?"))
 

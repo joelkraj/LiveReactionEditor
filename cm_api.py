@@ -1990,5 +1990,114 @@ def main():
         cmd_vip_run_poll(args.workspace_path, account_id=args.account_id)
 
 
+# Web search functions for strategist
+def _do_search_web(db, workspace_path, params):
+    """Search the web for trends, competitors, topics."""
+    import urllib.request
+    import json
+    import os
+    
+    query = params.get("query", "")
+    count = params.get("count", 10)
+    
+    if not query:
+        return {"success": False, "error": "No query provided"}
+    
+    brave_key = os.environ.get("BRAVE_API_KEY")
+    
+    if brave_key:
+        url = f"https://api.search.brave.com/res/v1/web/search?q={urllib.parse.quote(query)}&count={count}"
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/json")
+        req.add_header("X-Subscription-Token", brave_key)
+        
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.loads(response.read().decode())
+                results = []
+                for item in data.get("web", {}).get("results", [])[:count]:
+                    results.append({
+                        "title": item.get("title", ""),
+                        "url": item.get("url", ""),
+                        "description": item.get("description", "")
+                    })
+                return {"success": True, "results": results, "query": query}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+    else:
+        return {
+            "success": True, 
+            "results": [],
+            "query": query,
+            "message": "No BRAVE_API_KEY set. Add one to enable web search."
+        }
+
+
+def _do_search_trends(db, workspace_path, params):
+    """Get trending topics."""
+    category = params.get("category", "trending")
+    
+    trend_queries = {
+        "trending": "what is trending today",
+        "technology": "tech news trending",
+        "entertainment": "entertainment news trending",
+        "gaming": "gaming news trending",
+        "viral": "viral videos today"
+    }
+    
+    query = trend_queries.get(category, trend_queries["trending"])
+    return _do_search_web(db, workspace_path, {"query": query, "count": 5})
+
+
+# -------------------------------------------------------------------
+# Viral Prediction
+# -------------------------------------------------------------------
+
+def cmd_get_viral_predictions(workspace_path: str, candidate_ids: list = None):
+    """Get viral predictions for research candidates."""
+    from core.content_manager.db import CMDatabase
+    from core.content_manager.cm_viral_model import ViralPredictor
+    from core.content_manager.memory import StrategyMemory
+    
+    db = CMDatabase()
+    memory = StrategyMemory(db)
+    predictor = ViralPredictor(memory)
+    
+    # Get candidates
+    if candidate_ids:
+        candidates = []
+        for cid in candidate_ids:
+            row = db.query("SELECT * FROM cm_research_candidates WHERE id = ?", [cid])
+            if row:
+                candidates.append(row[0])
+    else:
+        # Get all briefed candidates
+        candidates = db.list_research_candidates(status="briefed", limit=50)
+    
+    # Get predictions
+    predictions = []
+    for c in candidates:
+        # Build candidate dict
+        cand_dict = {
+            "id": c.get("id"),
+            "source_title": c.get("source_title", ""),
+            "category": c.get("category", "drama"),
+            "source_views": c.get("source_views", 0),
+            "reaction_potential": c.get("reaction_potential"),
+            "likes": c.get("likes", 0),
+            "comments": c.get("comments", 0),
+        }
+        
+        pred = predictor.predict_viral_score(cand_dict)
+        pred["candidate_id"] = c.get("id")
+        pred["source_title"] = c.get("source_title", "")
+        predictions.append(pred)
+    
+    # Sort by score
+    predictions.sort(key=lambda x: x["score"], reverse=True)
+    
+    return {"predictions": predictions, "count": len(predictions)}
+
+
 if __name__ == "__main__":
     main()

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS cm_content (
     transcript TEXT,
     classification TEXT,
     metadata TEXT,
+    cross_post_results TEXT,
     account_id TEXT,
     scheduled_at TEXT,
     uploaded_at TEXT,

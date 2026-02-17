@@ -192,6 +192,69 @@ async def scrape_video_analytics(
     return metrics
 
 
+async def auto_sync_analytics(
+    db,
+    workspace_path: str,
+    content_id: str,
+    youtube_video_id: str,
+) -> Dict[str, Any]:
+    """
+    Automatically sync analytics for a single video after upload.
+    
+    Called after successful upload to pull fresh analytics.
+    """
+    log.info(f"Auto-syncing analytics for content {content_id}")
+    
+    # Get video analytics
+    video_metrics = await scrape_video_analytics(
+        youtube_video_id=youtube_video_id,
+        workspace_path=workspace_path,
+    )
+    
+    if video_metrics:
+        # Update content with new analytics
+        db.update_content(
+            content_id,
+            views=video_metrics.get("views", 0),
+            likes=video_metrics.get("likes", 0),
+            comments=video_metrics.get("comments", 0),
+            watch_time=video_metrics.get("watch_time", 0),
+            ctr=video_metrics.get("ctr", 0),
+            scraped_at=datetime.now(timezone.utc).isoformat(),
+        )
+        
+        # Also update memory with learnings
+        from .memory import StrategyMemory
+        memory = StrategyMemory(db)
+        
+        # Get content info
+        content = db.get_content(content_id)
+        if content:
+            classification = {}
+            if content.get("classification"):
+                try:
+                    classification = json.loads(content["classification"])
+                except:
+                    pass
+            
+            pillar = classification.get("pillar", classification.get("topic", "drama"))
+            
+            memory.learn_from_upload(
+                pillar=pillar,
+                account_id=content.get("account_id", ""),
+                views=video_metrics.get("views", 0),
+                ctr=video_metrics.get("ctr", 0),
+                watch_time=video_metrics.get("watch_time", 0),
+                title=content.get("title", ""),
+                post_time=content.get("scheduled_at", ""),
+            )
+        
+        log.info(f"Auto-synced analytics for {content_id}: {video_metrics.get('views')} views")
+        return {"success": True, "metrics": video_metrics}
+    
+    return {"success": False, "error": "Failed to scrape analytics"}
+
+
 async def run_analytics_scrape(
     db,
     workspace_path: str,

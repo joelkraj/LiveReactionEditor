@@ -1475,7 +1475,7 @@ function ResearchView() {
     runResearchPillared, generateBriefs, buildResearchQueue, startResearchRecording,
     stopResearchRecording, accounts, researchQueueFile, researchQueueCount,
     researchSessionId, researchMarkerPath, researchRecording, deepSearchEnabled,
-    setDeepSearchEnabled, purgeCandidates
+    setDeepSearchEnabled, purgeCandidates, viralPredictions
   } = useContentManagerStore();
 
   const [modeFilter, setModeFilter] = useState("all");
@@ -2020,6 +2020,15 @@ function CandidateBriefPanel({ cand }: { cand: ResearchCandidate }) {
             <div><span style={{ color: "var(--text-secondary)" }}>Duration:</span> {durationMin}min</div>
             <div><span style={{ color: "var(--text-secondary)" }}>Views:</span> {cand.source_views.toLocaleString()}</div>
             <div><span style={{ color: "var(--text-secondary)" }}>AI Score:</span> <span style={{ color: (cand.reaction_potential ?? 0) >= 8 ? "#10b981" : "#f59e0b", fontWeight: 600 }}>{cand.reaction_potential != null ? `${cand.reaction_potential}/10` : "—"}</span></div>
+            {viralPredictions[cand.id] && (
+              <div>
+                <span style={{ color: "var(--text-secondary)" }}>Viral Score:</span> <span style={{ 
+                  color: viralPredictions[cand.id].potential === "viral" ? "#ef4444" : 
+                         viralPredictions[cand.id].potential === "high" ? "#f59e0b" : "#6b7280", 
+                  fontWeight: 600 
+                }}>{viralPredictions[cand.id].score}/100 ({viralPredictions[cand.id].potential})</span>
+              </div>
+            )}
             {cand.goldilocks_score != null && (
               <div><span style={{ color: "var(--text-secondary)" }}>Goldilocks:</span> {cand.goldilocks_score.toFixed(1)}</div>
             )}

@@ -166,6 +166,33 @@ class UploadWorker:
             self._emit("job_completed", job_id=job_id, video_url=video_url)
             log.info("Upload job %s completed: %s", job_id, video_url)
 
+            # ----------------------------------------
+            # Cross-Platform Posting (TikTok, Instagram)
+            # ----------------------------------------
+            cross_post_results = []
+            
+            # Check if content has cross-platform flags
+            cross_post = metadata.get("cross_post", {})
+            
+            if cross_post.get("tiktok"):
+                tiktok_result = await self._upload_to_tiktok(
+                    content, metadata, job_id
+                )
+                cross_post_results.append(("tiktok", tiktok_result))
+            
+            if cross_post.get("instagram"):
+                ig_result = await self._upload_to_instagram(
+                    content, metadata, job_id
+                )
+                cross_post_results.append(("instagram", ig_result))
+            
+            # Store cross-post results
+            if cross_post_results:
+                self.db.update_content(
+                    content_id,
+                    cross_post_results=json.dumps(cross_post_results),
+                )
+
             # Telegram: upload success
             if self._telegram:
                 try:
@@ -328,6 +355,114 @@ class UploadWorker:
 
             finally:
                 await context.close()
+
+    # ----------------------------------------
+    # Cross-Platform Upload Helpers
+    # ----------------------------------------
+
+    async def _upload_to_tiktok(
+        self,
+        content: Dict[str, Any],
+        metadata: Dict[str, Any],
+        job_id: str,
+    ) -> Dict[str, Any]:
+        """Upload to TikTok."""
+        try:
+            from playwright.async_api import async_playwright
+            from .adapters.tiktok import tiktok_upload
+            from .profiles import get_profile_dir
+
+            video_path = content.get("file_path")
+            if not video_path:
+                return {"success": False, "error": "No video file"}
+
+            # Get TikTok profile
+            tiktok_profile = metadata.get("cross_post", {}).get("tiktok_profile", "default")
+            profile_dir = get_profile_dir(self.workspace_path, f"tiktok_{tiktok_profile}")
+
+            async with async_playwright() as p:
+                context = await p.chromium.launch_persistent_context(
+                    user_data_dir=profile_dir,
+                    headless=False,
+                    viewport={"width": 1280, "height": 800},
+                )
+
+                try:
+                    page = context.pages[0] if context.pages else await context.new_page()
+
+                    result = await tiktok_upload(
+                        page=page,
+                        video_path=video_path,
+                        metadata={
+                            "caption": metadata.get("title", ""),
+                            "hashtags": metadata.get("tags", []),
+                            "visibility": metadata.get("visibility", "public"),
+                        },
+                        workspace_path=self.workspace_path,
+                        job_id=f"{job_id}_tiktok",
+                    )
+
+                    log.info("TikTok upload succeeded: %s", result)
+                    return {"success": True, "url": result}
+
+                finally:
+                    await context.close()
+
+        except Exception as e:
+            log.error("TikTok upload failed: %s", e)
+            return {"success": False, "error": str(e)}
+
+    async def _upload_to_instagram(
+        self,
+        content: Dict[str, Any],
+        metadata: Dict[str, Any],
+        job_id: str,
+    ) -> Dict[str, Any]:
+        """Upload to Instagram."""
+        try:
+            from playwright.async_api import async_playwright
+            from .adapters.instagram import instagram_upload
+            from .profiles import get_profile_dir
+
+            video_path = content.get("file_path")
+            if not video_path:
+                return {"success": False, "error": "No video file"}
+
+            # Get Instagram profile
+            ig_profile = metadata.get("cross_post", {}).get("instagram_profile", "default")
+            profile_dir = get_profile_dir(self.workspace_path, f"instagram_{ig_profile}")
+
+            async with async_playwright() as p:
+                context = await p.chromium.launch_persistent_context(
+                    user_data_dir=profile_dir,
+                    headless=False,
+                    viewport={"width": 1280, "height": 800},
+                )
+
+                try:
+                    page = context.pages[0] if context.pages else await context.new_page()
+
+                    result = await instagram_upload(
+                        page=page,
+                        video_path=video_path,
+                        metadata={
+                            "caption": metadata.get("title", ""),
+                            "hashtags": metadata.get("tags", []),
+                            "title": metadata.get("title", ""),
+                        },
+                        workspace_path=self.workspace_path,
+                        job_id=f"{job_id}_instagram",
+                    )
+
+                    log.info("Instagram upload succeeded: %s", result)
+                    return {"success": True, "url": result}
+
+                finally:
+                    await context.close()
+
+        except Exception as e:
+            log.error("Instagram upload failed: %s", e)
+            return {"success": False, "error": str(e)}
 
 
 class _NeedsInterventionError(Exception):

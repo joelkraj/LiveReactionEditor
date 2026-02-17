@@ -59,6 +59,8 @@ AVAILABLE ACTIONS — use ```action blocks to execute:
 - build_research_queue: {"action": "build_research_queue", "session_type": "research_longform|research_shorts", "limit": 100}
 - start_research_session: {"action": "start_research_session", "session_type": "research_longform|research_shorts", "marker_file_path": "<optional>", "video_file_path": "<optional>"}
 - stop_research_session: {"action": "stop_research_session", "session_id": "<id>", "status": "complete|failed|cancelled", "error_message": "<optional>"}
+- search_web: {"action": "search_web", "query": "search query", "count": 10} - Search the web for trends, competitors, topics. Use before recommending content ideas.
+- search_trends: {"action": "search_trends", "category": "trending|technology|entertainment|gaming"} - Get current trending topics.
 
 ACTION RULES:
 - ALWAYS use content_id and account_id from the SYSTEM STATE below. Never guess IDs.
@@ -189,6 +191,7 @@ def _get_action_map():
             _do_research_run, _do_research_approve, _do_research_reject,
             _do_research_queue, _do_research_build_queue,
             _do_research_session_start, _do_research_session_stop,
+            _do_search_web, _do_search_trends,
         )
         _ACTION_MAP = {
             "upload_now":          lambda db, wp, p: _do_upload_now(db, p["content_id"]),
@@ -210,6 +213,8 @@ def _get_action_map():
             "build_research_queue": lambda db, wp, p: _do_research_build_queue(db, wp, p.get("session_type", "research_longform"), p.get("limit", 100)),
             "start_research_session": lambda db, wp, p: _do_research_session_start(db, p.get("session_type", "research_longform"), p.get("marker_file_path", ""), p.get("video_file_path", "")),
             "stop_research_session": lambda db, wp, p: _do_research_session_stop(db, p["session_id"], p.get("status", "complete"), p.get("error_message", "")),
+            "search_web":          lambda db, wp, p: _do_search_web(db, wp, p),
+            "search_trends":       lambda db, wp, p: _do_search_trends(db, wp, p),
         }
     return _ACTION_MAP
 
@@ -459,3 +464,68 @@ def get_notifications(db, unread_only: bool = True) -> List[Dict[str, Any]]:
     if unread_only:
         return mem.get_unread_notifications()
     return mem.get_recent_notifications()
+
+
+# -------------------------------------------------------------------
+# Web Search Actions for Strategist
+# -------------------------------------------------------------------
+
+def _do_search_web(db, workspace_path, params):
+    """Search the web for trends, competitors, topics."""
+    import urllib.request
+    import json
+    import os
+    
+    query = params.get("query", "")
+    count = params.get("count", 10)
+    
+    if not query:
+        return {"success": False, "error": "No query provided"}
+    
+    # Use Brave Search API if available, otherwise use simple web search
+    brave_key = os.environ.get("BRAVE_API_KEY")
+    
+    if brave_key:
+        url = f"https://api.search.brave.com/res/v1/web/search?q={urllib.parse.quote(query)}&count={count}"
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/json")
+        req.add_header("X-Subscription-Token", brave_key)
+        
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.loads(response.read().decode())
+                results = []
+                for item in data.get("web", {}).get("results", [])[:count]:
+                    results.append({
+                        "title": item.get("title", ""),
+                        "url": item.get("url", ""),
+                        "description": item.get("description", "")
+                    })
+                return {"success": True, "results": results, "query": query}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+    else:
+        # Fallback: return a message suggesting to add API key
+        return {
+            "success": True, 
+            "results": [],
+            "query": query,
+            "message": "No BRAVE_API_KEY set. Add one to enable web search."
+        }
+
+
+def _do_search_trends(db, workspace_path, params):
+    """Get trending topics."""
+    category = params.get("category", "trending")
+    
+    # Map categories to search queries
+    trend_queries = {
+        "trending": "what is trending today",
+        "technology": "tech news trending",
+        "entertainment": "entertainment news trending",
+        "gaming": "gaming news trending",
+        "viral": "viral videos today"
+    }
+    
+    query = trend_queries.get(category, trend_queries["trending"])
+    return _do_search_web(db, workspace_path, {"query": query, "count": 5})

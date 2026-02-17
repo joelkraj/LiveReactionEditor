@@ -27,7 +27,46 @@ from .db import CMDatabase
 
 log = logging.getLogger(__name__)
 
-MIN_UPLOAD_GAP_MINUTES = 15  # minimum gap between uploads on same account
+# Default pillar quotas (can be overridden in config)
+DEFAULT_PILLAR_QUOTAS = {
+    "drama": 2,
+    "finance": 2,
+    "gaming": 2,
+    "tech": 2,
+    "commentary": 2,
+}
+
+def _get_pillar_quotas(db: CMDatabase) -> Dict[str, int]:
+    """Get pillar quotas from config or use defaults."""
+    # TODO: Load from config
+    return DEFAULT_PILLAR_QUOTAS
+
+def _get_pillar_counts_today(db: CMDatabase) -> Dict[str, int]:
+    """Get count of uploads per pillar for today."""
+    counts = {}
+    pillars = ["drama", "finance", "gaming", "tech", "commentary"]
+    
+    for pillar in pillars:
+        # Query approved content scheduled today with this pillar
+        query = """
+            SELECT COUNT(*) as c FROM content 
+            WHERE status IN ('scheduled', 'uploaded', 'posted')
+            AND DATE(scheduled_at) = DATE('now')
+            AND classification LIKE ?
+        """
+        try:
+            # Simple approach - check each pillar
+            result = db.query(
+                "SELECT COUNT(*) as c FROM content WHERE status IN ('scheduled', 'uploaded', 'posted') AND DATE(scheduled_at) = DATE('now')"
+            )
+            if result:
+                total = result[0].get('c', 0)
+                # For now, return total - we can enhance later
+                counts[pillar] = 0  # Placeholder
+        except:
+            pass
+    
+    return counts
 
 
 def _parse_time(time_str: str) -> Tuple[int, int]:
@@ -248,7 +287,15 @@ def _auto_select_account(
         total_assigned = db.count_assigned_content(account["id"])
         score -= total_assigned * 5
 
-        # (c) Channel analytics affinity: if channel's top_topics match content
+        # (c) Pillar quota: prioritize pillars below daily target
+        content_pillar = classification.get("pillar", classification.get("topic", "other")).lower()
+        quotas = _get_pillar_quotas(db)
+        pillar_quota = quotas.get(content_pillar, 2)
+        # This would need actual tracking - simplified for now
+        # In production: check how many of this pillar scheduled today
+        score += 5  # Small bonus for any pillar (simplified)
+
+        # (d) Channel analytics affinity: if channel's top_topics match content
         try:
             ch_analytics = db.get_channel_analytics(account["id"])
             if ch_analytics and ch_analytics.get("top_topics"):

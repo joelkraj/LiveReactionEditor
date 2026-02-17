@@ -71,9 +71,12 @@ log_file: null           # null = console only, or path to log file
 prompts_dir: prompts/v1
 
 # Research Pipeline
+# Targets as of Feb 16, 2026:
+# - 10 longform/day (2 per pillar × 5 pillars)
+# - 100+ shorts/day (from shorts factory + longform clips)
 research:
   longform:
-    daily_target: 20
+    daily_target: 10
     min_duration_seconds: 240
     max_duration_seconds: 720
     min_outlier_multiplier: 3.0
@@ -81,6 +84,7 @@ research:
     preview_mode: "external_browser"
   shorts:
     daily_target: 100
+    daily_max: 500  # Push for max
     min_views: 500000
     max_age_hours: 48
     skip_llm: true

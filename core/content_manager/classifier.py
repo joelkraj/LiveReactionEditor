@@ -39,6 +39,10 @@ CLASSIFICATION_PROMPT_SHORT = """You are a content classifier for a YouTube reac
 You are given VIDEO FRAMES and RAW AUDIO from a short-form reaction video.
 The audio is a mix of the creator's mic and the desktop audio they are reacting to.
 
+IMPORTANT: You are classifying WHAT THE CREATOR IS REACTING TO, not what they are doing.
+If someone is reacting to a funny/cringe video (even if it's a gaming meme), classify as "cringe" or "comedy", NOT "gaming".
+If someone is playing a game, that's "gaming". If they're reacting to someone else's content, use the topic of that content.
+
 Analyze EVERYTHING:
 - READ any on-screen text: Reddit posts, tweets, memes, headlines, captions, Discord messages
 - LISTEN to the creator's tone, energy, laughter, shock
@@ -64,6 +68,10 @@ CLASSIFICATION_PROMPT_LONGFORM = """You are a content classifier for a YouTube r
 
 You are given VIDEO FRAMES and a TRANSCRIPT from a long-form reaction video.
 The transcript is from the creator's microphone.
+
+IMPORTANT: You are classifying WHAT THE CREATOR IS REACTING TO, not what they are doing.
+If someone is reacting to a funny/cringe video (even if it's a gaming meme), classify as "cringe" or "comedy", NOT "gaming".
+If someone is playing a game, that's "gaming". If they're reacting to someone else's content, use the topic of that content.
 
 Analyze EVERYTHING:
 - READ any on-screen text visible in the frames: titles, comments, headlines
