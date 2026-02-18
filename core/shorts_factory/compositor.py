@@ -309,22 +309,70 @@ def _refine_with_motion(
     return (cx + mx, cy + my, mw, mh)
 
 
+def _identify_platform(gray_frame):
+    """Identify platform based on visual layout characteristics."""
+    import numpy as np
+    h, w = gray_frame.shape
+    
+    # Check left side for YouTube sidebar (dark, distinctive)
+    left_200 = gray_frame[:, :200]
+    left_dark_ratio = np.sum(left_200 < 60) / left_200.size
+    left_has_icons = np.std(left_200) > 25
+    
+    # Check for YouTube Studio analytics (Scorecard panel at ~250-600px)
+    mid_left = gray_frame[:, 250:650]
+    mid_left_dark = np.sum(mid_left < 50) / mid_left.size
+    mid_left_bright_spots = np.sum(mid_left > 200) / mid_left.size
+    
+    # Check center area for video content (bright, high variance)
+    center = gray_frame[:, 600:1200]
+    center_variance = np.std(center)
+    center_bright_ratio = np.sum(center > 100) / center.size
+    
+    # Platform detection logic
+    if left_dark_ratio > 0.7 and left_has_icons:
+        # YouTube-like sidebar detected
+        if mid_left_dark > 0.6 and mid_left_bright_spots > 0.05:
+            # Dark panel with bright text/numbers = Analytics
+            return "youtube_studio_analytics"
+        elif center_variance > 40 and center_bright_ratio > 0.3:
+            # High variance center = video playing
+            return "youtube_watch"
+    
+    # Check for TikTok (very dark sides, bright center video)
+    left_quarter = gray_frame[:, :w//4]
+    right_quarter = gray_frame[:, 3*w//4:]
+    sides_dark = (np.mean(left_quarter) < 40) and (np.mean(right_quarter) < 40)
+    center_bright = np.mean(center) > 80
+    
+    if sides_dark and center_bright and center_variance > 50:
+        return "tiktok"
+    
+    # Check for Twitter/X (distinctive layout)
+    col_400_800 = gray_frame[:, 400:800]
+    if np.std(col_400_800) > 35 and np.mean(col_400_800) > 70:
+        return "twitter_x"
+    
+    # Default to unknown
+    return "unknown"
+
+
 def _detect_desktop_content(
     video_path: str,
     sample_time: float,
 ) -> Tuple[int, int, int, int]:
     """
-    Pure video extraction from the desktop half of the recording.
-
-    Pipeline:
-      1. Extract 3 frames spaced 0.5s apart for motion analysis
-      2. Find portrait video container via multi-threshold connected components
-      3. Refine container using motion analysis (exclude static UI)
-      4. Strip remaining black bars from the content region
-      5. Return tight crop of just the video content
-
+    FIXED desktop crop detection with proper video player isolation.
+    
+    Strategy:
+    1. Platform detection (YouTube, TikTok, etc.)
+    2. Find peak brightness (center of video player)
+    3. Expand outward until sharp brightness drop (edge of video)
+    4. Trim very dark edges (Scorecard panel, action rail)
+    5. Add safety margin to ensure no UI leakage
+    6. Return crop that fills desktop section (1080x1248 output)
+    
     Returns (crop_w, crop_h, crop_x, crop_y) in full-frame coordinates.
-    Falls back to center crop if detection fails.
     """
     try:
         import cv2
@@ -332,64 +380,197 @@ def _detect_desktop_content(
     except ImportError:
         log.warning("OpenCV not available, using fallback desktop crop")
         return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                FALLBACK_SHORTS_CROP_X, FALLBACK_SHORTS_CROP_Y)
-
+                FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
+    
+    BROWSER_UI_MIN_Y = 100  # Skip browser UI
+    
     try:
-        # Step 1: Extract multiple frames for motion analysis
-        frames = _extract_desktop_frames(video_path, sample_time, count=3, spacing=0.5)
-        if not frames:
-            log.warning("Failed to extract desktop frames, using fallback")
+        # Extract frame
+        _, gray = _extract_desktop_frame(video_path, sample_time)
+        if gray is None:
+            log.warning("Frame extraction failed, using fallback")
             return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                    FALLBACK_SHORTS_CROP_X, FALLBACK_SHORTS_CROP_Y)
-
-        # Use the middle frame for container detection
-        _, gray_mid = frames[len(frames) // 2]
-
-        # Step 2: Find portrait container via multi-threshold
-        container = None
-        used_thresh = None
-        for thresh in [100, 80, 60, 40]:
-            region = _find_portrait_component(gray_mid, thresh)
-            if region is not None:
-                container = region
-                used_thresh = thresh
+                    FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
+        
+        h, w = gray.shape
+        log.info("Desktop frame: %dx%d", w, h)
+        
+        # Platform detection
+        platform = _identify_platform(gray)
+        log.info("Platform: %s", platform)
+        
+        # Skip browser UI (top 100px minimum)
+        safe_gray = gray[BROWSER_UI_MIN_Y:, :]
+        safe_h = safe_gray.shape[0]
+        
+        # Find bright columns (video player)
+        col_brightness = np.mean(safe_gray, axis=0)
+        
+        # Step 1: Find the peak brightness location (center of video)
+        peak_idx = np.argmax(col_brightness)
+        peak_brightness = col_brightness[peak_idx]
+        
+        log.debug("Peak brightness: %.1f @ x=%d", peak_brightness, peak_idx)
+        
+        # Step 2: Expand left from peak until sharp drop or very dark region
+        MIN_BRIGHTNESS = 35  # UI panels are typically <40
+        SHARP_DROP_THRESHOLD = 50  # Drop of 50+ brightness = edge
+        
+        video_left = peak_idx
+        prev_avg = peak_brightness
+        
+        for i in range(peak_idx - 1, max(0, peak_idx - 400), -1):
+            current_val = col_brightness[i]
+            
+            if current_val < MIN_BRIGHTNESS:
+                video_left = i + 1
                 break
-
-        if container is None:
-            log.warning("No portrait container found at any threshold, using fallback")
-            return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                    FALLBACK_SHORTS_CROP_X, FALLBACK_SHORTS_CROP_Y)
-
-        cw, ch, cx, cy = container
-        log.info("Container detected (thresh=%d): %dx%d @ (%d,%d)", used_thresh, cw, ch, cx, cy)
-
-        # Step 3: Refine with motion analysis (remove static UI)
-        rx, ry, rw, rh = _refine_with_motion(frames, cx, cy, cw, ch)
-        log.info("After motion refinement: %dx%d @ (%d,%d)", rw, rh, rx, ry)
-
-        # Step 4: Strip black bars from the refined region
-        roi_gray = gray_mid[ry:ry + rh, rx:rx + rw]
-        bx, by, bw, bh = _strip_black_bars(roi_gray)
-
-        # Compute final coords in desktop-half space
-        final_x = rx + bx
-        final_y = ry + by
-        final_w = bw
-        final_h = bh
-
-        log.info("After black bar strip: %dx%d @ (%d,%d)", final_w, final_h, final_x, final_y)
-
+            
+            window_size = 10
+            if i >= window_size:
+                current_avg = np.mean(col_brightness[i:i+window_size])
+                if (prev_avg - current_avg) > SHARP_DROP_THRESHOLD:
+                    video_left = i + window_size
+                    break
+                prev_avg = current_avg
+            
+            video_left = i
+        
+        # Step 3: Expand right from peak
+        video_right = peak_idx
+        prev_avg = peak_brightness
+        
+        for i in range(peak_idx + 1, min(w, peak_idx + 400)):
+            current_val = col_brightness[i]
+            
+            if current_val < MIN_BRIGHTNESS:
+                video_right = i - 1
+                break
+            
+            window_size = 10
+            if i + window_size < w:
+                current_avg = np.mean(col_brightness[i:i+window_size])
+                if (prev_avg - current_avg) > SHARP_DROP_THRESHOLD:
+                    video_right = i - 1
+                    break
+                prev_avg = current_avg
+            
+            video_right = i
+        
+        video_width = video_right - video_left + 1
+        video_center = (video_left + video_right) // 2
+        
+        log.debug("Expanded video region: x=%d to %d (w=%d)", video_left, video_right, video_width)
+        
+        # Step 4: Sanity check - video should be 250-700px wide (portrait videos)
+        if video_width < 250:
+            log.debug("Detected width %d too narrow, expanding to 350px", video_width)
+            target_width = 350
+            video_left = max(0, peak_idx - target_width // 2)
+            video_right = min(w - 1, video_left + target_width - 1)
+            video_width = video_right - video_left + 1
+            video_center = (video_left + video_right) // 2
+        elif video_width > 700:
+            log.warning("Detected width %d too wide, using fallback 450px", video_width)
+            video_width = 450
+            video_left = peak_idx - 225
+            video_right = peak_idx + 225
+            video_center = peak_idx
+        
+        # Step 5: Trim very dark edges (Scorecard panel, action rail)
+        if video_width > 250:
+            region_brightness = col_brightness[video_left:video_right+1]
+            
+            # Trim from left: Scorecard is typically 20-40 brightness
+            LEFT_EDGE_THRESHOLD = 45
+            left_trim = 0
+            for i in range(min(120, video_width // 3)):
+                if region_brightness[i] < LEFT_EDGE_THRESHOLD:
+                    left_trim = i + 1
+                else:
+                    break
+            
+            # Trim from right: action rail is also dark
+            RIGHT_EDGE_THRESHOLD = 45
+            right_trim = 0
+            for i in range(min(80, video_width // 3)):
+                if region_brightness[-(i+1)] < RIGHT_EDGE_THRESHOLD:
+                    right_trim = i + 1
+                else:
+                    break
+            
+            if left_trim > 0 or right_trim > 0:
+                log.debug("Dark edge trim: left=%dpx, right=%dpx", left_trim, right_trim)
+                video_left += left_trim
+                video_width -= (left_trim + right_trim)
+                video_right = video_left + video_width - 1
+                video_center = (video_left + video_right) // 2
+            
+            # Add safety margin on left to ensure NO Scorecard pixels
+            LEFT_SAFETY_MARGIN = 10
+            if video_width > 200:
+                video_left += LEFT_SAFETY_MARGIN
+                video_width -= LEFT_SAFETY_MARGIN
+                log.debug("Safety margin: +%dpx from left → x=%d (w=%d)", 
+                         LEFT_SAFETY_MARGIN, video_left, video_width)
+        
+        # Step 6: Platform-specific padding
+        if platform == "youtube_studio_analytics":
+            crop_w = min(video_width + 60, 550)
+        elif platform in ("youtube_watch", "youtube"):
+            crop_w = min(video_width + 80, 600)
+        elif platform == "tiktok":
+            crop_w = min(video_width + 50, 600)
+        else:
+            crop_w = min(video_width + 80, 650)
+        
+        # Compute crop
+        crop_x = video_center - crop_w // 2
+        crop_y = BROWSER_UI_MIN_Y
+        crop_h = safe_h
+        
+        crop_x = max(0, min(crop_x, w - crop_w))
+        
+        # Row brightness refinement (trim dark top/bottom)
+        crop_region = gray[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w]
+        row_brightness = np.mean(crop_region, axis=1)
+        
+        BRIGHT_ROW_THRESH = 60
+        bright_rows = row_brightness > BRIGHT_ROW_THRESH
+        if np.any(bright_rows):
+            first_bright_row = np.argmax(bright_rows)
+            last_bright_row = len(bright_rows) - np.argmax(bright_rows[::-1]) - 1
+            
+            crop_y += first_bright_row
+            crop_h = last_bright_row - first_bright_row + 1
+        
+        # Aspect ratio enforcement (1080/1248 = 0.865)
+        target_aspect = 1080 / 1248
+        current_aspect = crop_w / crop_h
+        
+        if current_aspect > target_aspect:
+            new_w = int(crop_h * target_aspect)
+            crop_x += (crop_w - new_w) // 2
+            crop_w = new_w
+        
+        # Final clamp
+        crop_x = max(0, min(crop_x, w - crop_w))
+        crop_y = max(0, min(crop_y, h - crop_h))
+        crop_w = min(crop_w, w - crop_x)
+        crop_h = min(crop_h, h - crop_y)
+        
         # Translate to full-frame coordinates
-        full_x = final_x + SRC_DESKTOP_X
-        full_y = final_y
-
-        log.info("Final desktop crop: %dx%d @ full-frame (%d,%d)", final_w, final_h, full_x, full_y)
-        return (final_w, final_h, full_x, full_y)
-
+        full_x = crop_x + SRC_DESKTOP_X
+        
+        log.info("FINAL DESKTOP CROP: %dx%d @ full-frame (%d,%d)", 
+                 crop_w, crop_h, full_x, crop_y)
+        
+        return (crop_w, crop_h, full_x, crop_y)
+        
     except Exception as e:
-        log.warning("Desktop content detection failed: %s, using fallback", e)
+        log.warning("Desktop detection failed: %s, using fallback", e, exc_info=True)
         return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                FALLBACK_SHORTS_CROP_X, FALLBACK_SHORTS_CROP_Y)
+                FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
 
 
 # ---------------------------------------------------------------------------
