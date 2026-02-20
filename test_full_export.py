@@ -12,7 +12,7 @@ from core.shorts_factory.factory_api import cmd_analyze_session, cmd_export_clip
 from core.shorts_factory.session_db import SFDatabase
 
 WORKSPACE = r"C:\Users\Yeyian PC\Videos\ContentBot"
-VIDEO = r"C:\Users\Yeyian PC\Videos\ContentBot\shorts_factory\inbox\17.mp4"
+VIDEO = r"C:\Users\Yeyian PC\Videos\ContentBot\shorts_factory\inbox\feb18_3.mp4"
 
 print("=" * 60)
 print("Testing full shorts factory pipeline")
@@ -62,7 +62,8 @@ cmd_export_clips(
     enable_face_zoom=True,
     caption_font_size=80,
     caption_font_name="Komika Axis",
-    whisper_model_size="base"
+    whisper_model_size="base",
+    auto_detect_player=True
 )
 
 print("\n" + "=" * 60)
