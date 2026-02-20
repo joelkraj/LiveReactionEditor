@@ -144,6 +144,59 @@ def cmd_analyze_session(
         _emit("sf_error", {"session_id": session_id, "error": str(e)})
 
 
+
+def cmd_refine_session(workspace_path: str, session_id: str):
+    """
+    Run Vision LLM pass on the session's clips to detect optimal crop regions.
+    """
+    from core.video.shorts_vision import run_vision_pass, apply_vision_results
+    db = _get_db(workspace_path)
+    session = db.get_session(session_id)
+    if not session:
+        _emit("sf_error", {"error": f"Session {session_id} not found"})
+        return
+    clips = db.get_clips(session_id)
+    if not clips:
+        _emit("sf_error", {"error": "No clips found for session"})
+        return
+    video_path = session["file_path"]
+    if not Path(video_path).is_file():
+         # Try processed path
+        processed = Path(workspace_path) / "shorts_factory" / "processed" / Path(video_path).name
+        if processed.is_file():
+            video_path = str(processed)
+        else:
+            _emit("sf_error", {"error": f"Video not found: {video_path}"})
+            return
+    _emit("sf_status", {"stage": "refining", "clip_count": len(clips)})
+    
+    # Run vision pass
+    try:
+        # We assume standard 1080p source or 4k (3840x1080) source. 
+        # Vision pass handles frame extraction.
+        # Format clips for vision pass (needs 'segments' or clip_start/end)
+        # Our clips dict has clip_start/clip_end.
+        vision_results = run_vision_pass(video_path, clips)
+        
+        if vision_results:
+            enriched_clips = apply_vision_results(clips, vision_results)
+            
+            # Update DB
+            count = 0
+            for clip in enriched_clips:
+                if "desktop_crop" in clip:
+                    db.update_clip(clip["id"], desktop_crop=clip["desktop_crop"])
+                    count += 1
+            
+            _emit("sf_refined", {"updated_clips": count})
+            log.info("Refined %d clips with vision data", count)
+        else:
+            _emit("sf_error", {"error": "Vision pass returned no results"})
+    except Exception as e:
+        log.exception("Refinement failed")
+        _emit("sf_error", {"error": str(e)})
+
+
 def cmd_export_clips(
     workspace_path: str,
     session_id: str,
@@ -173,6 +226,19 @@ def cmd_export_clips(
         return
 
     video_path = session["file_path"]
+    if not Path(video_path).is_file():
+        processed_candidate = (Path(workspace_path) / "shorts_factory" /
+                               "processed" / Path(video_path).name)
+        if processed_candidate.is_file():
+            video_path = str(processed_candidate)
+            db.update_session(session_id, file_path=video_path)
+            log.info("Using processed source for export: %s", video_path)
+        else:
+            _emit("sf_error", {
+                "error": f"Source video not found for session {session_id}: {video_path}"
+            })
+            return
+
     output_dir = os.path.join(workspace_path, "shorts_factory", "exported")
 
     _emit("sf_export_start", {
@@ -258,6 +324,11 @@ def main():
     p_analyze.add_argument("--mic-track", type=int, default=0)
     p_analyze.add_argument("--desktop-track", type=int, default=1)
 
+    # refine_session
+    p_refine = sub.add_parser("refine_session")
+    p_refine.add_argument("--workspace", required=True)
+    p_refine.add_argument("--session-id", required=True)
+
     # export_clips
     p_export = sub.add_parser("export_clips")
     p_export.add_argument("--workspace", required=True)
@@ -291,6 +362,8 @@ def main():
 
     if args.command == "analyze_session":
         cmd_analyze_session(args.workspace, args.video, args.mic_track, args.desktop_track)
+    elif args.command == "refine_session":
+        cmd_refine_session(args.workspace, args.session_id)
     elif args.command == "export_clips":
         ids = [s.strip() for s in args.clip_ids.split(",") if s.strip()]
         cmd_export_clips(

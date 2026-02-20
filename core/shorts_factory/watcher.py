@@ -28,42 +28,53 @@ def find_marker_by_time(video_path: str) -> Optional[str]:
     Find a marker file for a video.
 
     Priority:
-      1. Exact name match: {video_stem}_markers.json (used by research auto-slicer)
-      2. Time proximity: closest *_markers.json within MARKER_TIME_WINDOW seconds
+      1. Exact name match: {video_stem}_markers.json  (always wins if present)
+      2. Time-proximity: any *_markers.json in the same directory whose mtime
+         is within MARKER_TIME_WINDOW seconds of the video's mtime — but ONLY
+         if exactly one candidate exists. If multiple markers are close in time,
+         we refuse to guess and return None to avoid wrong pairings.
     """
     video_dir = Path(video_path).parent
     video_stem = Path(video_path).stem
 
-    # 1. Exact name match (research auto-slicer generates these)
+    # 1. Exact name match
     exact_match = video_dir / f"{video_stem}_markers.json"
     if exact_match.is_file():
-        log.info("Matched %s -> %s (exact name match)",
-                 Path(video_path).name, exact_match.name)
+        log.info("Matched %s -> %s (exact name)", Path(video_path).name, exact_match.name)
         return str(exact_match)
 
-    # 2. Fall back to time-proximity matching
-    video_mtime = os.path.getmtime(video_path)
-
-    candidates = []
-    for marker_file in video_dir.glob("*_markers.json"):
-        try:
-            marker_mtime = marker_file.stat().st_mtime
-        except OSError:
-            continue
-        time_diff = abs(video_mtime - marker_mtime)
-        if time_diff <= MARKER_TIME_WINDOW:
-            candidates.append((time_diff, marker_file))
-
-    if not candidates:
-        log.warning("No marker file within %ds of %s", MARKER_TIME_WINDOW,
-                    Path(video_path).name)
+    # 2. Time-proximity fallback
+    try:
+        video_mtime = os.path.getmtime(video_path)
+    except OSError:
         return None
 
-    candidates.sort(key=lambda x: x[0])
-    best_diff, best_file = candidates[0]
-    log.info("Matched %s -> %s (%.0fs apart)",
-             Path(video_path).name, best_file.name, best_diff)
-    return str(best_file)
+    candidates = []
+    for f in video_dir.iterdir():
+        if f.suffix.lower() == ".json" and f.name.endswith("_markers.json"):
+            try:
+                delta = abs(f.stat().st_mtime - video_mtime)
+                if delta <= MARKER_TIME_WINDOW:
+                    candidates.append((delta, f))
+            except OSError:
+                continue
+
+    if len(candidates) == 1:
+        _, marker = candidates[0]
+        log.info("Matched %s -> %s (time-proximity, %.0fs delta)",
+                 Path(video_path).name, marker.name, candidates[0][0])
+        return str(marker)
+
+    if len(candidates) > 1:
+        log.warning(
+            "Ambiguous marker match for %s — %d candidates within %ds, skipping proximity match: %s",
+            Path(video_path).name, len(candidates), MARKER_TIME_WINDOW,
+            [f.name for _, f in candidates],
+        )
+        return None
+
+    log.warning("No marker file found for %s", Path(video_path).name)
+    return None
 
 
 class _SFInboxHandler(FileSystemEventHandler):

@@ -10,6 +10,7 @@ const SUB_VIEWS: { id: CMSubView; label: string; icon: string }[] = [
   { id: "upload_queue", label: "Upload Queue", icon: "📤" },
   { id: "analytics", label: "Analytics", icon: "📊" },
   { id: "accounts", label: "Accounts", icon: "📺" },
+  { id: "cross_post_profiles", label: "Cross-Post", icon: "🔄" },
   { id: "research", label: "Research", icon: "🔬" },
   { id: "swipe_file", label: "Swipe File", icon: "📱" },
   { id: "vip_management", label: "VIP Channels", icon: "👑" },
@@ -87,6 +88,7 @@ export default function ContentManagerView() {
         {store.activeSubView === "upload_queue" && <UploadQueueView />}
         {store.activeSubView === "analytics" && <AnalyticsView />}
         {store.activeSubView === "accounts" && <AccountsView />}
+        {store.activeSubView === "cross_post_profiles" && <CrossPostProfilesView />}
         {store.activeSubView === "strategist" && <StrategistView />}
         {store.activeSubView === "research" && <ResearchView />}
         {store.activeSubView === "swipe_file" && <SwipeFileView />}
@@ -2065,6 +2067,228 @@ function getEmbedUrl(sourceUrl: string): string | null {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Cross-Post Profiles View
+// ---------------------------------------------------------------------------
+
+// Types for cross-post profiles
+interface CrossPostProfile {
+  id: string;
+  platform: "tiktok" | "instagram";
+  name: string;
+  status: "configured" | "not_configured";
+}
+
+function CrossPostProfilesView() {
+  const [tiktokProfiles, setTikTokProfiles] = useState<CrossPostProfile[]>([]);
+  const [instagramProfiles, setInstagramProfiles] = useState<CrossPostProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [newProfileName, setNewProfileName] = useState("");
+  const [addingPlatform, setAddingPlatform] = useState<"tiktok" | "instagram" | null>(null);
+
+  useEffect(() => {
+    loadProfiles();
+  }, []);
+
+  const loadProfiles = async () => {
+    setLoading(true);
+    // For now, load from localStorage - in future would call backend API
+    const saved = localStorage.getItem("cross_post_profiles");
+    if (saved) {
+      try {
+        const all = JSON.parse(saved);
+        setTikTokProfiles(all.filter((p: CrossPostProfile) => p.platform === "tiktok"));
+        setInstagramProfiles(all.filter((p: CrossPostProfile) => p.platform === "instagram"));
+      } catch (e) {
+        console.error("Failed to parse profiles", e);
+      }
+    }
+    setLoading(false);
+  };
+
+  const saveProfiles = (tiktok: CrossPostProfile[], instagram: CrossPostProfile[]) => {
+    const all = [...tiktok, ...instagram];
+    localStorage.setItem("cross_post_profiles", JSON.stringify(all));
+    setTikTokProfiles(tiktok);
+    setInstagramProfiles(instagram);
+  };
+
+  const handleAddProfile = async (platform: "tiktok" | "instagram") => {
+    if (!newProfileName.trim()) return;
+    
+    const newProfile: CrossPostProfile = {
+      id: `${platform}_${Date.now()}`,
+      platform,
+      name: newProfileName.trim(),
+      status: "not_configured",
+    };
+
+    if (platform === "tiktok") {
+      saveProfiles([...tiktokProfiles, newProfile], instagramProfiles);
+    } else {
+      saveProfiles(tiktokProfiles, [...instagramProfiles, newProfile]);
+    }
+
+    // Open browser for login
+    const urls: Record<string, string> = {
+      tiktok: "https://www.tiktok.com/login",
+      instagram: "https://www.instagram.com/accounts/login/"
+    };
+    try {
+      const { openUrl } = await import('@tauri-apps/plugin-opener');
+      await openUrl(urls[platform]);
+    } catch (e) {
+      console.error("Failed to open URL:", e);
+      window.open(urls[platform], "_blank");
+    }
+    
+    setNewProfileName("");
+    setAddingPlatform(null);
+  };
+
+  const handleDeleteProfile = (platform: "tiktok" | "instagram", id: string) => {
+    if (platform === "tiktok") {
+      saveProfiles(tiktokProfiles.filter(p => p.id !== id), instagramProfiles);
+    } else {
+      saveProfiles(tiktokProfiles, instagramProfiles.filter(p => p.id !== id));
+    }
+  };
+
+  const handleLoginProfile = async (platform: "tiktok" | "instagram", _name: string) => {
+    const urls: Record<string, string> = {
+      tiktok: "https://www.tiktok.com/login",
+      instagram: "https://www.instagram.com/accounts/login/"
+    };
+    // Use Tauri opener to open external URL
+    try {
+      const { openUrl } = await import('@tauri-apps/plugin-opener');
+      await openUrl(urls[platform]);
+    } catch (e) {
+      console.error("Failed to open URL:", e);
+      window.open(urls[platform], "_blank");
+    }
+  };
+
+  const renderProfileList = (platform: "tiktok" | "instagram", profiles: CrossPostProfile[], color: string) => (
+    <div className="card" style={{ padding: "1rem", borderRadius: "8px", marginBottom: "1rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem" }}>
+        <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: "0.5rem" }}>
+          {platform === "tiktok" ? "🎵" : "📸"} {platform === "tiktok" ? "TikTok" : "Instagram"} Profiles
+        </h3>
+        <button
+          onClick={() => setAddingPlatform(platform)}
+          style={{
+            padding: "0.4rem 0.8rem",
+            background: color,
+            color: "#fff",
+            border: "none",
+            borderRadius: "6px",
+            cursor: "pointer",
+            fontSize: "0.85rem",
+          }}
+        >
+          ➕ Add
+        </button>
+      </div>
+
+      {/* Add new profile input */}
+      {addingPlatform === platform && (
+        <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem", padding: "0.75rem", background: "var(--bg-secondary, #2a2a3a)", borderRadius: "6px" }}>
+          <input
+            type="text"
+            value={newProfileName}
+            onChange={(e) => setNewProfileName(e.target.value)}
+            placeholder="Profile name (e.g., main, backup)"
+            style={{ ...inputStyle, flex: 1 }}
+            onKeyDown={(e) => e.key === "Enter" && handleAddProfile(platform)}
+            autoFocus
+          />
+          <button
+            onClick={() => handleAddProfile(platform)}
+            style={{ padding: "0.5rem 1rem", background: "#10b981", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer" }}
+          >
+            Add
+          </button>
+          <button
+            onClick={() => { setAddingPlatform(null); setNewProfileName(""); }}
+            style={{ padding: "0.5rem 1rem", background: "#6b7280", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer" }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Profile list */}
+      {profiles.length === 0 ? (
+        <div style={{ color: "var(--text-secondary, #aaa)", fontSize: "0.9rem", textAlign: "center", padding: "1rem" }}>
+          No {platform} profiles yet. Click "Add" to create one.
+        </div>
+      ) : (
+        profiles.map((profile) => (
+          <div key={profile.id} style={{ 
+            display: "flex", 
+            justifyContent: "space-between", 
+            alignItems: "center",
+            padding: "0.75rem", 
+            background: "var(--bg-secondary, #2a2a3a)", 
+            borderRadius: "6px",
+            marginBottom: "0.5rem"
+          }}>
+            <div>
+              <div style={{ fontWeight: 600 }}>{profile.name}</div>
+              <div style={{ fontSize: "0.8rem", color: profile.status === "configured" ? "#10b981" : "#f59e0b" }}>
+                {profile.status === "configured" ? "✅ Logged in" : "⚠️ Not logged in"}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button
+                onClick={() => handleLoginProfile(platform, profile.name)}
+                style={{ padding: "0.4rem 0.8rem", background: color, color: "#fff", border: "none", borderRadius: "4px", cursor: "pointer", fontSize: "0.8rem" }}
+              >
+                {profile.status === "configured" ? "🔄 Re-auth" : "🔐 Login"}
+              </button>
+              <button
+                onClick={() => handleDeleteProfile(platform, profile.id)}
+                style={{ padding: "0.4rem 0.8rem", background: "#ef4444", color: "#fff", border: "none", borderRadius: "4px", cursor: "pointer", fontSize: "0.8rem" }}
+              >
+                🗑️
+              </button>
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  if (loading) {
+    return <div style={{ padding: "2rem", textAlign: "center" }}>Loading...</div>;
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+      <div className="card" style={{ padding: "1rem" }}>
+        <h3 style={{ margin: "0 0 0.5rem 0" }}>🔄 Cross-Post Profiles</h3>
+        <p style={{ color: "var(--text-secondary, #aaa)", fontSize: "0.9rem", marginBottom: "0" }}>
+          Add multiple TikTok and Instagram accounts. Each profile gets its own browser session for uploading.
+        </p>
+      </div>
+
+      {renderProfileList("tiktok", tiktokProfiles, "#fe2c55")}
+      {renderProfileList("instagram", instagramProfiles, "#E4405F")}
+
+      <div style={{ marginTop: "1rem", padding: "0.75rem", background: "#3b82f622", borderRadius: "6px", fontSize: "0.85rem" }}>
+        <strong>How it works:</strong>
+        <ol style={{ margin: "0.5rem 0 0 1rem", padding: 0, color: "var(--text-secondary, #aaa)" }}>
+          <li>Click "Add" to create a new profile (e.g., "main", "backup")</li>
+          <li>Click "Login" to open the browser and log in to that account</li>
+          <li>Stay logged in - the browser profile saves automatically</li>
+          <li>When uploading, select which profile to use for cross-posting</li>
+        </ol>
+      </div>
+    </div>
+  );
+}
+
 function SwipeFileView() {
   const {
     researchCandidates, researchLoading,
@@ -2667,3 +2891,4 @@ function VipManagementView() {
     </div>
   );
 }
+

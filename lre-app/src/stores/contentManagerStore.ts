@@ -254,7 +254,7 @@ export interface BlacklistEntry {
 }
 
 // Sub-view within the Content Manager tab
-export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'strategist' | 'research' | 'swipe_file' | 'vip_management';
+export type CMSubView = 'operations' | 'inventory' | 'schedule' | 'upload_queue' | 'analytics' | 'accounts' | 'cross_post_profiles' | 'strategist' | 'research' | 'swipe_file' | 'vip_management';
 
 // ---------------------------------------------------------------------------
 // Store

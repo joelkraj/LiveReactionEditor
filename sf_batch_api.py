@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 import sys
+from datetime import datetime
 from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -89,12 +90,25 @@ def _run_batch_loop(workspace_path: str):
     from core.shorts_factory.runner import SFBatchRunner
     from core.workspace import ensure_workspace
 
+    # DEBUG LOGGING
+    debug_log_path = os.path.join(os.getcwd(), "sf_debug.log")
+    with open(debug_log_path, "a") as f:
+        f.write(f"\n--- Starting SF Batch API at {datetime.now()} ---\n")
+        f.write(f"Workspace path argument: '{workspace_path}'\n")
+
     # Ensure workspace exists
     paths = ensure_workspace(workspace_path)
     db_path = str(Path(workspace_path) / "lre.db")
     db = SFDatabase(db_path)
 
     inbox_path = paths.get("shorts_factory/inbox", "")
+    
+    with open(debug_log_path, "a") as f:
+        f.write(f"Resolved inbox path: '{inbox_path}'\n")
+        f.write(f"Inbox exists? {os.path.exists(inbox_path)}\n")
+        if os.path.exists(inbox_path):
+            f.write(f"Inbox content: {os.listdir(inbox_path)}\n")
+
     if not inbox_path:
         _emit({"success": False, "error": "Workspace shorts_factory/inbox path not resolved"})
         return
@@ -104,6 +118,10 @@ def _run_batch_loop(workspace_path: str):
     def on_new_file(video_path: str, marker_path):
         """Called when a new video file appears in inbox."""
         filename = Path(video_path).name
+        
+        with open(debug_log_path, "a") as f:
+            f.write(f"on_new_file triggered for: {filename}\n")
+            f.write(f"Marker path: {marker_path}\n")
 
         # Check if already processed
         if db.is_file_processed(video_path):
@@ -113,7 +131,7 @@ def _run_batch_loop(workspace_path: str):
         if not marker_path:
             log.warning("No marker file found for %s — skipping", filename)
             _emit({"type": "sf_batch_warning", "file": filename,
-                   "message": "No marker file found within 2 minutes"})
+                   "message": "No marker file found (no exact name match or unambiguous time-proximity match)"})
             return
 
         # Create job entry
@@ -138,6 +156,9 @@ def _run_batch_loop(workspace_path: str):
         log.info("Also watching SF research inbox: %s", research_inbox)
 
     # Scan for existing files in inbox
+    with open(debug_log_path, "a") as f:
+        f.write("Scanning existing files...\n")
+        
     watcher.scan_existing()
     if research_watcher:
         research_watcher.scan_existing()

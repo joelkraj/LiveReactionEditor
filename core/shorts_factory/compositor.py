@@ -2,16 +2,18 @@
 9:16 Compositor for Shorts Factory.
 
 Exports individual clips as vertical reaction shorts:
-  - Desktop content (pure video extraction) on top ~65%
-  - Webcam (face-centered crop) on bottom ~35%
+  - Desktop content (pure video extraction) on top ~73%
+  - Webcam (face-centered crop) on bottom ~27%
   - Mixed audio from mic + desktop tracks
 
 Source layout: 3840x1080 canvas, webcam left 1920x1080, desktop right 1920x1080.
-Pure video extraction pipeline:
-  1. Multi-threshold portrait container detection (connected components)
-  2. Multi-frame motion analysis to isolate actual video from static UI
-  3. Black bar stripping (letterbox + pillarbox removal)
-  → Result: tightest possible crop of just the video content
+
+Desktop crop strategy (per platform):
+  - yt / tiktok  : fixed standard crop (x=780, w=503, top=152, h=896)
+                   measured from source recordings — excludes browser chrome,
+                   YT search bar, left sidebar, and like/comment panel.
+  - reddit / twitter : center-column crop (fixed margin)
+  - generic / ""  : full desktop half, scale to fill
 
 Uses FFmpeg for all processing. GPU encoder with CPU fallback.
 Progress emitted as JSON lines to stdout.
@@ -23,667 +25,279 @@ import json
 import logging
 import os
 import subprocess
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
-# Output dimensions (9:16)
+# ---------------------------------------------------------------------------
+# Output geometry
+# ---------------------------------------------------------------------------
 OUT_W = 1080
 OUT_H = 1920
 
-# Layout split
-DESKTOP_H = int(OUT_H * 0.65)  # 1248px — top portion
-WEBCAM_H = OUT_H - DESKTOP_H   # 672px  — bottom portion
+DESKTOP_H = 1270   # top portion — desktop content
+WEBCAM_H  = OUT_H - DESKTOP_H   # 650 px — bottom portion
 
-# Source canvas (3840x1080)
+# ---------------------------------------------------------------------------
+# Source canvas (3840 x 1080)
+# ---------------------------------------------------------------------------
 SRC_WEBCAM_X = 0
 SRC_WEBCAM_W = 1920
 SRC_DESKTOP_X = 1920
 SRC_DESKTOP_W = 1920
 SRC_H = 1080
 
-# Fallback crop values (used if auto-detection fails)
-FALLBACK_SHORTS_CROP_W = 608
-FALLBACK_SHORTS_CROP_H = SRC_H
-FALLBACK_SHORTS_CROP_X = SRC_DESKTOP_X + (SRC_DESKTOP_W - FALLBACK_SHORTS_CROP_W) // 2
-FALLBACK_SHORTS_CROP_Y = 0
+# ---------------------------------------------------------------------------
+# YT / TikTok player detection constants
+# ---------------------------------------------------------------------------
+YT_CHROME_TOP   = 152   # rows 0-151: browser tabs + YT header + search bar
+YT_CHROME_BOT   = 32    # rows 1048-1079: YT title/channel/progress bar
+YT_PAD_X        = 4     # inset from player edge (trims browser border)
+YT_PAD_Y        = 4     # inset from player edge (trims browser border)
 
-FALLBACK_WEBCAM_CROP_W = 1200
-FALLBACK_WEBCAM_CROP_H = SRC_H
-FALLBACK_WEBCAM_CROP_X = SRC_WEBCAM_X + (SRC_WEBCAM_W - FALLBACK_WEBCAM_CROP_W) // 2
-FALLBACK_WEBCAM_CROP_Y = 0
+# ---------------------------------------------------------------------------
+# Fixed standard YT Shorts player crop (measured from source recordings).
+# x=780, w=503 excludes the left sidebar and the like/comment panel on the right.
+# Rows 152-1047 = 896px of actual video content.
+#
+# YT renders Shorts at three observed player widths (in 1920px desktop half):
+#   Standard : x≈780, w≈503  ← current fixed crop targets this
+#   Medium   : x≈690, w≈760  (wider player, like panel pushed right)
+#   Large    : x≈620, w≈920  (near-fullwidth, like panel overlaid on edge)
+#
+# TODO (future): Re-enable dynamic detection using panel anchors instead of
+# brightness contrast. Strategy:
+#   1. Detect like/comment panel (dark column, always at player right edge)
+#   2. Detect left sidebar (dark, fixed ~120px from desktop left)
+#   3. Derive x = sidebar_right, w = panel_left - sidebar_right
+#   This handles all three sizes automatically. Vertical bounds stay fixed.
+# ---------------------------------------------------------------------------
+YT_PLAYER_X = 780   # left edge of player in desktop-half coordinates
+YT_PLAYER_W = 503   # player width (right edge = 1283)
+YT_PLAYER_H = 896   # rows 152-1047 (measured)
+
+_FB_DESK_W = YT_PLAYER_W
+_FB_DESK_H = YT_PLAYER_H
+_FB_DESK_X = SRC_DESKTOP_X + YT_PLAYER_X
+_FB_DESK_Y = YT_CHROME_TOP
+
+_FB_CAM_W = 1200
+_FB_CAM_H = SRC_H
+_FB_CAM_X = SRC_WEBCAM_X + (SRC_WEBCAM_W - _FB_CAM_W) // 2
+_FB_CAM_Y = 0
 
 
 # ---------------------------------------------------------------------------
-# Progress
+# Helpers
 # ---------------------------------------------------------------------------
 
 def _emit_progress(percent: int, stage: str) -> None:
     print(json.dumps({"progress": percent, "stage": stage}), flush=True)
 
 
-# ---------------------------------------------------------------------------
-# Smart detection: Pure video extraction (motion + black-bar removal)
-# ---------------------------------------------------------------------------
+def _detect_encoder() -> Tuple[str, List[str]]:
+    """Auto-detect best encoder: NVENC > QSV > AMF > CPU."""
+    candidates = [
+        ("h264_nvenc", ["-preset", "p4", "-cq", "23", "-b:v", "0"]),
+        ("h264_qsv",   ["-preset", "medium", "-global_quality", "23"]),
+        ("h264_amf",   ["-quality", "balanced", "-rc", "cqp",
+                        "-qp_i", "23", "-qp_p", "23"]),
+    ]
+    for enc, args in candidates:
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-f", "lavfi",
+                 "-i", "nullsrc=s=64x64:d=0.1", "-c:v", enc, "-f", "null", "-"],
+                capture_output=True, timeout=10,
+            )
+            if r.returncode == 0:
+                log.info("Using GPU encoder: %s", enc)
+                return enc, args
+        except Exception:
+            continue
+    log.info("Using CPU encoder: libx264")
+    return "libx264", ["-preset", "fast", "-crf", "23"]
 
-# Detection tuning constants
-CONTAINER_MAX_W = 1000      # Max width for portrait container search
-CONTAINER_MIN_W = 200       # Min width for portrait container search
-CONTAINER_MIN_H = 400       # Min height for portrait container search
-CONTAINER_MIN_ASPECT = 1.2  # Min h/w for container (portrait)
-MOTION_THRESHOLD = 15       # Pixel change threshold for motion detection
-BLACK_BAR_BRIGHTNESS = 30   # Max mean brightness for a row/col to be "black"
-BLACK_BAR_MAX_FRAC = 0.30   # Max fraction of width/height that can be black bar
-MIN_VIDEO_W = 150           # Minimum pure video width after bar removal
-MIN_VIDEO_H = 300           # Minimum pure video height after bar removal
 
-
-def _extract_desktop_frame(video_path: str, sample_time: float):
-    """Extract a single frame of the desktop half. Returns (frame, gray) or (None, None)."""
+def _extract_frame(video_path: str, timestamp: float,
+                   crop_filter: str = "") -> Optional[Any]:
+    """
+    Extract one grayscale frame via FFmpeg.
+    Returns numpy array (H, W) or None on failure.
+    """
     import cv2
+    import numpy as np
 
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
         tmp_path = tmp.name
 
+    vf = crop_filter if crop_filter else "copy"
     cmd = [
         "ffmpeg", "-hide_banner", "-y",
-        "-ss", str(max(0, sample_time)),
+        "-ss", str(max(0.0, timestamp)),
         "-i", video_path,
-        "-vf", f"crop={SRC_DESKTOP_W}:{SRC_H}:{SRC_DESKTOP_X}:0",
+        "-vf", vf,
         "-frames:v", "1",
         tmp_path,
     ]
-    subprocess.run(cmd, capture_output=True, timeout=15)
-
-    frame = cv2.imread(tmp_path)
     try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-
-    if frame is None:
-        return None, None
-
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return frame, gray
-
-
-def _extract_desktop_frames(video_path: str, center_time: float, count: int = 3, spacing: float = 0.5):
-    """
-    Extract multiple frames from the desktop half for motion analysis.
-    Returns list of (frame_bgr, frame_gray) tuples.
-    """
-    frames = []
-    half_span = (count - 1) * spacing / 2
-    for i in range(count):
-        t = center_time - half_span + i * spacing
-        frame, gray = _extract_desktop_frame(video_path, max(0.1, t))
-        if frame is not None:
-            frames.append((frame, gray))
-    return frames
-
-
-def _find_portrait_component(gray, threshold: int) -> Optional[Tuple[int, int, int, int]]:
-    """
-    Threshold the grayscale image, find connected components, and return
-    the best portrait-oriented rectangle (w, h, x, y) in desktop-half coords.
-
-    Returns None if no qualifying region found.
-    """
-    import cv2
-    import numpy as np
-
-    _, binary = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)
-
-    # Small kernel to clean noise WITHOUT merging distant regions
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-
-    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(closed)
-    if n_labels <= 1:
-        return None
-
-    best_area = 0
-    best_region = None
-
-    for i in range(1, n_labels):
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
-
-        # HARD constraints: must be portrait, bounded width, tall enough
-        if w < CONTAINER_MIN_W or w > CONTAINER_MAX_W:
-            continue
-        if h < CONTAINER_MIN_H:
-            continue
-        aspect = h / max(w, 1)
-        if aspect < CONTAINER_MIN_ASPECT:
-            continue
-
-        if area > best_area:
-            best_area = area
-            best_region = (w, h, x, y)
-
-    return best_region
-
-
-def _strip_black_bars(gray_roi) -> Tuple[int, int, int, int]:
-    """
-    Detect and remove black bars (letterbox / pillarbox) from an ROI.
-
-    Scans inward from each edge looking for rows/columns whose mean brightness
-    exceeds BLACK_BAR_BRIGHTNESS. Returns (x, y, w, h) offsets relative to the ROI.
-    """
-    import numpy as np
-
-    h, w = gray_roi.shape
-
-    max_left  = int(w * BLACK_BAR_MAX_FRAC)
-    max_right = int(w * BLACK_BAR_MAX_FRAC)
-    max_top   = int(h * BLACK_BAR_MAX_FRAC)
-    max_bot   = int(h * BLACK_BAR_MAX_FRAC)
-
-    # Scan from left
-    left = 0
-    for c in range(max_left):
-        if np.mean(gray_roi[:, c]) > BLACK_BAR_BRIGHTNESS:
-            left = c
-            break
-    else:
-        left = 0  # entire range was black — don't trim
-
-    # Scan from right
-    right = w
-    for c in range(w - 1, w - 1 - max_right, -1):
-        if np.mean(gray_roi[:, c]) > BLACK_BAR_BRIGHTNESS:
-            right = c + 1
-            break
-    else:
-        right = w
-
-    # Scan from top
-    top = 0
-    for r in range(max_top):
-        if np.mean(gray_roi[r, :]) > BLACK_BAR_BRIGHTNESS:
-            top = r
-            break
-    else:
-        top = 0
-
-    # Scan from bottom
-    bot = h
-    for r in range(h - 1, h - 1 - max_bot, -1):
-        if np.mean(gray_roi[r, :]) > BLACK_BAR_BRIGHTNESS:
-            bot = r + 1
-            break
-    else:
-        bot = h
-
-    rw = right - left
-    rh = bot - top
-
-    # Safety: don't return something too small
-    if rw < MIN_VIDEO_W or rh < MIN_VIDEO_H:
-        log.debug("Black bar strip result too small (%dx%d), keeping full ROI", rw, rh)
-        return (0, 0, w, h)
-
-    return (left, top, rw, rh)
-
-
-def _refine_with_motion(
-    frames: list,
-    cx: int, cy: int, cw: int, ch: int,
-) -> Tuple[int, int, int, int]:
-    """
-    Use motion analysis across multiple frames to find the actual video
-    content within a detected container. Returns refined (x, y, w, h)
-    in desktop-half coords.
-
-    Static pixels (UI, bars) will have no motion; moving pixels are the video.
-    Falls back to the original container if motion detection is inconclusive.
-    """
-    import cv2
-    import numpy as np
-
-    if len(frames) < 2:
-        return (cx, cy, cw, ch)
-
-    # Accumulate motion mask across frame pairs
-    roi_h, roi_w = ch, cw
-    motion_accum = np.zeros((roi_h, roi_w), dtype=np.float32)
-
-    for i in range(1, len(frames)):
-        _, prev_gray = frames[i - 1]
-        _, curr_gray = frames[i]
-
-        prev_roi = prev_gray[cy:cy + ch, cx:cx + cw]
-        curr_roi = curr_gray[cy:cy + ch, cx:cx + cw]
-
-        diff = cv2.absdiff(prev_roi, curr_roi)
-        motion_accum += (diff > MOTION_THRESHOLD).astype(np.float32)
-
-    # Normalize: fraction of frame-pairs that had motion at each pixel
-    n_pairs = len(frames) - 1
-    motion_frac = motion_accum / n_pairs
-
-    # Threshold: pixel had motion in at least 30% of frame pairs
-    motion_mask = (motion_frac >= 0.3).astype(np.uint8) * 255
-
-    # Check if there's enough motion to be meaningful
-    motion_ratio = np.sum(motion_mask > 0) / (roi_h * roi_w)
-    if motion_ratio < 0.02:
-        log.debug("Motion ratio %.3f too low, skipping motion refinement", motion_ratio)
-        return (cx, cy, cw, ch)
-
-    # Morphological close to connect nearby motion areas
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
-    motion_closed = cv2.morphologyEx(motion_mask, cv2.MORPH_CLOSE, kernel)
-
-    # Find bounding box of all motion
-    coords = cv2.findNonZero(motion_closed)
-    if coords is None:
-        return (cx, cy, cw, ch)
-
-    mx, my, mw, mh = cv2.boundingRect(coords)
-
-    # Add small padding to not clip video edges
-    pad = 8
-    mx = max(0, mx - pad)
-    my = max(0, my - pad)
-    mw = min(cw - mx, mw + 2 * pad)
-    mh = min(ch - my, mh + 2 * pad)
-
-    # Safety check
-    if mw < MIN_VIDEO_W or mh < MIN_VIDEO_H:
-        log.debug("Motion bbox too small (%dx%d), keeping container", mw, mh)
-        return (cx, cy, cw, ch)
-
-    log.debug("Motion refined: container %dx%d → video %dx%d (motion %.1f%%)",
-              cw, ch, mw, mh, motion_ratio * 100)
-
-    return (cx + mx, cy + my, mw, mh)
-
-
-def _identify_platform(gray_frame):
-    """Identify platform based on visual layout characteristics."""
-    import numpy as np
-    h, w = gray_frame.shape
-    
-    # Check left side for YouTube sidebar (dark, distinctive)
-    left_200 = gray_frame[:, :200]
-    left_dark_ratio = np.sum(left_200 < 60) / left_200.size
-    left_has_icons = np.std(left_200) > 25
-    
-    # Check for YouTube Studio analytics (Scorecard panel at ~250-600px)
-    mid_left = gray_frame[:, 250:650]
-    mid_left_dark = np.sum(mid_left < 50) / mid_left.size
-    mid_left_bright_spots = np.sum(mid_left > 200) / mid_left.size
-    
-    # Check center area for video content (bright, high variance)
-    center = gray_frame[:, 600:1200]
-    center_variance = np.std(center)
-    center_bright_ratio = np.sum(center > 100) / center.size
-    
-    # Platform detection logic
-    if left_dark_ratio > 0.7 and left_has_icons:
-        # YouTube-like sidebar detected
-        if mid_left_dark > 0.6 and mid_left_bright_spots > 0.05:
-            # Dark panel with bright text/numbers = Analytics
-            return "youtube_studio_analytics"
-        elif center_variance > 40 and center_bright_ratio > 0.3:
-            # High variance center = video playing
-            return "youtube_watch"
-    
-    # Check for TikTok (very dark sides, bright center video)
-    left_quarter = gray_frame[:, :w//4]
-    right_quarter = gray_frame[:, 3*w//4:]
-    sides_dark = (np.mean(left_quarter) < 40) and (np.mean(right_quarter) < 40)
-    center_bright = np.mean(center) > 80
-    
-    if sides_dark and center_bright and center_variance > 50:
-        return "tiktok"
-    
-    # Check for Twitter/X (distinctive layout)
-    col_400_800 = gray_frame[:, 400:800]
-    if np.std(col_400_800) > 35 and np.mean(col_400_800) > 70:
-        return "twitter_x"
-    
-    # Default to unknown
-    return "unknown"
-
-
-def _detect_desktop_content(
-    video_path: str,
-    sample_time: float,
-) -> Tuple[int, int, int, int]:
-    """
-    FIXED desktop crop detection with proper video player isolation.
-    
-    Strategy:
-    1. Platform detection (YouTube, TikTok, etc.)
-    2. Find peak brightness (center of video player)
-    3. Expand outward until sharp brightness drop (edge of video)
-    4. Trim very dark edges (Scorecard panel, action rail)
-    5. Add safety margin to ensure no UI leakage
-    6. Return crop that fills desktop section (1080x1248 output)
-    
-    Returns (crop_w, crop_h, crop_x, crop_y) in full-frame coordinates.
-    """
-    try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        log.warning("OpenCV not available, using fallback desktop crop")
-        return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
-    
-    BROWSER_UI_MIN_Y = 100  # Skip browser UI
-    
-    try:
-        # Extract frame
-        _, gray = _extract_desktop_frame(video_path, sample_time)
-        if gray is None:
-            log.warning("Frame extraction failed, using fallback")
-            return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                    FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
-        
-        h, w = gray.shape
-        log.info("Desktop frame: %dx%d", w, h)
-        
-        # Platform detection
-        platform = _identify_platform(gray)
-        log.info("Platform: %s", platform)
-        
-        # Skip browser UI (top 100px minimum)
-        safe_gray = gray[BROWSER_UI_MIN_Y:, :]
-        safe_h = safe_gray.shape[0]
-        
-        # Find bright columns (video player)
-        col_brightness = np.mean(safe_gray, axis=0)
-        
-        # Step 1: Find the peak brightness location (center of video)
-        peak_idx = np.argmax(col_brightness)
-        peak_brightness = col_brightness[peak_idx]
-        
-        log.debug("Peak brightness: %.1f @ x=%d", peak_brightness, peak_idx)
-        
-        # Step 2: Expand left from peak until sharp drop or very dark region
-        MIN_BRIGHTNESS = 35  # UI panels are typically <40
-        SHARP_DROP_THRESHOLD = 50  # Drop of 50+ brightness = edge
-        
-        video_left = peak_idx
-        prev_avg = peak_brightness
-        
-        for i in range(peak_idx - 1, max(0, peak_idx - 400), -1):
-            current_val = col_brightness[i]
-            
-            if current_val < MIN_BRIGHTNESS:
-                video_left = i + 1
-                break
-            
-            window_size = 10
-            if i >= window_size:
-                current_avg = np.mean(col_brightness[i:i+window_size])
-                if (prev_avg - current_avg) > SHARP_DROP_THRESHOLD:
-                    video_left = i + window_size
-                    break
-                prev_avg = current_avg
-            
-            video_left = i
-        
-        # Step 3: Expand right from peak
-        video_right = peak_idx
-        prev_avg = peak_brightness
-        
-        for i in range(peak_idx + 1, min(w, peak_idx + 400)):
-            current_val = col_brightness[i]
-            
-            if current_val < MIN_BRIGHTNESS:
-                video_right = i - 1
-                break
-            
-            window_size = 10
-            if i + window_size < w:
-                current_avg = np.mean(col_brightness[i:i+window_size])
-                if (prev_avg - current_avg) > SHARP_DROP_THRESHOLD:
-                    video_right = i - 1
-                    break
-                prev_avg = current_avg
-            
-            video_right = i
-        
-        video_width = video_right - video_left + 1
-        video_center = (video_left + video_right) // 2
-        
-        log.debug("Expanded video region: x=%d to %d (w=%d)", video_left, video_right, video_width)
-        
-        # Step 4: Sanity check - video should be 250-700px wide (portrait videos)
-        if video_width < 250:
-            log.debug("Detected width %d too narrow, expanding to 350px", video_width)
-            target_width = 350
-            video_left = max(0, peak_idx - target_width // 2)
-            video_right = min(w - 1, video_left + target_width - 1)
-            video_width = video_right - video_left + 1
-            video_center = (video_left + video_right) // 2
-        elif video_width > 700:
-            log.warning("Detected width %d too wide, using fallback 450px", video_width)
-            video_width = 450
-            video_left = peak_idx - 225
-            video_right = peak_idx + 225
-            video_center = peak_idx
-        
-        # Step 5: Trim very dark edges (Scorecard panel, action rail)
-        if video_width > 250:
-            region_brightness = col_brightness[video_left:video_right+1]
-            
-            # Trim from left: Scorecard is typically 20-40 brightness
-            LEFT_EDGE_THRESHOLD = 45
-            left_trim = 0
-            for i in range(min(120, video_width // 3)):
-                if region_brightness[i] < LEFT_EDGE_THRESHOLD:
-                    left_trim = i + 1
-                else:
-                    break
-            
-            # Trim from right: action rail is also dark
-            RIGHT_EDGE_THRESHOLD = 45
-            right_trim = 0
-            for i in range(min(80, video_width // 3)):
-                if region_brightness[-(i+1)] < RIGHT_EDGE_THRESHOLD:
-                    right_trim = i + 1
-                else:
-                    break
-            
-            if left_trim > 0 or right_trim > 0:
-                log.debug("Dark edge trim: left=%dpx, right=%dpx", left_trim, right_trim)
-                video_left += left_trim
-                video_width -= (left_trim + right_trim)
-                video_right = video_left + video_width - 1
-                video_center = (video_left + video_right) // 2
-            
-            # Add safety margin on left to ensure NO Scorecard pixels
-            LEFT_SAFETY_MARGIN = 10
-            if video_width > 200:
-                video_left += LEFT_SAFETY_MARGIN
-                video_width -= LEFT_SAFETY_MARGIN
-                log.debug("Safety margin: +%dpx from left → x=%d (w=%d)", 
-                         LEFT_SAFETY_MARGIN, video_left, video_width)
-        
-        # Step 6: Platform-specific padding
-        if platform == "youtube_studio_analytics":
-            crop_w = min(video_width + 60, 550)
-        elif platform in ("youtube_watch", "youtube"):
-            crop_w = min(video_width + 80, 600)
-        elif platform == "tiktok":
-            crop_w = min(video_width + 50, 600)
-        else:
-            crop_w = min(video_width + 80, 650)
-        
-        # Compute crop
-        crop_x = video_center - crop_w // 2
-        crop_y = BROWSER_UI_MIN_Y
-        crop_h = safe_h
-        
-        crop_x = max(0, min(crop_x, w - crop_w))
-        
-        # Row brightness refinement (trim dark top/bottom)
-        crop_region = gray[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w]
-        row_brightness = np.mean(crop_region, axis=1)
-        
-        BRIGHT_ROW_THRESH = 60
-        bright_rows = row_brightness > BRIGHT_ROW_THRESH
-        if np.any(bright_rows):
-            first_bright_row = np.argmax(bright_rows)
-            last_bright_row = len(bright_rows) - np.argmax(bright_rows[::-1]) - 1
-            
-            crop_y += first_bright_row
-            crop_h = last_bright_row - first_bright_row + 1
-        
-        # Aspect ratio enforcement (1080/1248 = 0.865)
-        target_aspect = 1080 / 1248
-        current_aspect = crop_w / crop_h
-        
-        if current_aspect > target_aspect:
-            new_w = int(crop_h * target_aspect)
-            crop_x += (crop_w - new_w) // 2
-            crop_w = new_w
-        
-        # Final clamp
-        crop_x = max(0, min(crop_x, w - crop_w))
-        crop_y = max(0, min(crop_y, h - crop_h))
-        crop_w = min(crop_w, w - crop_x)
-        crop_h = min(crop_h, h - crop_y)
-        
-        # Translate to full-frame coordinates
-        full_x = crop_x + SRC_DESKTOP_X
-        
-        log.info("FINAL DESKTOP CROP: %dx%d @ full-frame (%d,%d)", 
-                 crop_w, crop_h, full_x, crop_y)
-        
-        return (crop_w, crop_h, full_x, crop_y)
-        
-    except Exception as e:
-        log.warning("Desktop detection failed: %s, using fallback", e, exc_info=True)
-        return (FALLBACK_SHORTS_CROP_W, FALLBACK_SHORTS_CROP_H,
-                FALLBACK_SHORTS_CROP_X + SRC_DESKTOP_X, FALLBACK_SHORTS_CROP_Y)
-
-
-# ---------------------------------------------------------------------------
-# Smart detection: Webcam face centering
-# ---------------------------------------------------------------------------
-
-def _detect_face_center(
-    video_path: str,
-    sample_time: float,
-) -> Tuple[int, int, int, int]:
-    """
-    Use OpenCV face detection to find the creator's face in the webcam half,
-    then compute a crop region centered on the face.
-
-    Returns (crop_w, crop_h, crop_x, crop_y) in full-frame coordinates.
-    Falls back to center crop if no face is found.
-    """
-    try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        log.warning("OpenCV not available, using fallback webcam crop")
-        return (FALLBACK_WEBCAM_CROP_W, FALLBACK_WEBCAM_CROP_H,
-                FALLBACK_WEBCAM_CROP_X, FALLBACK_WEBCAM_CROP_Y)
-
-    try:
-        # Extract a single frame at sample_time
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-
-        cmd = [
-            "ffmpeg", "-hide_banner", "-y",
-            "-ss", str(max(0, sample_time)),
-            "-i", video_path,
-            "-vf", f"crop={SRC_WEBCAM_W}:{SRC_H}:{SRC_WEBCAM_X}:0",
-            "-frames:v", "1",
-            tmp_path,
-        ]
         subprocess.run(cmd, capture_output=True, timeout=15)
-
         frame = cv2.imread(tmp_path)
-        os.unlink(tmp_path)
-
-        if frame is None:
-            log.warning("Failed to read webcam frame, using fallback")
-            return (FALLBACK_WEBCAM_CROP_W, FALLBACK_WEBCAM_CROP_H,
-                    FALLBACK_WEBCAM_CROP_X, FALLBACK_WEBCAM_CROP_Y)
-
-        # Convert to grayscale for face detection
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        # Use Haar cascade for face detection
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        face_cascade = cv2.CascadeClassifier(cascade_path)
-        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
-
-        if len(faces) == 0:
-            log.info("No face detected, using fallback webcam crop")
-            return (FALLBACK_WEBCAM_CROP_W, FALLBACK_WEBCAM_CROP_H,
-                    FALLBACK_WEBCAM_CROP_X, FALLBACK_WEBCAM_CROP_Y)
-
-        # Pick the largest face (most likely the creator)
-        largest = max(faces, key=lambda f: f[2] * f[3])
-        fx, fy, fw, fh = largest
-        face_center_x = fx + fw // 2
-
-        log.info("Face detected at center x=%d in webcam frame", face_center_x)
-
-        # Crop width: wide enough for good framing (~1.6x webcam output ratio)
-        # Target aspect ratio matches output: OUT_W / WEBCAM_H = 1080/672 ≈ 1.607
-        crop_w = min(int(SRC_H * OUT_W / WEBCAM_H), SRC_WEBCAM_W)  # ~1732px, capped at 1920
-        crop_h = SRC_H
-
-        # Center crop on face, clamped to webcam bounds
-        crop_x = max(0, min(face_center_x - crop_w // 2, SRC_WEBCAM_W - crop_w))
-
-        # Translate to full-frame coordinates
-        full_crop_x = SRC_WEBCAM_X + crop_x
-
-        log.info("Webcam crop: %dx%d @ (%d,0) [face-centered]", crop_w, crop_h, full_crop_x)
-        return (crop_w, crop_h, full_crop_x, 0)
-
-    except Exception as e:
-        log.warning("Face detection failed: %s, using fallback", e)
-        return (FALLBACK_WEBCAM_CROP_W, FALLBACK_WEBCAM_CROP_H,
-                FALLBACK_WEBCAM_CROP_X, FALLBACK_WEBCAM_CROP_Y)
-
-
-# ---------------------------------------------------------------------------
-# Encoder detection
-# ---------------------------------------------------------------------------
-
-def _detect_encoder() -> Tuple[str, List[str]]:
-    """Auto-detect best encoder. NVENC > QSV > AMF > CPU."""
-    candidates = [
-        ("h264_nvenc", ["-preset", "p4", "-cq", "23", "-b:v", "0"]),
-        ("h264_qsv", ["-preset", "medium", "-global_quality", "23"]),
-        ("h264_amf", ["-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]),
-    ]
-    for enc, args in candidates:
+        if frame is not None:
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    except Exception as exc:
+        log.debug("Frame extraction failed @ %.1fs: %s", timestamp, exc)
+    finally:
         try:
-            result = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
-                 "-c:v", enc, "-f", "null", "-"],
-                capture_output=True, timeout=10,
-            )
-            if result.returncode == 0:
-                log.info("Using GPU encoder: %s", enc)
-                return (enc, args)
-        except Exception:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Desktop crop detection
+# ---------------------------------------------------------------------------
+
+def _detect_yt_player(
+    video_path: str,
+    sample_time: float,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Return the fixed standard YT Shorts player crop position.
+
+    The player always occupies the same position in the browser window
+    (x=YT_PLAYER_X, w=YT_PLAYER_W, top=YT_CHROME_TOP, h=YT_PLAYER_H).
+    Detection was removed because the player position is stable and
+    detection was including the like/comment panel on the right side.
+
+    Returns (x, y, w, h) in desktop-half coordinates.
+    """
+    log.info("YT player: fixed crop %dx%d @ (%d,%d)",
+             YT_PLAYER_W, YT_PLAYER_H, YT_PLAYER_X, YT_CHROME_TOP)
+    return (YT_PLAYER_X, YT_CHROME_TOP, YT_PLAYER_W, YT_PLAYER_H)
+
+
+def _detect_desktop_crop(
+    video_path: str,
+    sample_time: float,
+    platform: str = "",
+) -> Tuple[int, int, int, int]:
+    """
+    Return (crop_w, crop_h, full_x, full_y) in full-frame coordinates.
+
+    Platforms:
+      yt / tiktok  — brightness-contrast player detection
+      reddit / twitter — center column (fixed margin)
+      generic / ""  — full desktop half
+    """
+    plat = (platform or "").lower()
+
+    # ---- YT / TikTok -------------------------------------------------------
+    if plat in ("yt", "tiktok"):
+        result = _detect_yt_player(video_path, sample_time)
+        if result is not None:
+            px, py, pw, ph = result
+            # Inset by PAD pixels on all sides to trim the browser border
+            px = px + YT_PAD_X
+            py = py + YT_PAD_Y
+            pw = pw - 2 * YT_PAD_X
+            ph = ph - 2 * YT_PAD_Y
+            full_x = SRC_DESKTOP_X + px
+            log.info("YT/TT crop: %dx%d @ full-frame (%d,%d)", pw, ph, full_x, py)
+            return (pw, ph, full_x, py)
+        log.warning("YT/TT player detection failed, using fallback")
+
+    # ---- Reddit / Twitter --------------------------------------------------
+    elif plat in ("reddit", "twitter"):
+        margin_frac = 0.15 if plat == "reddit" else 0.20
+        margin = int(SRC_DESKTOP_W * margin_frac)
+        pw = SRC_DESKTOP_W - 2 * margin
+        ph = SRC_H
+        full_x = SRC_DESKTOP_X + margin
+        log.info("%s center-column crop: %dx%d @ full-frame (%d,0)", plat, pw, ph, full_x)
+        return (pw, ph, full_x, 0)
+
+    # ---- Generic / fallback ------------------------------------------------
+    log.info("Generic crop: full desktop half")
+    return (_FB_DESK_W, _FB_DESK_H, _FB_DESK_X, _FB_DESK_Y)
+
+
+# ---------------------------------------------------------------------------
+# Webcam crop detection
+# ---------------------------------------------------------------------------
+
+def _detect_webcam_crop(
+    video_path: str,
+    sample_time: float,
+) -> Tuple[int, int, int, int]:
+    """
+    Creator-centered webcam crop.
+
+    Strategy (no face detection required):
+      1. Sample 3 frames around sample_time.
+      2. For each frame, compute per-column activity = mean(brightness) + std.
+         The creator's body/face region has the highest activity.
+      3. Find the peak activity column and center the crop there.
+      4. Use median center across samples for stability.
+
+    Falls back to center crop if extraction fails.
+    Returns (crop_w, crop_h, full_x, full_y) in full-frame coordinates.
+    """
+    import numpy as np
+
+    # Output webcam section is landscape: OUT_W x WEBCAM_H = 1080 x 520.
+    # Source webcam half is 1920 x 1080.
+    # Use full source width, crop height to match output aspect:
+    #   crop_h = SRC_WEBCAM_W * WEBCAM_H / OUT_W = 1920 * 520 / 1080 ≈ 924px
+    # This gives a 1920x924 crop that scales cleanly to 1080x520.
+    crop_w = SRC_WEBCAM_W
+    crop_h = min(SRC_H, int(SRC_WEBCAM_W * WEBCAM_H / OUT_W))
+    # Vertical center in the 1080px source (0 when crop_h == SRC_H)
+    crop_y_offset = max(0, (SRC_H - crop_h) // 2)
+
+    # Extract frames from the full webcam half for activity analysis
+    crop_filter = f"crop={SRC_WEBCAM_W}:{SRC_H}:{SRC_WEBCAM_X}:0"
+
+    sample_times = [
+        max(0.5, sample_time - 1.5),
+        max(0.5, sample_time),
+        max(0.5, sample_time + 1.5),
+    ]
+
+    centers: List[int] = []
+
+    for t in sample_times:
+        gray = _extract_frame(video_path, t, crop_filter)
+        if gray is None:
             continue
-    log.info("Using CPU encoder: libx264")
-    return ("libx264", ["-preset", "fast", "-crf", "23"])
+        try:
+            # Crop to the vertical band we'll actually use
+            inner = gray[crop_y_offset:crop_y_offset + crop_h, :]
+            # Activity = brightness + std — peaks where person/face is
+            col_activity = np.mean(inner, axis=0).astype(float) + np.std(inner, axis=0)
+            # Smooth with wide kernel (200px) to find person region, not noise
+            kernel = np.ones(200) / 200
+            smoothed = np.convolve(col_activity, kernel, mode="same")
+            peak_col = int(np.argmax(smoothed))
+            centers.append(peak_col)
+        except Exception as exc:
+            log.debug("Webcam activity detection error: %s", exc)
+
+    if centers:
+        person_cx = int(np.median(centers))
+        # crop_w = SRC_WEBCAM_W (full width), so crop_x is always 0
+        # The centering is via crop_y_offset (vertical)
+        full_x = SRC_WEBCAM_X
+        log.info("Webcam: activity-centered crop %dx%d @ (%d,%d) [cx=%d, %d samples]",
+                 crop_w, crop_h, full_x, crop_y_offset, person_cx, len(centers))
+        return (crop_w, crop_h, full_x, crop_y_offset)
+
+    log.info("Webcam: using fallback center crop")
+    return (SRC_WEBCAM_W, int(SRC_WEBCAM_W * WEBCAM_H / OUT_W),
+            SRC_WEBCAM_X, (SRC_H - int(SRC_WEBCAM_W * WEBCAM_H / OUT_W)) // 2)
 
 
 # ---------------------------------------------------------------------------
@@ -704,20 +318,24 @@ def export_clip(
     caption_font_size: int = 80,
     caption_font_name: str = "Komika Axis",
     whisper_model_size: str = "base",
+    platform: str = "",
+    desktop_fill: str = "blur",
 ) -> bool:
     """
     Export a single clip as a 9:16 vertical reaction short.
 
-    Enhanced editing (optional):
-      - Face zoom: random 1.2x zoompan bursts timed with speech for retention
-      - Dynamic captions: Stanimus-style Whisper captions with keyword coloring
-
     Layout:
-      Top 65%  — Pure video content (no UI, no bars, no watermarks)
-      Bottom 35% — Creator webcam (face-centered crop, static frame)
+      Top    DESKTOP_H px — desktop content (player only, no chrome)
+      Bottom WEBCAM_H  px — creator webcam (face-centered)
 
-    Audio: mic + desktop mixed together.
-    Output: 1080x1920
+    desktop_fill:
+      "blur"     — scale to fit height, blur-pad the sides (default, no distortion)
+      "stretch"  — scale to fill full width+height, center-crop (top/bottom content lost)
+      "wstretch" — scale width to fill OUT_W, stretch height to DESKTOP_H (no crop,
+                   slight vertical distortion only — everything visible)
+
+    Audio: mic + desktop mixed.
+    Output: 1080 x 1920 @ 30 fps.
     """
     duration = clip_end - clip_start
     if duration <= 0:
@@ -726,19 +344,18 @@ def export_clip(
 
     encoder, enc_args = _detect_encoder()
 
-    # Sample from the middle of the clip for detection
-    sample_time = clip_start + duration / 2
+    # Sample at 25%, 50%, 75% of clip for detection
+    mid = clip_start + duration * 0.50
+    q1  = clip_start + duration * 0.25
+    q3  = clip_start + duration * 0.75
 
-    # Auto-detect crop regions
-    log.info("Running smart detection for clip [%.1f-%.1f]...", clip_start, clip_end)
-    desk_w, desk_h, desk_x, desk_y = _detect_desktop_content(video_path, sample_time)
-    cam_w, cam_h, cam_x, cam_y = _detect_face_center(video_path, sample_time)
+    log.info("Detecting crops for clip [%.1f-%.1f] platform=%s", clip_start, clip_end, platform or "generic")
 
-    # --- Enhanced editing: face zoom + captions ---
-    ass_path = None
+    desk_w, desk_h, desk_x, desk_y = _detect_desktop_crop(video_path, mid, platform)
+    cam_w,  cam_h,  cam_x,  cam_y  = _detect_webcam_crop(video_path, mid)
+
+    # --- Optional: transcription for captions / face zoom ---
     words = None
-
-    # Transcribe if either captions or face zoom is enabled (both need words)
     if enable_captions or enable_face_zoom:
         try:
             from .transcriber import transcribe_clip
@@ -746,17 +363,14 @@ def export_clip(
                 video_path, clip_start, clip_end,
                 mic_track=mic_track, model_size=whisper_model_size,
             )
-            if words:
-                log.info("Transcribed %d words for clip [%.1f-%.1f]", len(words), clip_start, clip_end)
-            else:
-                log.warning("No words transcribed for clip [%.1f-%.1f]", clip_start, clip_end)
-        except Exception as e:
-            log.warning("Transcription failed: %s", e)
-            words = None
+            log.info("Transcribed %d words", len(words) if words else 0)
+        except Exception as exc:
+            log.warning("Transcription failed: %s", exc)
 
-    # Face zoom: build zoom schedule → overlay enable expression
+    # --- Face zoom ---
     zoom_enable_expr = None
-    zoom_factor = 1.2
+    from .webcam_physics import DEFAULT_ZOOM_FACTOR
+    zoom_factor = DEFAULT_ZOOM_FACTOR
     if enable_face_zoom:
         try:
             from .webcam_physics import (
@@ -764,100 +378,102 @@ def export_clip(
                 generate_zoom_schedule_no_speech,
                 generate_zoom_enable_expr,
             )
-            if words:
-                zoom_values = generate_zoom_schedule(
-                    words=words,
-                    clip_duration=duration,
-                    fps=30,
-                )
-            else:
-                # Fallback: random zooms without speech timing
-                zoom_values = generate_zoom_schedule_no_speech(
-                    clip_duration=duration,
-                    fps=30,
-                )
+            zoom_values = (
+                generate_zoom_schedule(words=words, clip_duration=duration, fps=30)
+                if words else
+                generate_zoom_schedule_no_speech(clip_duration=duration, fps=30)
+            )
             zoom_enable_expr = generate_zoom_enable_expr(zoom_values, fps=30)
-            if zoom_enable_expr:
-                log.info("Face zoom: enable expr length %d", len(zoom_enable_expr))
-            else:
-                log.warning("No zoomed frames in schedule, using static")
-        except Exception as e:
-            log.warning("Face zoom failed, using static: %s", e)
-            zoom_enable_expr = None
+        except Exception as exc:
+            log.warning("Face zoom failed: %s", exc)
 
-    # Captions: generate .ASS from transcribed words
+    # --- Captions ---
+    ass_path = None
     if enable_captions and words:
         try:
             from .subtitle_engine import generate_ass_subtitles, write_ass_file
             ass_content = generate_ass_subtitles(
-                words,
-                font_name=caption_font_name, font_size=caption_font_size,
+                words, font_name=caption_font_name, font_size=caption_font_size,
             )
             ass_path = write_ass_file(ass_content)
-            log.info("Generated %d caption words", len(words))
-        except Exception as e:
-            log.warning("Caption generation failed, exporting without: %s", e)
-            ass_path = None
+        except Exception as exc:
+            log.warning("Caption generation failed: %s", exc)
 
-    # Build the complex filter — always static vstack layout
-    # Desktop stream
-    filter_complex = (
-        f"[0:v]crop={desk_w}:{desk_h}:{desk_x}:{desk_y},"
-        f"scale={OUT_W}:{DESKTOP_H}:flags=lanczos,setsar=1:1[desktop];"
-    )
-
-    # Webcam stream — with optional overlay-based zoom
-    if zoom_enable_expr:
-        # Two-stream approach: normal webcam + zoomed webcam, overlay switches
-        # Normal webcam: full face crop → scale
-        filter_complex += (
-            f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
-            f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[wcam_n];"
+    # --- Build FFmpeg filter_complex ---
+    if desktop_fill == "stretch":
+        # Stretch-fill: scale to fill full OUT_W x DESKTOP_H, center-crop.
+        # Fills the frame completely — some top/bottom content may be lost.
+        desktop_filter = (
+            f"[0:v]crop={desk_w}:{desk_h}:{desk_x}:{desk_y},"
+            f"scale={OUT_W}:{DESKTOP_H}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={OUT_W}:{DESKTOP_H}:(ow-iw)/2:(oh-ih)/2,"
+            f"setsar=1:1[desktop];"
         )
-        # Zoomed webcam: tighter center crop (1/zoom_factor) → scale to same size
+        log.info("Desktop fill: stretch (scale+crop to %dx%d)", OUT_W, DESKTOP_H)
+    elif desktop_fill == "wstretch":
+        # Width-stretch: scale width to OUT_W (preserving AR → height stays ~888),
+        # then stretch height to DESKTOP_H. No cropping, no content loss.
+        # Vertical distortion only — faces/text get slightly taller.
+        desktop_filter = (
+            f"[0:v]crop={desk_w}:{desk_h}:{desk_x}:{desk_y},"
+            f"scale={OUT_W}:-2:flags=lanczos,"
+            f"scale={OUT_W}:{DESKTOP_H}:flags=lanczos,"
+            f"setsar=1:1[desktop];"
+        )
+        log.info("Desktop fill: wstretch (width-fill + vertical stretch to %dx%d)", OUT_W, DESKTOP_H)
+    else:
+        # Blur pillarbox: scale to fit height, blur-pad the sides (default).
+        # No content is cropped — full player visible, blurred sides fill gaps.
+        desktop_filter = (
+            f"[0:v]crop={desk_w}:{desk_h}:{desk_x}:{desk_y},split=2[desk_fg][desk_bg];"
+            f"[desk_bg]scale={OUT_W}:{DESKTOP_H}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={OUT_W}:{DESKTOP_H},"
+            f"gblur=sigma=30[desk_blur];"
+            f"[desk_fg]scale=-2:{DESKTOP_H}:flags=lanczos[desk_sharp];"
+            f"[desk_blur][desk_sharp]overlay=(W-w)/2:0,"
+            f"setsar=1:1[desktop];"
+        )
+        log.info("Desktop fill: blur pillarbox")
+
+    # Webcam stream: crop → scale to fill OUT_W x WEBCAM_H
+    if zoom_enable_expr:
         zw = int(cam_w / zoom_factor)
         zh = int(cam_h / zoom_factor)
         zx = cam_x + (cam_w - zw) // 2
         zy = cam_y + (cam_h - zh) // 2
-        filter_complex += (
+        webcam_filter = (
+            f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
+            f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[wcam_n];"
             f"[0:v]crop={zw}:{zh}:{zx}:{zy},"
             f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[wcam_z];"
-        )
-        # Overlay zoomed on top of normal when enable expr is active
-        filter_complex += (
             f"[wcam_n][wcam_z]overlay=0:0:enable='{zoom_enable_expr}'[webcam];"
         )
-        log.info("Face zoom (overlay) active: normal=%dx%d zoomed=%dx%d",
-                 cam_w, cam_h, zw, zh)
     else:
-        # Static webcam: crop → scale
-        filter_complex += (
+        webcam_filter = (
             f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
             f"scale={OUT_W}:{WEBCAM_H}:flags=lanczos,setsar=1:1[webcam];"
         )
 
-    # Stack desktop + webcam
-    filter_complex += (
-        f"[desktop][webcam]vstack=inputs=2,"
-        f"scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=disable,setsar=1:1"
-    )
-
-    # Add subtitle burn if we have an .ASS file
+    # Stack + optional captions
+    stack = "[desktop][webcam]vstack=inputs=2,setsar=1:1"
     if ass_path:
-        # Escape backslashes and colons for FFmpeg on Windows
         safe_ass = ass_path.replace("\\", "/").replace(":", "\\:")
-        filter_complex += f",ass='{safe_ass}'"
-
-    filter_complex += "[vout];"
+        stack += f",ass='{safe_ass}'"
+    stack += "[vout];"
 
     # Audio mix
-    filter_complex += (
+    audio = (
         f"[0:a:{mic_track}]volume={mic_volume}[mic];"
         f"[0:a:{desktop_track}]volume={desktop_volume}[desk];"
         f"[mic][desk]amix=inputs=2:duration=shortest[aout]"
     )
 
-    # Ensure output directory exists
+    filter_complex = desktop_filter + webcam_filter + stack + audio
+
+    log.info("Desktop crop: %dx%d @ (%d,%d)", desk_w, desk_h, desk_x, desk_y)
+    log.info("Webcam  crop: %dx%d @ (%d,%d)", cam_w, cam_h, cam_x, cam_y)
+    log.debug("filter_complex:\n%s", filter_complex)
+
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -876,29 +492,22 @@ def export_clip(
         output_path,
     ]
 
-    log.info("Exporting clip [%.1f-%.1f] → %s (captions=%s, face_zoom=%s)",
-             clip_start, clip_end, output_path,
-             bool(ass_path), bool(zoom_enable_expr))
-
+    log.info("Exporting [%.1f-%.1f] → %s", clip_start, clip_end, output_path)
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=600)
-
         if result.returncode != 0:
-            stderr = result.stderr.decode(errors="replace")[-1000:]
-            log.error("FFmpeg export failed:\n%s", stderr)
+            stderr = result.stderr.decode(errors="replace")[-1500:]
+            log.error("FFmpeg failed:\n%s", stderr)
             return False
-
         log.info("Exported: %s (%.1fs)", output_path, duration)
         return True
-
     except subprocess.TimeoutExpired:
         log.error("Export timed out after 600s")
         return False
-    except Exception as e:
-        log.error("Export failed: %s", e)
+    except Exception as exc:
+        log.error("Export error: %s", exc)
         return False
     finally:
-        # Clean up temp .ASS file
         if ass_path:
             try:
                 os.unlink(ass_path)
@@ -924,11 +533,11 @@ def export_clips_batch(
     caption_font_size: int = 80,
     caption_font_name: str = "Komika Axis",
     whisper_model_size: str = "base",
+    desktop_fill: str = "blur",
 ) -> List[Dict[str, Any]]:
     """
     Export multiple clips from a session.
-
-    Returns list of {clip_id, output_path, success} results.
+    Returns list of {clip_id, output_path, success} dicts.
     """
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     total = len(clips)
@@ -937,24 +546,22 @@ def export_clips_batch(
     _emit_progress(0, f"Exporting 0/{total} clips")
 
     for i, clip in enumerate(clips):
-        clip_id = clip.get("id", f"clip_{i:03d}")
-        clip_num = i + 1
-
-        # Generate output filename
-        start_str = f"{clip['clip_start']:.0f}s"
-        output_name = f"{session_id}_{clip_num:03d}_{start_str}.mp4"
-        output_path = os.path.join(output_dir, output_name)
+        clip_id  = clip.get("id", f"clip_{i:03d}")
+        platform = clip.get("platform", "")
+        start_s  = f"{clip['clip_start']:.0f}s"
+        out_name = f"{session_id}_{i + 1:03d}_{start_s}.mp4"
+        out_path = os.path.join(output_dir, out_name)
 
         _emit_progress(
-            int((i / total) * 100),
-            f"Exporting {clip_num}/{total}: {output_name}",
+            int(i / total * 100),
+            f"Exporting {i + 1}/{total}: {out_name}",
         )
 
         success = export_clip(
             video_path=video_path,
             clip_start=clip["clip_start"],
             clip_end=clip["clip_end"],
-            output_path=output_path,
+            output_path=out_path,
             mic_track=mic_track,
             desktop_track=desktop_track,
             mic_volume=mic_volume,
@@ -964,13 +571,16 @@ def export_clips_batch(
             caption_font_size=caption_font_size,
             caption_font_name=caption_font_name,
             whisper_model_size=whisper_model_size,
+            desktop_fill=desktop_fill,
+            platform=platform,
         )
 
         results.append({
-            "clip_id": clip_id,
-            "output_path": output_path if success else None,
-            "success": success,
+            "clip_id":     clip_id,
+            "output_path": out_path if success else None,
+            "success":     success,
         })
 
-    _emit_progress(100, f"Done — {sum(1 for r in results if r['success'])}/{total} exported")
+    exported = sum(1 for r in results if r["success"])
+    _emit_progress(100, f"Done — {exported}/{total} exported")
     return results

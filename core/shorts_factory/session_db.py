@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS sf_clips (
     duration REAL NOT NULL,
     score REAL DEFAULT 0,
     marker_type TEXT DEFAULT 'auto',
+    platform TEXT DEFAULT '',
     voice_energy REAL DEFAULT 0,
     desktop_energy REAL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'detected',
@@ -79,6 +80,14 @@ class SFDatabase:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Migration: add platform column if missing (existing DBs)
+            try:
+                conn.execute("SELECT platform FROM sf_clips LIMIT 1")
+            except Exception:
+                try:
+                    conn.execute("ALTER TABLE sf_clips ADD COLUMN platform TEXT DEFAULT ''")
+                except Exception:
+                    pass
         log.info("Shorts Factory database ready at %s", self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
@@ -107,7 +116,7 @@ class SFDatabase:
 
     def update_session(self, session_id: str, **kwargs):
         """Update session fields."""
-        allowed = {"status", "duration", "clip_count", "error_message", "analyzed_at", "marker_path"}
+        allowed = {"status", "duration", "clip_count", "error_message", "analyzed_at", "marker_path", "file_path"}
         fields = []
         values = []
         for k, v in kwargs.items():
@@ -152,8 +161,9 @@ class SFDatabase:
                 conn.execute(
                     """INSERT INTO sf_clips
                        (id, session_id, clip_start, clip_end, duration, score,
-                        marker_type, voice_energy, desktop_energy, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)""",
+                        marker_type, platform, voice_energy, desktop_energy,
+                        status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?)""",
                     (
                         clip_id,
                         session_id,
@@ -162,6 +172,7 @@ class SFDatabase:
                         clip["duration"],
                         clip.get("score", 0),
                         clip.get("marker_type", "auto"),
+                        clip.get("platform", ""),
                         clip.get("voice_energy", 0),
                         clip.get("desktop_energy", 0),
                         now,
@@ -184,11 +195,15 @@ class SFDatabase:
 
     def update_clip(self, clip_id: str, **kwargs):
         """Update clip fields."""
-        allowed = {"status", "export_path", "score"}
+        import json
+        allowed = {"status", "export_path", "score", "desktop_crop"}
         fields = []
         values = []
         for k, v in kwargs.items():
             if k in allowed:
+                # Serialize dicts to JSON
+                if isinstance(v, dict):
+                    v = json.dumps(v)
                 fields.append(f"{k} = ?")
                 values.append(v)
         if not fields:

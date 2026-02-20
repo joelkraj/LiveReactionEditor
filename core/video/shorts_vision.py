@@ -38,7 +38,10 @@ def _extract_frame_base64(video_path: str, timestamp: float, max_width: int = 72
             "-ss", str(timestamp),
             "-i", video_path,
             "-vframes", "1",
-            "-vf", f"scale={max_width}:-1",
+            # Crop right half (desktop) then scale.
+            # crop=w:h:x:y -> width=iw/2, height=ih, x=iw/2, y=0
+            # This ensures we get the right half regardless of resolution (assuming 32:9 or similar side-by-side).
+            "-vf", f"crop=iw/2:ih:iw/2:0,scale={max_width}:-1",
             "-q:v", "3",
             tmp_path,
         ]
@@ -68,48 +71,25 @@ def _build_vision_prompt(
 
     prompt = f"""You are a video editor optimizing reaction shorts for 9:16 vertical format (1080x1920).
 
-The source video is {video_width}x{video_height} (16:9 landscape). I'm sending you still frames from key moments in each short candidate. The creator's webcam is overlaid on the source video (usually bottom-left or top-right corner).
+The source image is the DESKTOP CAPTURE (right half of the screen). This shows what the streamer is watching.
 
-For each frame, I need you to determine the BEST CROP REGION of the desktop/source content to show behind the webcam overlay.
+YOUR JOB: Find the VIDEO CONTENT (not browser UI) and provide crop coordinates.
 
-LAYOUT: The final 9:16 video will have:
-- Creator's webcam at the TOP ~35% of the frame
-- Desktop content filling the FULL background (cropped to 9:16)
+CRITICAL RULES:
+1. If you see a BROWSER with a VIDEO PLAYER (YouTube, TikTok, etc.), crop ONLY to the video player area
+2. IGNORE browser tabs, address bar, YouTube header/sidebar, analytics pages
+3. Look for the ACTUAL VIDEO being played - usually has moving content, faces, or gameplay
+4. The video player typically has a 16:9 or 9:16 aspect ratio with black bars on sides
+5. Be VERTICAL (taller than wide) - aim for 9:16 ratio
 
-YOUR JOB: For each candidate, tell me the best rectangular area of the desktop content to crop to. The crop should:
-1. Focus on the most visually important area (gameplay, video player, tweet, text, person's face, etc.)
-2. Exclude the webcam overlay area when possible (it gets re-composited separately)
-3. Be vertically oriented (taller than wide) since we need to fill 9:16
-4. Consider that the top 35% will be covered by the webcam — so put the most important content in the CENTER and LOWER portions of the crop
+COMMON MISTAKES TO AVOID:
+- Do NOT crop to YouTube Studio analytics/dashboard pages
+- Do NOT include browser tabs or toolbars
+- Do NOT include YouTube comments or sidebar
+- ONLY the video player content matters
 
-The crop region should be specified as normalized coordinates (0.0 to 1.0) relative to the source video dimensions ({video_width}x{video_height}).
-
-I have {len(candidates)} candidates. For each one I'll show 1-2 key frames.
-
-Return a JSON object:
-{{
-  "candidates": [
-    {{
-      "candidate_index": 0,
-      "desktop_crop": {{
-        "x": <0.0-1.0 left edge>,
-        "y": <0.0-1.0 top edge>,
-        "w": <0.0-1.0 width fraction>,
-        "h": <0.0-1.0 height fraction>
-      }},
-      "crop_reasoning": "brief explanation of what's in the crop area",
-      "refined_title": "optional improved title if the frame gives you a better idea",
-      "refined_hook_text": "optional improved hook if you see something specific on screen"
-    }}
-  ]
-}}
-
-IMPORTANT:
-- The crop must maintain approximately 9:16 aspect ratio (w/h ≈ 0.5625)
-- Keep the crop as large as possible to avoid too much upscaling
-- If the desktop shows a centered video player, crop to just that player area
-- If it's gameplay, crop to the action area
-- If it's a social media post or text, center on that text"""
+Return coordinates that tightly frame just the video content.
+"""
 
     return prompt
 
@@ -204,52 +184,152 @@ def run_vision_pass(
         return None
 
     total_frames = sum(len(f) for f in frames.values())
-    log.info("[Vision Pass] Extracted %d frames, sending to vision LLM...", total_frames)
+    log.info("[Vision Pass] Extracted %d frames, batching requests (5 candidates per batch)...", total_frames)
 
-    # Build prompt with frame descriptions
-    prompt = _build_vision_prompt(candidates, video_width, video_height)
+    # Batch processing: process 5 candidates at a time
+    BATCH_SIZE = 5
+    all_results = []
+    
+    candidate_indices = sorted(frames.keys())
+    
+    for batch_start in range(0, len(candidate_indices), BATCH_SIZE):
+        batch_indices = candidate_indices[batch_start:batch_start + BATCH_SIZE]
+        batch_candidates = [candidates[i] for i in batch_indices if i < len(candidates)]
+        batch_frames = {i: frames[i] for i in batch_indices}
+        
+        if not batch_candidates:
+            continue
+            
+        log.info("[Vision Pass] Processing batch %d-%d (%d candidates)...", 
+                 batch_start, batch_start + len(batch_candidates), len(batch_candidates))
+        
+        # Build prompt for this batch
+        prompt = _build_vision_prompt(batch_candidates, video_width, video_height)
 
-    # Collect all frame base64 strings for multimodal input
-    all_frames: List[str] = []
-    for i, candidate in enumerate(candidates):
-        candidate_frames = frames.get(i, [])
-        all_frames.extend(candidate_frames)
+        # Collect frame base64 strings for this batch
+        batch_frames_list: List[str] = []
+        for i in batch_indices:
+            candidate_frames = frames.get(i, [])
+            batch_frames_list.extend(candidate_frames)
 
-    log.info("[Vision Pass] Sending %d frames to vision LLM...", len(all_frames))
+        log.info("[Vision Pass] Sending %d frames to vision LLM...", len(batch_frames_list))
 
-    from core.ai_client import get_client
-    client = get_client()
+        from core.ai_client import get_client
+        client = get_client()
 
-    try:
-        content = client.chat(
-            task="multimodal",
-            prompt=prompt,
-            images=all_frames if all_frames else None,
-            max_tokens=2000,
-            temperature=0.2,
-            caller="shorts_vision",
-        )
-        if not content:
-            log.warning("[Vision Pass] LLM returned empty response")
-            return None
+        try:
+            content = client.chat(
+                task="multimodal",
+                prompt=prompt,
+                images=batch_frames_list if batch_frames_list else None,
+                max_tokens=4000,
+                temperature=0.2,
+                caller="shorts_vision",
+            )
+            if not content:
+                log.warning("[Vision Pass] LLM returned empty response for batch")
+                continue
 
-        parsed = json.loads(content)
+            log.info("[Vision Pass] LLM response preview: %s", content[:200] if content else "empty")
+            
+            # Try to parse JSON - handle different formats from LLM
+            parsed = None
+            
+            # Try direct parse first
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                # Try to extract JSON from markdown code block
+                import re
+                # Match content inside ```json ... ``` or just find []
+                # First try to find the array boundaries more carefully
+                content_clean = content.strip()
+                if content_clean.startswith("```json"):
+                    content_clean = content_clean[7:]
+                if content_clean.endswith("```"):
+                    content_clean = content_clean[:-3]
+                content_clean = content_clean.strip()
+                
+                try:
+                    parsed = json.loads(content_clean)
+                except:
+                    # Try finding array
+                    start = content.find('[')
+                    end = content.rfind(']')
+                    if start != -1 and end > start:
+                        try:
+                            parsed = json.loads(content[start:end+1])
+                        except:
+                            parsed = None
+                    else:
+                        parsed = None
+            
+            if not parsed:
+                log.warning("[Vision Pass] Could not parse LLM response")
+                continue
+                
+            # Normalize format - LLM returns different structures
+            batch_results = []
+            
+            # Case 1: Direct array of results
+            if isinstance(parsed, list):
+                for i, item in enumerate(parsed):
+                    if isinstance(item, dict):
+                        # Convert box_2d to desktop_crop format
+                        box = item.get("box_2d", item.get("box_2d_top_bottom_left_right", [0, 0, 1920, 1080]))
+                        if len(box) == 4:
+                            x1, y1, x2, y2 = box
+                            # Normalize to 0-1
+                            crop = {
+                                "x": x1 / 1920.0,
+                                "y": y1 / 1080.0,
+                                "w": (x2 - x1) / 1920.0,
+                                "h": (y2 - y1) / 1080.0
+                            }
+                            batch_results.append({
+                                "candidate_index": i,
+                                "desktop_crop": crop,
+                                "crop_reasoning": item.get("label", "detected")
+                            })
+            
+            # Case 2: Wrapped in {"candidates": [...]}
+            elif isinstance(parsed, dict):
+                cand_list = parsed.get("candidates", [])
+                for item in cand_list:
+                    if isinstance(item, dict):
+                        # Handle both box_2d and desktop_crop formats
+                        if "box_2d" in item:
+                            box = item["box_2d"]
+                            if len(box) == 4:
+                                x1, y1, x2, y2 = box
+                                crop = {
+                                    "x": x1 / 1920.0,
+                                    "y": y1 / 1080.0,
+                                    "w": (x2 - x1) / 1920.0,
+                                    "h": (y2 - y1) / 1080.0
+                                }
+                                batch_results.append({
+                                    "candidate_index": item.get("candidate_index", len(batch_results)),
+                                    "desktop_crop": crop,
+                                    "crop_reasoning": item.get("label", "detected")
+                                })
+                        elif "desktop_crop" in item:
+                            batch_results.append(item)
+            
+            log.info("[Vision Pass] Got %d results for batch", len(batch_results))
+            all_results.extend(batch_results)
 
-        # Extract results
-        vision_results = parsed.get("candidates", [])
-        if not vision_results:
-            log.warning("[Vision Pass] No candidates in response")
-            return None
-
-        log.info("[Vision Pass] Got crop regions for %d candidates", len(vision_results))
-        return vision_results
-
-    except json.JSONDecodeError as e:
-        log.warning("[Vision Pass] JSON parse error: %s", e)
+        except json.JSONDecodeError as e:
+            log.warning("[Vision Pass] JSON parse error: %s", e)
+        except Exception as e:
+            log.warning("[Vision Pass] Batch failed: %s", e)
+    
+    if not all_results:
+        log.warning("[Vision Pass] No results from any batch")
         return None
-    except Exception as e:
-        log.warning("[Vision Pass] Failed: %s", e)
-        return None
+        
+    log.info("[Vision Pass] Total: got %d crop regions", len(all_results))
+    return all_results
 
 
 def apply_vision_results(
@@ -280,15 +360,6 @@ def apply_vision_results(
                 cand["desktop_crop"] = crop
                 log.info("  Candidate %d: crop=(%s) reason=%s",
                          i, crop, vr.get("crop_reasoning", "")[:60])
-
-            # Apply refinements if provided and non-empty
-            refined_title = vr.get("refined_title", "").strip()
-            if refined_title and refined_title != cand.get("title", ""):
-                cand["refined_title"] = refined_title
-
-            refined_hook = vr.get("refined_hook_text", "").strip()
-            if refined_hook and refined_hook != cand.get("hook_text", ""):
-                cand["refined_hook_text"] = refined_hook
 
         enriched.append(cand)
 

@@ -18,11 +18,14 @@ from typing import Dict, List, Any, Optional, Set
 
 log = logging.getLogger(__name__)
 
-# Layout constants
+# Layout constants — import from compositor to stay in sync
 OUT_W = 1080
 OUT_H = 1920
-DESKTOP_H = 1248          # Top portion (65% of 1920)
-WEBCAM_H = 672            # Static webcam height (35% of 1920)
+try:
+    from .compositor import DESKTOP_H, WEBCAM_H
+except Exception:
+    DESKTOP_H = 1270
+    WEBCAM_H  = 650
 
 # Style defaults — Stanimus look
 DEFAULT_FONT_SIZE = 80
@@ -155,8 +158,8 @@ def generate_ass_subtitles(
     """
     header = _build_ass_header(font_name=font_name, font_size=font_size)
 
-    # Fixed Y position — covering the border (slightly into webcam region)
-    pos_y = DESKTOP_H + 30
+    # Fixed Y position — sit right on the desktop/webcam border
+    pos_y = DESKTOP_H + 10
     pos_y = max(font_size + 20, min(pos_y, OUT_H - 200))
     pos_x = OUT_W // 2
 

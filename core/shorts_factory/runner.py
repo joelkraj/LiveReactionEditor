@@ -44,6 +44,7 @@ class SFBatchRunner:
             "caption_font_size": 80,
             "caption_font_name": "Komika Axis",
             "whisper_model_size": "base",
+            "desktop_fill": "wstretch",
         }
         self.is_running = False
         self.is_paused = False
@@ -151,17 +152,36 @@ class SFBatchRunner:
             )
 
             # Step 3: Move raw video + markers to processed/
-            processed_dir = str(Path(self.workspace_path) / "shorts_factory" / "processed")
-            Path(processed_dir).mkdir(parents=True, exist_ok=True)
-            for raw_file in [video_path, marker_path]:
+            processed_dir = Path(self.workspace_path) / "shorts_factory" / "processed"
+            processed_dir.mkdir(parents=True, exist_ok=True)
+
+            moved_video_path = None
+            moved_marker_path = None
+
+            for raw_file, kind in [(video_path, "video"), (marker_path, "marker")]:
                 if raw_file and Path(raw_file).is_file():
-                    dest = Path(processed_dir) / Path(raw_file).name
+                    dest = processed_dir / Path(raw_file).name
                     try:
                         shutil.move(raw_file, str(dest))
                         log.info("Moved to processed/: %s", dest.name)
+                        if kind == "video":
+                            moved_video_path = str(dest)
+                        else:
+                            moved_marker_path = str(dest)
                     except Exception as move_err:
                         log.warning("Failed to move %s to processed/: %s",
                                     Path(raw_file).name, move_err)
+
+            # Persist moved source paths so future manual exports work.
+            if moved_video_path or moved_marker_path:
+                from .session_db import SFDatabase
+                session_db = SFDatabase(str(Path(self.workspace_path) / "lre.db"))
+                updates = {}
+                if moved_video_path:
+                    updates["file_path"] = moved_video_path
+                if moved_marker_path:
+                    updates["marker_path"] = moved_marker_path
+                session_db.update_session(session_id, **updates)
 
             # Step 4: Done
             self.db.update_status(
@@ -278,6 +298,16 @@ class SFBatchRunner:
             return 0
 
         video_path = session["file_path"]
+        if not Path(video_path).is_file():
+            processed_candidate = (Path(self.workspace_path) / "shorts_factory" /
+                                   "processed" / Path(video_path).name)
+            if processed_candidate.is_file():
+                video_path = str(processed_candidate)
+                db.update_session(session_id, file_path=video_path)
+                log.info("Using processed source for export: %s", video_path)
+            else:
+                raise RuntimeError(f"Source video not found for session {session_id}: {video_path}")
+
         output_dir = os.path.join(self.workspace_path, "shorts_factory", "exported")
 
         db.update_session(session_id, status="exporting")
@@ -296,6 +326,7 @@ class SFBatchRunner:
             caption_font_size=self.default_config.get("caption_font_size", 80),
             caption_font_name=self.default_config.get("caption_font_name", "Komika Axis"),
             whisper_model_size=self.default_config.get("whisper_model_size", "base"),
+            desktop_fill=self.default_config.get("desktop_fill", "blur"),
         )
 
         # Update clip statuses

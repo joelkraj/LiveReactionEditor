@@ -21,11 +21,11 @@ from typing import Any, Dict, List, Tuple
 log = logging.getLogger(__name__)
 
 # Defaults
-DEFAULT_ZOOM_FACTOR = 1.2
-DEFAULT_ZOOM_DURATION = 0.5   # seconds each zoom burst lasts
+DEFAULT_ZOOM_FACTOR = 1.35
+DEFAULT_ZOOM_DURATION = 1.5   # seconds each zoom burst lasts
 MIN_ZOOMS_PER_CLIP = 3
 RETENTION_WINDOW = 2.5        # first N seconds get guaranteed zoom
-MIN_GAP_BETWEEN_ZOOMS = 0.8   # minimum seconds between zoom starts
+MIN_GAP_BETWEEN_ZOOMS = 2.0   # minimum seconds between zoom starts
 
 
 def generate_zoom_schedule(

@@ -29,6 +29,7 @@ MIN_CLIP_DURATION = 5.0    # seconds — shorter = probably skipped
 MAX_CLIP_DURATION = 180.0  # seconds — cap for safety
 DESKTOP_END_PAD = 2.0      # seconds — keep desktop audio after it fades
 START_PAD = 0.5            # seconds — small pad before content starts
+START_MARKER_ADVANCE = 0.5  # seconds — extra trim after start hotkey press
 END_MARKER_MAX_TRIM = 1.0   # seconds — max trim before end hotkey if no mic activity found
 
 
@@ -113,8 +114,12 @@ def detect_clips(
     used_desktop_segs = set()  # Track which desktop segments are already claimed
 
     for pair in marker_pairs:
-        f1_time = pair["start"]
+        f1_time = pair["start"] + START_MARKER_ADVANCE
         f2_time = pair.get("end")
+
+        # Safety: don't advance past the end marker
+        if f2_time is not None and f1_time >= f2_time:
+            f1_time = pair["start"]
 
         # Smart end trim: cut at last mic activity before end hotkey,
         # or at most END_MARKER_MAX_TRIM seconds before hotkey if no mic found.
@@ -200,6 +205,7 @@ def detect_clips(
             "duration": round(duration, 1),
             "score": round(score, 2),
             "marker_type": "marked",
+            "platform": pair.get("platform", ""),
             "voice_energy": round(voice_energy, 6),
             "desktop_energy": round(desktop_energy, 6),
         })
@@ -246,6 +252,7 @@ def detect_clips(
             "duration": round(duration, 1),
             "score": round(score, 2),
             "marker_type": "auto",
+            "platform": "",
             "voice_energy": round(voice_energy, 6),
             "desktop_energy": round(desktop_energy, 6),
         })

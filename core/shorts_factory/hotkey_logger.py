@@ -2,14 +2,13 @@
 Hotkey logger for Shorts Factory recording sessions.
 
 Runs as a standalone background process during recording.
-Listens for 1 (start reaction) and 2 (end reaction) keypresses
-and writes timestamped markers to a JSON file.
+Listens for:
+  - '1': Start reaction marker
+  - '2': End reaction marker
+  - 'r': Set recording start offset
+  - 's': Stop logger
 
-Usage:
-    python -m core.shorts_factory.hotkey_logger --marker-file session_markers.json
-
-The marker file is read by the clip detector to correlate hotkey
-boundaries with audio-detected segments.
+Writes timestamped markers to a JSON file.
 """
 
 import json
@@ -26,13 +25,23 @@ log = logging.getLogger(__name__)
 MARK_START = "start"
 MARK_END = "end"
 
+# Platform hotkeys → platform string
+PLATFORM_KEYS = {
+    "1": "yt",
+    "3": "reddit",
+    "4": "twitter",
+    "5": "tiktok",
+    "6": "generic",
+}
+DEFAULT_PLATFORM = "yt"
+
 
 def _create_marker_file(marker_path: str, video_file: str = "") -> Dict[str, Any]:
     """Create a new marker file with metadata."""
     data = {
         "video_file": video_file,
         "session_start": time.time(),
-        "recording_start_offset": 0.0,  # Time from logger start to recording start
+        "recording_start_offset": 0.0,
         "markers": [],
     }
     with open(marker_path, "w") as f:
@@ -40,7 +49,8 @@ def _create_marker_file(marker_path: str, video_file: str = "") -> Dict[str, Any
     return data
 
 
-def _append_marker(marker_path: str, marker_type: str, timestamp: float):
+def _append_marker(marker_path: str, marker_type: str, timestamp: float,
+                   platform: str = ""):
     """Append a marker to the marker file."""
     try:
         with open(marker_path, "r") as f:
@@ -48,11 +58,14 @@ def _append_marker(marker_path: str, marker_type: str, timestamp: float):
     except (FileNotFoundError, json.JSONDecodeError):
         data = {"video_file": "", "session_start": time.time(), "markers": []}
 
-    data["markers"].append({
+    marker = {
         "type": marker_type,
         "time": timestamp,
         "wall_clock": time.time(),
-    })
+    }
+    if platform:
+        marker["platform"] = platform
+    data["markers"].append(marker)
 
     with open(marker_path, "w") as f:
         json.dump(data, f, indent=2)
@@ -74,15 +87,17 @@ def parse_marker_pairs(markers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     Parse marker list into start/end pairs.
 
     Rules:
-      - F1 (start) opens a region
-      - F2 (end) closes it
-      - If F1 appears without prior F2, auto-close previous region
-      - Unpaired trailing F1 gets no end (handled by audio fallback)
+      - Start (1) opens a region
+      - End (2) closes it
+      - If Start appears without prior End, auto-close previous region
+      - Unpaired trailing Start gets no end (handled by audio fallback)
+      - platform field is carried from the start marker (default: 'yt')
 
-    Returns list of {start: float, end: float | None} dicts.
+    Returns list of {start, end, platform} dicts.
     """
     pairs = []
     current_start = None
+    current_platform = DEFAULT_PLATFORM
 
     for marker in sorted(markers, key=lambda m: m["time"]):
         mtype = marker["type"]
@@ -91,28 +106,30 @@ def parse_marker_pairs(markers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if mtype == MARK_START:
             # Auto-close previous if still open
             if current_start is not None:
-                pairs.append({"start": current_start, "end": None})
+                pairs.append({"start": current_start, "end": None,
+                              "platform": current_platform})
             current_start = mtime
+            current_platform = marker.get("platform", DEFAULT_PLATFORM)
 
         elif mtype == MARK_END:
             if current_start is not None:
-                pairs.append({"start": current_start, "end": mtime})
+                pairs.append({"start": current_start, "end": mtime,
+                              "platform": current_platform})
                 current_start = None
+                current_platform = DEFAULT_PLATFORM
             # Orphan end marker — ignore
 
     # Trailing start without end
     if current_start is not None:
-        pairs.append({"start": current_start, "end": None})
+        pairs.append({"start": current_start, "end": None,
+                     "platform": current_platform})
 
     return pairs
 
 
 def run_hotkey_logger(marker_path: str, video_file: str = ""):
     """
-    Run the hotkey listener. Blocks until Ctrl+C or process kill.
-
-    Records elapsed time since start (not wall clock) so timestamps
-    align with video position. Press 'r' to set recording start offset.
+    Run the hotkey listener. Blocks until Stop(s) or Ctrl+C.
     """
     try:
         import keyboard
@@ -124,28 +141,41 @@ def run_hotkey_logger(marker_path: str, video_file: str = ""):
     _create_marker_file(marker_path, video_file)
     start_time = time.time()
     print(f"Hotkey logger started. Markers → {marker_path}")
-    print("  1 = Start reaction  |  2 = End reaction  |  r = Set recording start |  s = Stop logger |  Ctrl+C = Stop")
+    print("  Controls: 1=YT  3=Reddit  4=Twitter  5=TikTok  6=Generic  |  2=End  r=RecStart  s=Stop")
 
     # Debounce to prevent duplicate key presses
     last_key_time = {"start": 0, "end": 0, "rec_start": 0}
-    DEBOUNCE_MS = 200  # 200ms debounce
+    DEBOUNCE_MS = 200
 
-    def on_start():
+    # Track state to prevent orphan end markers
+    has_active_start = False
+    current_platform = DEFAULT_PLATFORM
+
+    def on_start(plat: str):
+        nonlocal has_active_start, current_platform
         now = time.time()
         if now - last_key_time["start"] < DEBOUNCE_MS / 1000:
             return
         last_key_time["start"] = now
         elapsed = now - start_time
-        _append_marker(marker_path, MARK_START, elapsed)
-        print(f"  ▶ START @ {elapsed:.1f}s")
+        current_platform = plat
+        _append_marker(marker_path, MARK_START, elapsed, platform=plat)
+        has_active_start = True
+        print(f"  ▶ START @ {elapsed:.1f}s  [{plat}]")
 
     def on_end():
+        nonlocal has_active_start
         now = time.time()
         if now - last_key_time["end"] < DEBOUNCE_MS / 1000:
+            return
+        # Ignore orphan end markers (no matching start)
+        if not has_active_start:
+            print(f"  ⚠️  END ignored (no active start - did you press '2' twice?)")
             return
         last_key_time["end"] = now
         elapsed = now - start_time
         _append_marker(marker_path, MARK_END, elapsed)
+        has_active_start = False
         print(f"  ⏹ END   @ {elapsed:.1f}s")
 
     def on_set_recording_start():
@@ -154,14 +184,13 @@ def run_hotkey_logger(marker_path: str, video_file: str = ""):
             return
         last_key_time["rec_start"] = now
         elapsed = now - start_time
-        # Update recording_start_offset in the marker file
         try:
             with open(marker_path, "r") as f:
                 data = json.load(f)
             data["recording_start_offset"] = elapsed
             with open(marker_path, "w") as f:
                 json.dump(data, f, indent=2)
-            print(f"  📹 Recording start set @ {elapsed:.1f}s (all markers will be adjusted)")
+            print(f"  📹 Recording start set @ {elapsed:.1f}s")
         except Exception as e:
             print(f"  ERROR: Failed to set recording offset: {e}")
 
@@ -169,20 +198,19 @@ def run_hotkey_logger(marker_path: str, video_file: str = ""):
         print("\nHotkey logger stopped by user.")
         raise KeyboardInterrupt()
 
-    keyboard.on_press_key("1", lambda _: on_start())
+    # Platform hotkeys: 1=yt, 3=reddit, 4=twitter, 5=tiktok, 6=generic
+    # Key 2 is always END
+    for key, plat in PLATFORM_KEYS.items():
+        keyboard.on_press_key(key, lambda _, p=plat: on_start(p))
     keyboard.on_press_key("2", lambda _: on_end())
     keyboard.on_press_key("r", lambda _: on_set_recording_start())
     keyboard.on_press_key("s", lambda _: on_stop_logger())
 
     try:
-        keyboard.wait()  # Block forever until killed
+        keyboard.wait()
     except KeyboardInterrupt:
         print("\nHotkey logger stopped.")
 
-
-# ---------------------------------------------------------------------------
-# CLI entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import argparse
