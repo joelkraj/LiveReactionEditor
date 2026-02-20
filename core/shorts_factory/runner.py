@@ -45,6 +45,7 @@ class SFBatchRunner:
             "caption_font_name": "Komika Axis",
             "whisper_model_size": "base",
             "desktop_fill": "wstretch",
+            "auto_detect_player": False,  # Optional UI toggle for dynamic player size
         }
         self.is_running = False
         self.is_paused = False
@@ -148,7 +149,7 @@ class SFBatchRunner:
 
             exported = await asyncio.to_thread(
                 self._run_export, session_id, mic_track, desktop_track,
-                mic_volume, desktop_volume,
+                mic_volume, desktop_volume, self.default_config
             )
 
             # Step 3: Move raw video + markers to processed/
@@ -327,6 +328,7 @@ class SFBatchRunner:
             caption_font_name=self.default_config.get("caption_font_name", "Komika Axis"),
             whisper_model_size=self.default_config.get("whisper_model_size", "base"),
             desktop_fill=self.default_config.get("desktop_fill", "blur"),
+            auto_detect_player=self.default_config.get("auto_detect_player", False),
         )
 
         # Update clip statuses

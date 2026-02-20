@@ -58,6 +58,20 @@ export function EnhancedSettings() {
         </label>
       </div>
 
+      {/* Dynamic Player Detection Toggle */}
+      <div style={checkboxRow}>
+        <input
+          type="checkbox"
+          id="sf-auto-detect"
+          checked={s.autoDetectPlayer}
+          onChange={(e) => updateEnhancedSettings({ autoDetectPlayer: e.target.checked })}
+          style={{ accentColor: 'var(--accent-primary)' }}
+        />
+        <label htmlFor="sf-auto-detect" style={{ fontSize: '0.8rem', color: 'var(--text-primary)', cursor: 'pointer' }}>
+          Auto-Detect Player Size (Experimental)
+        </label>
+      </div>
+
       {/* Caption settings — only shown when captions enabled */}
       {s.enableCaptions && (
         <div style={{

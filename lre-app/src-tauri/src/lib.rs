@@ -804,6 +804,7 @@ async fn sf_export_clips(
     desktop_volume: Option<f64>,
     enable_captions: Option<bool>,
     enable_face_zoom: Option<bool>,
+    auto_detect_player: Option<bool>,
     caption_font_size: Option<i32>,
     caption_font_name: Option<String>,
     whisper_model_size: Option<String>,
@@ -817,6 +818,7 @@ async fn sf_export_clips(
     let desk_vol = desktop_volume.unwrap_or(0.8);
     let captions = enable_captions.unwrap_or(false);
     let face_zoom = enable_face_zoom.unwrap_or(false);
+    let auto_detect = auto_detect_player.unwrap_or(false);
     let font_size = caption_font_size.unwrap_or(64);
     let font_name = caption_font_name.unwrap_or_else(|| "Komika Axis".to_string());
     let whisper_model = whisper_model_size.unwrap_or_else(|| "base".to_string());
@@ -840,6 +842,9 @@ async fn sf_export_clips(
     }
     if face_zoom {
         args_vec.push("--enable-face-zoom".to_string());
+    }
+    if auto_detect {
+        args_vec.push("--auto-detect-player".to_string());
     }
 
     let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();

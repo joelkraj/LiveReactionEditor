@@ -27,7 +27,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 log = logging.getLogger(__name__)
 
@@ -163,27 +163,128 @@ def _extract_frame(video_path: str, timestamp: float,
 
 def _detect_yt_player(
     video_path: str,
-    sample_time: float,
+    sample_time: Union[float, List[float]],
+    auto_detect_player: bool = False,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
-    Return the fixed standard YT Shorts player crop position.
+    Return the YT Shorts player crop position.
 
-    The player always occupies the same position in the browser window
-    (x=YT_PLAYER_X, w=YT_PLAYER_W, top=YT_CHROME_TOP, h=YT_PLAYER_H).
-    Detection was removed because the player position is stable and
-    detection was including the like/comment panel on the right side.
+    If auto_detect_player is False, returns the fixed standard crop.
+    If True, attempts to find the player dynamically using dark-column anchors
+    (the left sidebar and the right like/comment panel) which are reliable
+    regardless of video content.
 
     Returns (x, y, w, h) in desktop-half coordinates.
     """
-    log.info("YT player: fixed crop %dx%d @ (%d,%d)",
-             YT_PLAYER_W, YT_PLAYER_H, YT_PLAYER_X, YT_CHROME_TOP)
-    return (YT_PLAYER_X, YT_CHROME_TOP, YT_PLAYER_W, YT_PLAYER_H)
+    fixed_result = (YT_PLAYER_X, YT_CHROME_TOP, YT_PLAYER_W, YT_PLAYER_H)
+
+    if not auto_detect_player:
+        log.info("YT player: fixed crop %dx%d @ (%d,%d)",
+                 YT_PLAYER_W, YT_PLAYER_H, YT_PLAYER_X, YT_CHROME_TOP)
+        return fixed_result
+
+    # Dynamic detection strategy:
+    # 1. Sample frames at 25%, 50%, 75%
+    # 2. For each frame, find left sidebar (dark column ~x=120) and right panel
+    # 3. Derive x and w. Use majority vote to avoid transition/black frames.
+
+    import numpy as np
+
+    sample_times = sample_time if isinstance(sample_time, list) else [sample_time]
+    crop_filter = f"crop={SRC_DESKTOP_W}:{YT_PLAYER_H}:{SRC_DESKTOP_X}:{YT_CHROME_TOP}"
+
+    results = []
+
+    for t in sample_times:
+        gray = _extract_frame(video_path, t, crop_filter)
+        if gray is None:
+            continue
+
+        try:
+            # Mean brightness of each column in the player band (0-255)
+            col_brightness = np.mean(gray, axis=0)
+
+            # Smooth slightly to ignore 1px noise
+            kernel_size = 5
+            kernel = np.ones(kernel_size) / kernel_size
+            smoothed = np.convolve(col_brightness, kernel, mode='same')
+            
+            # Find transitions between dark (<40) and bright (>40)
+            is_bright = smoothed > 40
+            transitions = np.diff(is_bright.astype(int))
+            
+            left_edges = np.where(transitions == 1)[0] + 1
+            right_edges = np.where(transitions == -1)[0] + 1
+            
+            best_x = None
+            best_w = None
+            
+            # The player's left edge should be roughly between x=450 and x=950
+            # (Standard ~780, Medium ~690, Large ~620)
+            valid_lefts = [lx for lx in left_edges if 450 <= lx <= 950]
+            
+            for lx in valid_lefts:
+                # Find the first right edge after this left edge
+                rights = [rx for rx in right_edges if rx > lx]
+                if rights:
+                    rx = rights[0]
+                    w = rx - lx
+                    # Valid player widths are usually between 400 and 1000
+                    if 400 <= w <= 1000:
+                        best_x = lx
+                        best_w = w
+                        break
+
+            if best_x is not None and best_w is not None:
+                results.append((int(best_x), int(best_w)))
+                log.debug("YT player detect: found %dx%d @ x=%d at t=%.1f", best_w, YT_PLAYER_H, best_x, t)
+            else:
+                log.debug("YT player detect: no valid player found at t=%.1f", t)
+
+        except Exception as exc:
+            log.debug("YT player detect error at t=%.1f: %s", t, exc)
+
+    if not results:
+        log.warning("YT player auto-detect failed (no valid frames), using fixed crop")
+        return fixed_result
+
+    # Majority vote: group by similar bounds (within 20px)
+    clusters = []
+    for x, w in results:
+        matched = False
+        for cluster in clusters:
+            cx, cw, count = cluster
+            if abs(x - cx) <= 20 and abs(w - cw) <= 20:
+                # Update cluster average
+                n = count + 1
+                cluster[0] = (cx * count + x) / n
+                cluster[1] = (cw * count + w) / n
+                cluster[2] = n
+                matched = True
+                break
+        if not matched:
+            clusters.append([x, w, 1])
+
+    # Find largest cluster
+    best_cluster = max(clusters, key=lambda c: c[2])
+    best_x, best_w, count = best_cluster
+
+    # Require at least 2 frames to agree if we sampled 3
+    if len(sample_times) >= 3 and count < 2:
+        log.warning("YT player auto-detect ambiguous (no majority vote), using fixed crop. Results: %s", results)
+        return fixed_result
+
+    log.info("YT player auto-detect: found %dx%d @ (%d,%d) (from %d/%d frames)",
+             int(best_w), YT_PLAYER_H, int(best_x), YT_CHROME_TOP, count, len(sample_times))
+    
+    return (int(best_x), YT_CHROME_TOP, int(best_w), YT_PLAYER_H)
 
 
 def _detect_desktop_crop(
     video_path: str,
-    sample_time: float,
+    sample_time: Union[float, List[float]],
     platform: str = "",
+    auto_detect_player: bool = False,
 ) -> Tuple[int, int, int, int]:
     """
     Return (crop_w, crop_h, full_x, full_y) in full-frame coordinates.
@@ -197,7 +298,7 @@ def _detect_desktop_crop(
 
     # ---- YT / TikTok -------------------------------------------------------
     if plat in ("yt", "tiktok"):
-        result = _detect_yt_player(video_path, sample_time)
+        result = _detect_yt_player(video_path, sample_time, auto_detect_player)
         if result is not None:
             px, py, pw, ph = result
             # Inset by PAD pixels on all sides to trim the browser border
@@ -320,6 +421,7 @@ def export_clip(
     whisper_model_size: str = "base",
     platform: str = "",
     desktop_fill: str = "blur",
+    auto_detect_player: bool = False,
 ) -> bool:
     """
     Export a single clip as a 9:16 vertical reaction short.
@@ -351,7 +453,7 @@ def export_clip(
 
     log.info("Detecting crops for clip [%.1f-%.1f] platform=%s", clip_start, clip_end, platform or "generic")
 
-    desk_w, desk_h, desk_x, desk_y = _detect_desktop_crop(video_path, mid, platform)
+    desk_w, desk_h, desk_x, desk_y = _detect_desktop_crop(video_path, [q1, mid, q3], platform, auto_detect_player)
     cam_w,  cam_h,  cam_x,  cam_y  = _detect_webcam_crop(video_path, mid)
 
     # --- Optional: transcription for captions / face zoom ---
@@ -533,7 +635,8 @@ def export_clips_batch(
     caption_font_size: int = 80,
     caption_font_name: str = "Komika Axis",
     whisper_model_size: str = "base",
-    desktop_fill: str = "blur",
+    desktop_fill: str = "wstretch",
+    auto_detect_player: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Export multiple clips from a session.
@@ -572,6 +675,7 @@ def export_clips_batch(
             caption_font_name=caption_font_name,
             whisper_model_size=whisper_model_size,
             desktop_fill=desktop_fill,
+            auto_detect_player=auto_detect_player,
             platform=platform,
         )
 

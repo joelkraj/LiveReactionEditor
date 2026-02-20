@@ -207,6 +207,7 @@ def cmd_export_clips(
     desktop_volume: float = 0.8,
     enable_captions: bool = False,
     enable_face_zoom: bool = False,
+    auto_detect_player: bool = False,
     caption_font_size: int = 80,
     caption_font_name: str = "Komika Axis",
     whisper_model_size: str = "base",
@@ -259,6 +260,7 @@ def cmd_export_clips(
         desktop_volume=desktop_volume,
         enable_captions=enable_captions,
         enable_face_zoom=enable_face_zoom,
+        auto_detect_player=auto_detect_player,
         caption_font_size=caption_font_size,
         caption_font_name=caption_font_name,
         whisper_model_size=whisper_model_size,
@@ -340,6 +342,7 @@ def main():
     p_export.add_argument("--desktop-volume", type=float, default=0.8)
     p_export.add_argument("--enable-captions", action="store_true", default=False)
     p_export.add_argument("--enable-face-zoom", action="store_true", default=False)
+    p_export.add_argument("--auto-detect-player", action="store_true", default=False)
     p_export.add_argument("--caption-font-size", type=int, default=64)
     p_export.add_argument("--caption-font-name", type=str, default="Komika Axis")
     p_export.add_argument("--whisper-model-size", type=str, default="base")
@@ -374,6 +377,7 @@ def main():
             desktop_volume=args.desktop_volume,
             enable_captions=args.enable_captions,
             enable_face_zoom=args.enable_face_zoom,
+            auto_detect_player=args.auto_detect_player,
             caption_font_size=args.caption_font_size,
             caption_font_name=args.caption_font_name,
             whisper_model_size=args.whisper_model_size,

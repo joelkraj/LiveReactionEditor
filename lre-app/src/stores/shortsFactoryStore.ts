@@ -52,6 +52,7 @@ export interface SFBatchJob {
 export interface SFEnhancedSettings {
   enableCaptions: boolean;
   enableFaceZoom: boolean;
+  autoDetectPlayer: boolean;
   captionFontSize: number;
   captionFontName: string;
   whisperModelSize: string;
@@ -129,6 +130,7 @@ interface ShortsFactoryState {
 const defaultEnhancedSettings: SFEnhancedSettings = {
   enableCaptions: true,
   enableFaceZoom: true,
+  autoDetectPlayer: false,
   captionFontSize: 80,
   captionFontName: 'Komika Axis',
   whisperModelSize: 'base',
@@ -397,6 +399,7 @@ export const useShortsFactoryStore = create<ShortsFactoryState>((set, get) => ({
         desktopVolume,
         enableCaptions: es.enableCaptions,
         enableFaceZoom: es.enableFaceZoom,
+        autoDetectPlayer: es.autoDetectPlayer,
         captionFontSize: es.captionFontSize,
         captionFontName: es.captionFontName,
         whisperModelSize: es.whisperModelSize,
