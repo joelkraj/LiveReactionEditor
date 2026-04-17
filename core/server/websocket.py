@@ -172,7 +172,13 @@ class ChatServer:
         )
         await self.broadcast(message)
     
-    async def send_transcript(self, mic_text: str, desktop_text: str) -> None:
+    async def send_transcript(
+        self,
+        mic_text: str,
+        desktop_text: str,
+        mic_rms: float = 0.0,
+        desktop_rms: float = 0.0,
+    ) -> None:
         """Send live transcript updates to all clients."""
         if not self._clients:
             return
@@ -181,6 +187,8 @@ class ChatServer:
             "type": "transcript",
             "mic": mic_text[-100:] if mic_text else "",  # Last 100 chars
             "desktop": desktop_text[-100:] if desktop_text else "",
+            "mic_rms": round(mic_rms, 4),
+            "desktop_rms": round(desktop_rms, 4),
         })
         
         disconnected = set()

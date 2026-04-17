@@ -321,7 +321,11 @@ class LiveChatEngine:
             if mic_text or desktop_text:
                log.info(f"Sending transcript update: Mic='{mic_text[:20]}...', Desk='{desktop_text[:20]}...'")
             
-            await self.server.send_transcript(mic_text, desktop_text)
+            await self.server.send_transcript(
+                mic_text, desktop_text,
+                mic_rms=metrics.rms,
+                desktop_rms=desktop_metrics.rms,
+            )
         except Exception as e:
             log.error(f"Transcript broadcast failed: {e}")
         

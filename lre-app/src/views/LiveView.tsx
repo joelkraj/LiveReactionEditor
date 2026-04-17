@@ -68,6 +68,11 @@ export default function LiveView() {
 
     // Live Whisper transcript preview
     const [liveTranscript, setLiveTranscript] = useState({ mic: "", desktop: "" });
+    // Real-time audio levels (0.0 - 1.0 range for display)
+    const [audioLevels, setAudioLevels] = useState({ mic: 0, desktop: 0 });
+    // Backend log viewer
+    const [showLog, setShowLog] = useState(false);
+    const [logContent, setLogContent] = useState("");
     
     // WebSocket ref for sending context updates
     const wsRef = useRef<WebSocket | null>(null);
@@ -109,9 +114,31 @@ export default function LiveView() {
     const checkRunningStatus = async () => {
         try {
             const running = await invoke<boolean>("check_live_status");
+            if (isRunning && !running) {
+                // Process crashed — auto-fetch log
+                setStatusMessage("⚠️ Backend process crashed! Check the log below.");
+                fetchLog();
+                setShowLog(true);
+            }
             setIsRunning(running);
         } catch (error) {
             console.error("Status check error:", error);
+        }
+    };
+
+    // Poll for process crashes while running
+    useEffect(() => {
+        if (!isRunning) return;
+        const interval = setInterval(checkRunningStatus, 3000);
+        return () => clearInterval(interval);
+    }, [isRunning]);
+
+    const fetchLog = async () => {
+        try {
+            const log = await invoke<string>("read_live_log");
+            setLogContent(log);
+        } catch (e) {
+            setLogContent(`Failed to read log: ${e}`);
         }
     };
 
@@ -143,6 +170,11 @@ export default function LiveView() {
                         setLiveTranscript({
                             mic: data.mic || "",
                             desktop: data.desktop || "",
+                        });
+                        // Update audio levels (RMS 0-0.3 mapped to 0-100%)
+                        setAudioLevels({
+                            mic: Math.min(1, (data.mic_rms || 0) / 0.3),
+                            desktop: Math.min(1, (data.desktop_rms || 0) / 0.3),
                         });
                     }
                 } catch {
@@ -490,17 +522,51 @@ export default function LiveView() {
                                 {wsConnected ? "Connected" : "Disconnected"}
                             </span>
                         </div>
-                        <div style={{ marginBottom: "0.5rem", color: "var(--text-secondary)" }}>
-                            <strong>🎤 Mic:</strong>{" "}
-                            <span style={{ color: "var(--text-primary)" }}>
-                                {liveTranscript.mic || <span style={{ opacity: 0.5 }}>(waiting for speech...)</span>}
-                            </span>
+                        <div style={{ marginBottom: "0.5rem" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
+                                <strong style={{ color: "var(--text-secondary)", minWidth: "70px" }}>🎤 Mic</strong>
+                                <div style={{
+                                    flex: 1, height: "6px", background: "rgba(255,255,255,0.1)",
+                                    borderRadius: "3px", overflow: "hidden"
+                                }}>
+                                    <div style={{
+                                        width: `${audioLevels.mic * 100}%`,
+                                        height: "100%",
+                                        background: audioLevels.mic > 0.6 ? "#ef4444" : audioLevels.mic > 0.2 ? "#4ade80" : "#3b82f6",
+                                        borderRadius: "3px",
+                                        transition: "width 0.1s, background 0.3s"
+                                    }} />
+                                </div>
+                                <span style={{ fontSize: "0.65rem", color: "var(--text-secondary)", minWidth: "32px", textAlign: "right" }}>
+                                    {audioLevels.mic > 0.01 ? `${Math.round(audioLevels.mic * 100)}%` : "—"}
+                                </span>
+                            </div>
+                            <div style={{ color: "var(--text-primary)", fontSize: "0.8rem", marginLeft: "70px", paddingLeft: "0.5rem" }}>
+                                {liveTranscript.mic || <span style={{ opacity: 0.4, fontStyle: "italic" }}>{audioLevels.mic > 0.01 ? "(hearing audio, transcribing...)" : "(no mic signal)"}</span>}
+                            </div>
                         </div>
-                        <div style={{ color: "var(--text-secondary)" }}>
-                            <strong>🖥️ Desktop:</strong>{" "}
-                            <span style={{ color: "var(--text-primary)" }}>
-                                {liveTranscript.desktop || <span style={{ opacity: 0.5 }}>(silent)</span>}
-                            </span>
+                        <div>
+                            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
+                                <strong style={{ color: "var(--text-secondary)", minWidth: "70px" }}>🖥️ Desktop</strong>
+                                <div style={{
+                                    flex: 1, height: "6px", background: "rgba(255,255,255,0.1)",
+                                    borderRadius: "3px", overflow: "hidden"
+                                }}>
+                                    <div style={{
+                                        width: `${audioLevels.desktop * 100}%`,
+                                        height: "100%",
+                                        background: audioLevels.desktop > 0.6 ? "#ef4444" : audioLevels.desktop > 0.2 ? "#4ade80" : "#3b82f6",
+                                        borderRadius: "3px",
+                                        transition: "width 0.1s, background 0.3s"
+                                    }} />
+                                </div>
+                                <span style={{ fontSize: "0.65rem", color: "var(--text-secondary)", minWidth: "32px", textAlign: "right" }}>
+                                    {audioLevels.desktop > 0.01 ? `${Math.round(audioLevels.desktop * 100)}%` : "—"}
+                                </span>
+                            </div>
+                            <div style={{ color: "var(--text-primary)", fontSize: "0.8rem", marginLeft: "70px", paddingLeft: "0.5rem" }}>
+                                {liveTranscript.desktop || <span style={{ opacity: 0.4, fontStyle: "italic" }}>{audioLevels.desktop > 0.01 ? "(hearing audio, transcribing...)" : "(no desktop signal)"}</span>}
+                            </div>
                         </div>
                     </div>
                 )}
@@ -508,8 +574,38 @@ export default function LiveView() {
 
             {/* Status Message */}
             {statusMessage && (
-                <div className="card" style={{ background: isRunning ? "#1a3a1a" : "#1a2a3a" }}>
+                <div className="card" style={{ background: isRunning ? "#1a3a1a" : statusMessage.includes("crashed") ? "#3a1a1a" : "#1a2a3a" }}>
                     <p style={{ margin: 0 }}>{statusMessage}</p>
+                </div>
+            )}
+
+            {/* Backend Log Viewer */}
+            <div style={{ display: "flex", gap: "0.5rem", marginBottom: showLog ? 0 : undefined }}>
+                <button
+                    className="btn btn-secondary"
+                    onClick={() => { fetchLog(); setShowLog(!showLog); }}
+                    style={{ fontSize: "0.75rem", padding: "0.3rem 0.6rem" }}
+                >
+                    {showLog ? "Hide Log" : "View Backend Log"}
+                </button>
+                {showLog && (
+                    <button
+                        className="btn btn-secondary"
+                        onClick={fetchLog}
+                        style={{ fontSize: "0.75rem", padding: "0.3rem 0.6rem" }}
+                    >
+                        Refresh
+                    </button>
+                )}
+            </div>
+            {showLog && (
+                <div className="card" style={{ background: "#0d1117", maxHeight: "200px", overflow: "auto" }}>
+                    <pre style={{
+                        margin: 0, fontSize: "0.7rem", color: "#c9d1d9",
+                        whiteSpace: "pre-wrap", wordBreak: "break-all", fontFamily: "monospace"
+                    }}>
+                        {logContent || "No log output yet."}
+                    </pre>
                 </div>
             )}
 

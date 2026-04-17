@@ -1,6 +1,7 @@
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::path::PathBuf;
+use std::fs::File;
 use tauri::{Emitter, Manager, State, Window};
 
 /// Holds the Python backend process
@@ -64,15 +65,24 @@ fn start_live_chat(
         }
     }
 
-    // Spawn Python backend
+    // Redirect stdout/stderr to log file for diagnostics
+    let log_path = get_project_root().join("temp").join("live_chat.log");
+    let log_file = File::create(&log_path)
+        .map_err(|e| format!("Failed to create log file: {}", e))?;
+    let stderr_file = log_file.try_clone()
+        .map_err(|e| format!("Failed to clone log handle: {}", e))?;
+
+    // Spawn Python backend with output captured to log file
     let child = Command::new("python")
         .args(&args)
         .current_dir(get_project_root())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|e| format!("Failed to start Python: {}", e))?;
 
     *process_guard = Some(child);
-    Ok("Live chat started successfully".into())
+    Ok(format!("Live chat started. Log: {}", log_path.display()))
 }
 
 /// Stop the Live Chat Python backend
@@ -91,8 +101,39 @@ fn stop_live_chat(process_state: State<'_, PythonProcess>) -> Result<String, Str
 /// Check if the Live Chat Python backend is running
 #[tauri::command]
 fn check_live_status(process_state: State<'_, PythonProcess>) -> bool {
-    let process_guard = process_state.0.lock().unwrap();
-    process_guard.is_some()
+    let mut process_guard = process_state.0.lock().unwrap();
+    if let Some(ref mut child) = *process_guard {
+        // Check if process actually exited (crashed)
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                // Process has exited — clean up
+                *process_guard = None;
+                false
+            }
+            Ok(None) => true,   // Still running
+            Err(_) => true,     // Can't check, assume running
+        }
+    } else {
+        false
+    }
+}
+
+/// Read the live chat backend log file (last N bytes)
+#[tauri::command]
+fn read_live_log() -> Result<String, String> {
+    let log_path = get_project_root().join("temp").join("live_chat.log");
+    if !log_path.exists() {
+        return Ok("No log file yet. Start the live chat first.".into());
+    }
+    let contents = std::fs::read_to_string(&log_path)
+        .map_err(|e| format!("Failed to read log: {}", e))?;
+    // Return last 4KB to avoid sending huge logs
+    let tail = if contents.len() > 4096 {
+        &contents[contents.len() - 4096..]
+    } else {
+        &contents
+    };
+    Ok(tail.to_string())
 }
 
 /// Show the overlay window
@@ -387,6 +428,7 @@ async fn editor_export(
 
     // Stream stdout for progress updates — progress lines are emitted before the final result
     let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let app_clone = app.clone();
 
     let stdout_handle = std::thread::spawn(move || -> String {
@@ -407,6 +449,19 @@ async fn editor_export(
         all_output
     });
 
+    // Drain stderr on a separate thread to prevent pipe buffer deadlock
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut all_stderr = String::new();
+        if let Some(stderr) = stderr_pipe {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                all_stderr.push_str(&line);
+                all_stderr.push('\n');
+            }
+        }
+        all_stderr
+    });
+
     // Wait for process to complete
     let status = child.wait()
         .map_err(|e| format!("Export process failed: {}", e))?;
@@ -414,6 +469,13 @@ async fn editor_export(
     // Get all stdout
     let all_stdout = stdout_handle.join()
         .map_err(|_| "Failed to join stdout reader thread".to_string())?;
+
+    // Get all stderr and print diagnostics
+    let all_stderr = stderr_handle.join()
+        .map_err(|_| "Failed to join stderr reader thread".to_string())?;
+    if !all_stderr.is_empty() {
+        eprintln!("[editor_export] Python stderr:\n{}", all_stderr);
+    }
 
     // Clean up temp file
     let _ = std::fs::remove_file(&data_file);
@@ -488,6 +550,7 @@ pub fn run() {
             start_live_chat,
             stop_live_chat,
             check_live_status,
+            read_live_log,
             show_overlay,
             hide_overlay,
             list_audio_devices,

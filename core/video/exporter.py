@@ -195,7 +195,22 @@ def _build_render_plan(
                 sc["context"] = "webcam"
                 chunks.append(sc)
 
-    return chunks
+    # Merge adjacent chunks with same scale/center to avoid excessive FFmpeg calls
+    if len(chunks) <= 1:
+        return chunks
+    merged: List[Dict[str, Any]] = [chunks[0]]
+    for c in chunks[1:]:
+        prev = merged[-1]
+        same_scale = abs(prev.get("scale", 1.0) - c.get("scale", 1.0)) < 0.001
+        same_center = (abs(prev.get("center_x", 0.5) - c.get("center_x", 0.5)) < 0.001 and
+                       abs(prev.get("center_y", 0.5) - c.get("center_y", 0.5)) < 0.001)
+        contiguous = abs(prev["end"] - c["start"]) < 0.05
+        same_ctx = prev.get("context") == c.get("context")
+        if same_scale and same_center and contiguous and same_ctx:
+            prev["end"] = c["end"]
+        else:
+            merged.append(c)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -258,8 +273,18 @@ def _do_export(
         _premix_audio(video_path, str(audio_path), mic_track, desktop_track, segments)
 
         # --- Step 2: Build render plan ---
+        log.info("Export received %d segments, %d zoom_windows", len(segments), len(zoom_windows))
+        for i, seg in enumerate(segments):
+            log.info("  Segment %d: %.3f-%.3f context=%s", i, seg["start"], seg["end"], seg.get("context", "MISSING"))
+        for i, zw in enumerate(zoom_windows[:5]):
+            log.info("  ZoomWindow %d: %.3f-%.3f scale=%.3f", i, zw["start"], zw["end"], zw["scale"])
+        if len(zoom_windows) > 5:
+            log.info("  ... and %d more zoom windows", len(zoom_windows) - 5)
+
         render_plan = _build_render_plan(segments, zoom_windows)
         total_chunks = len(render_plan)
+        zoomed_chunks = sum(1 for c in render_plan if c.get("scale", 1.0) > 1.01)
+        log.info("Render plan: %d total chunks, %d with zoom applied", total_chunks, zoomed_chunks)
         if total_chunks == 0:
             return {"success": False, "error": "No segments to export"}
 

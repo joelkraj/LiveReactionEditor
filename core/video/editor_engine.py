@@ -544,9 +544,13 @@ def _micro_step_transition(
     Uses ease-in-out curve split into _ZOOM_STEPS sub-windows.
     """
     windows: List[Dict[str, Any]] = []
-    step_dur = duration / _ZOOM_STEPS
+    # Ensure each step is at least one frame long to avoid sub-frame chunks
+    # that break FFmpeg rendering during export
+    frame_dur = 1.0 / 30  # minimum step = 1 frame at 30fps
+    num_steps = max(1, min(_ZOOM_STEPS, int(duration / frame_dur)))
+    step_dur = duration / num_steps
 
-    for i in range(_ZOOM_STEPS):
+    for i in range(num_steps):
         t0 = start_time + i * step_dur
         t1 = start_time + (i + 1) * step_dur
         if t0 >= max_time:
@@ -554,7 +558,7 @@ def _micro_step_transition(
         t1 = min(t1, max_time)
 
         # Ease-in-out interpolation
-        progress = (i + 0.5) / _ZOOM_STEPS
+        progress = (i + 0.5) / num_steps
         ease = 0.5 - 0.5 * math.cos(math.pi * progress)
         scale = from_scale + (to_scale - from_scale) * ease
 

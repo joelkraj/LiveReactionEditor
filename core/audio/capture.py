@@ -116,10 +116,23 @@ def list_devices() -> List[AudioDevice]:
         hostapis = sd.query_hostapis()
         default_input = sd.default.device[0]
         
+        # Find WASAPI host API index on Windows for preferred device selection
+        wasapi_api_index = -1
+        if platform == Platform.WINDOWS:
+            for api_i, api in enumerate(hostapis):
+                if "WASAPI" in api['name']:
+                    wasapi_api_index = api_i
+                    break
+        
         for i, d in enumerate(all_devices):
-            # On Windows WASAPI, we include output devices for loopback
             is_windows = platform == Platform.WINDOWS
             is_wasapi = "WASAPI" in (hostapis[d['hostapi']]['name'] if d['hostapi'] < len(hostapis) else "")
+            
+            # On Windows, strictly prefer WASAPI to match UI device list
+            # and avoid opening MME/DirectSound versions of the same device
+            if is_windows and wasapi_api_index != -1:
+                if d['hostapi'] != wasapi_api_index:
+                    continue
             
             is_input = d['max_input_channels'] > 0
             is_output = d['max_output_channels'] > 0
@@ -366,19 +379,28 @@ class AudioCapture:
         # Start mic stream
         if self._mic_device:
             try:
+                # On Windows WASAPI, open at native device rate to avoid
+                # "invalid sample rate" errors, then resample in callback
+                mic_channels = self._mic_device.channels
+                mic_rate = int(self._mic_device.sample_rate) if sys.platform == "win32" else self.sample_rate
+                
+                log.info(f"Opening mic device: {self._mic_device.name} ({mic_channels}ch, {mic_rate}Hz)")
+                
                 mic_stream = sd.InputStream(
                     device=self._mic_device.index,
-                    samplerate=self.sample_rate,
-                    channels=self._mic_device.channels,
-                    blocksize=chunk_samples,
+                    samplerate=mic_rate,
+                    channels=mic_channels,
+                    blocksize=int(mic_rate * self.chunk_duration),
                     callback=lambda indata, frames, time_info, status: 
                         self._audio_callback(indata, frames, time_info, status, "mic")
                 )
                 mic_stream.start()
                 self._streams.append(mic_stream)
-                log.info(f"Started mic capture: {self._mic_device.name}")
+                log.info(f"Started mic capture: {self._mic_device.name} at {mic_rate}Hz, {mic_channels}ch")
             except Exception as e:
                 log.error(f"Failed to start mic capture: {e}")
+                import traceback
+                log.debug(traceback.format_exc())
                 
         # Start desktop stream
         if self._desktop_device:
@@ -437,13 +459,13 @@ class AudioCapture:
             if rms > 0.001:  # Only log if there's actual audio
                 log.info(f"Desktop callback: RMS={rms:.4f}, frames={frames}")
         
-        # Resample if needed (e.g. for desktop loopback)
-        # Note: self.sample_rate is the TARGET rate (16kHz)
-        # We check the actual device rate used for this stream
+        # Resample if needed — both mic and desktop may open at native
+        # device rate on Windows, so resample to target rate (16kHz)
         current_rate = self.sample_rate
-        if source == "desktop" and self._desktop_device:
-            # We assume desktop was opened at its native rate on Windows
-            if sys.platform == "win32":
+        if sys.platform == "win32":
+            if source == "mic" and self._mic_device:
+                current_rate = int(self._mic_device.sample_rate)
+            elif source == "desktop" and self._desktop_device:
                 current_rate = int(self._desktop_device.sample_rate)
         
         if current_rate != self.sample_rate:

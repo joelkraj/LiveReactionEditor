@@ -148,6 +148,16 @@ def main():
             else:
                 with open(args.data_file, "r") as f:
                     data = json.load(f)
+                # Debug: save export data for inspection
+                debug_path = str(Path(__file__).parent / "debug_export_data.json")
+                try:
+                    with open(debug_path, "w") as df:
+                        json.dump(data, df, indent=2)
+                    log.info("Saved debug export data to %s", debug_path)
+                    log.info("Export data: %d segments, %d zoom_windows",
+                             len(data.get("segments", [])), len(data.get("zoom_windows", [])))
+                except Exception as e:
+                    log.warning("Could not save debug data: %s", e)
                 result = exporter_export(
                     video_path=data["video_path"],
                     output_path=data["output_path"],

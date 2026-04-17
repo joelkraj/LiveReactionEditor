@@ -380,6 +380,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         x: r.x, y: r.y, w: r.w, h: r.h,
       }));
 
+      console.log(`[LRE Export] Sending: ${segments.length} segments, ${zoomWindows.length} zoom windows`);
+      console.log(`[LRE Export] Segment contexts:`, segments.map(s => s.context));
+      if (zoomWindows.length > 0) {
+        console.log(`[LRE Export] First zoom window:`, zoomWindows[0]);
+      }
+
       const result = await invoke<{ success: boolean; encoder_used?: string }>('editor_export', {
         videoPath,
         outputPath,
