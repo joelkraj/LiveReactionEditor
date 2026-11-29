@@ -236,7 +236,7 @@ Should use proper error types with context
 🔴 **Exposed API Token**
 ```yaml
 # config.yaml line 8
-token: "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"
+token: "<OPENROUTER_API_KEY>"
 ```
 **Impact:** API key is committed to version control
 
